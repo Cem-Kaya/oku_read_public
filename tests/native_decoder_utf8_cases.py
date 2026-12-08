@@ -1,0 +1,60 @@
+"""UTF-8 acceptance battery cases (one word each). Expected outcomes are not
+hard-coded here: the differential suite compares the helper against the
+qualified oracle, and decoder_unit_tests.cpp pins the same set from the
+baseline rules. Payloads stay in memory."""
+
+CASES = [
+    ("valid_ascii", b"Hello"),
+    ("identifier_parenthesis", b"(io_uring,"),
+    ("identifier_dunder", b"__init__"),
+    ("literal_index", b"x_2"),
+    ("identifier_trailing", b"value_"),
+    ("valid_2byte_e9", "a\u00e9b".encode()),
+    ("valid_3byte_euro", "a\u20acb".encode()),
+    ("valid_4byte_emoji", "a\U0001f600b".encode()),
+    ("valid_fffd_itself", b"a\xef\xbf\xbdb"),
+    ("valid_nonchar_fdd0", b"a\xef\xb7\x90b"),
+    ("valid_fffe", b"a\xef\xbf\xbeb"),
+    ("valid_ffff", b"a\xef\xbf\xbfb"),
+    ("valid_c1_u0080", b"a\xc2\x80b"),
+    ("valid_c1_u009f", b"a\xc2\x9fb"),
+    ("valid_min_2byte", b"a\xc2\x80b"),
+    ("valid_min_3byte", b"a\xe0\xa0\x80b"),
+    ("valid_below_surrogates", b"a\xed\x9f\xbfb"),   # U+D7FF
+    ("valid_above_surrogates", b"a\xee\x80\x80b"),   # U+E000
+    ("valid_min_4byte", b"a\xf0\x90\x80\x80b"),      # U+10000
+    ("valid_max_scalar", b"a\xf4\x8f\xbf\xbfb"),     # U+10FFFF
+    ("nul_byte", b"a\x00b"),
+    ("del_7f", b"a\x7fb"),
+    ("tab_09", b"a\x09b"),
+    ("lf_0a", b"a\x0ab"),
+    ("unit_1f", b"a\x1fb"),
+    ("overlong_slash_c0af", b"a\xc0\xafb"),
+    ("overlong_nul_c080", b"a\xc0\x80b"),
+    ("overlong_c1bf", b"a\xc1\xbfb"),
+    ("overlong_3byte", b"a\xe0\x80\xafb"),
+    ("overlong_3byte_edge", b"a\xe0\x9f\xbfb"),
+    ("overlong_4byte", b"a\xf0\x80\x80\xafb"),
+    ("overlong_4byte_edge", b"a\xf0\x8f\xbf\xbfb"),
+    ("cesu_high_surrogate", b"a\xed\xa0\x80b"),
+    ("cesu_low_surrogate", b"a\xed\xb0\x80b"),
+    ("cesu_pair_u10000", b"a\xed\xa0\x80\xed\xb0\x80b"),
+    ("too_big_f490", b"a\xf4\x90\x80\x80b"),
+    ("invalid_lead_f5", b"a\xf5\x80\x80\x80b"),
+    ("invalid_lead_f8", b"a\xf8\x88\x80\x80\x80b"),
+    ("invalid_lead_fe", b"a\xfeb"),
+    ("invalid_lead_ff", b"a\xffb"),
+    ("lone_continuation", b"a\x80b"),
+    ("truncated_2byte", b"a\xc3"),
+    ("truncated_3byte", b"ab\xe2\x82"),
+    ("truncated_4byte", b"ab\xf0\x9f\x98"),
+    ("bad_continuation", b"a\xe2Ab"),
+    ("bad_continuation_4byte", b"a\xf0\x9fA\x80b"),
+    ("bom_leading", b"\xef\xbb\xbfab"),
+    ("bom_double_leading", b"\xef\xbb\xbf\xef\xbb\xbfab"),
+    ("bom_only", b"\xef\xbb\xbf"),
+    ("bom_middle", b"a\xef\xbb\xbfb"),
+    ("bom_trailing", b"ab\xef\xbb\xbf"),
+    ("bom_after_space", b" \xef\xbb\xbfab"),
+    ("empty_word", b""),
+]

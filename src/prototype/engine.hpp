@@ -1,0 +1,117 @@
+#pragma once
+#include "gpu_runtime.hpp"
+#include "preparation_progress.hpp"
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
+#include <array>
+
+namespace okuread::prototype {
+using Progress=std::function<void(const std::string&)>;
+using Cancel=std::function<bool()>;
+struct TensorBinding { float* input{};float* output{};std::vector<std::int64_t> output_shape; };
+struct ReplayStats {
+    std::uint64_t captures{},replays{},plain{},releases{},refused{},peak_observed_bytes{},nodes{},binds{},shortcuts{};
+    std::array<std::uint64_t,6> reasons{};
+};
+enum class EnginePrecision { preferred,diagnostic_fp32 };
+// Opt-in setup measurements. No model bytes or text leave the process.
+struct EngineLoadTiming {
+    // Asset verification runs concurrently with runtime loading. These phase
+    // durations overlap; total setup latency must be measured independently.
+    double assets_ms{}, plan_ms{}, deserialize_ms{}, context_ms{}, digest_ms{};
+    double runtime_verification_ms{}, runtime_loading_ms{};
+    size_t model_bytes{}, plan_bytes{};
+};
+// Pipeline contexts use a single stream. Keep its activation allocation at a
+// fixed address for the lifetime of every context and captured graph.
+class EngineWorkspace {
+public:
+    explicit EngineWorkspace(cudaStream_t stream):stream_(stream) {}
+    ~EngineWorkspace();
+    EngineWorkspace(const EngineWorkspace&)=delete;
+    EngineWorkspace& operator=(const EngineWorkspace&)=delete;
+private:
+    friend class Engine;
+    void* attach(cudaStream_t stream,std::int64_t required,size_t alignment,size_t& charge);
+    void begin_inference(const void* context);
+    cudaStream_t stream_;
+    void* memory_{};
+    std::int64_t bytes_{};
+    bool initialized_{};
+    const void* last_context_{};
+};
+// One stream orders the detector's temporary data, recognizer writes and
+// their decoders. The first bind fixes the allocation for all captured graphs.
+class EngineOutputScratch {
+public:
+    EngineOutputScratch(cudaStream_t stream,size_t minimum_bytes):stream_(stream),minimum_bytes_(minimum_bytes) {}
+    [[nodiscard]] void* data() const noexcept { return storage_.get(); }
+private:
+    friend class Engine;
+    float* borrow(cudaStream_t stream,size_t elements,size_t& charge);
+    cudaStream_t stream_;
+    size_t minimum_bytes_;
+    DeviceBuffer<std::byte> storage_;
+};
+// CPU-only verification of one engine's pinned model files and its cached
+// plan, started before the engine is constructed. A pipeline starts every
+// engine's files together, so this hashing overlaps the serial GPU loading of
+// earlier engines. It touches no GPU state and changes no admission charge.
+// A failure here is not reported: the Engine repeats its usual serial path,
+// which raises the usual error.
+class EngineFiles {
+public:
+    // Starts verifying the pinned model and configuration files.
+    EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny=false,bool recognizer_small=false);
+    ~EngineFiles();
+    EngineFiles(const EngineFiles&)=delete;EngineFiles& operator=(const EngineFiles&)=delete;
+    // Loads the TensorRT runtime on the calling thread if needed, then starts
+    // verifying the cached plan for ordinary (non-preparing) inference.
+    void prefetch_plan(int device);
+private:
+    friend class Engine;
+    struct State;std::unique_ptr<State> state_;
+};
+class Engine {
+public:
+    Engine(const std::filesystem::path& data,bool detection,int device,cudaStream_t stream,
+        bool allow_preparation,const Cancel& cancel,const Progress& progress,EnginePrecision precision=EnginePrecision::preferred,
+        EngineLoadTiming* timing=nullptr,bool prepare_missing=false,const EnginePreparation& preparation={},bool proposal_tiny=false,bool recognizer_small=false,
+        EngineWorkspace* workspace=nullptr,EngineOutputScratch* shared_output=nullptr,EngineFiles* files=nullptr);
+    ~Engine();
+    Engine(const Engine&)=delete;Engine& operator=(const Engine&)=delete;
+    // scratch: a preload or wake binding that analyses no screen. It never
+    // counts as a tile shape of the page, so it never asks for a spare context.
+    [[nodiscard]] TensorBinding bind(std::span<const std::int64_t> shape,bool scratch=false);
+    void enqueue(cudaStream_t stream,unsigned same_shape_upcoming=0);
+    [[nodiscard]] bool bf16() const noexcept;
+    [[nodiscard]] const std::string& plan_digest() const noexcept;
+    // Counts shared activation and output allocations once, against their first owner.
+    [[nodiscard]] size_t memory_bytes() const noexcept;
+    // Upfront policy charge for optional, lazily-created graph metadata.
+    // Device-global allocation deltas are telemetry, never this admission charge.
+    [[nodiscard]] size_t replay_reservation_bytes() const noexcept;
+    [[nodiscard]] ReplayStats replay_stats() const noexcept;
+    // Detector engines keep a captured graph per tile shape in spare execution
+    // contexts. A spare is asked for only when analysis switches between two
+    // page tile shapes; a page with one shape costs no memory (scratch binds
+    // never count). After a read, create_requested_contexts starts creating,
+    // off this thread, the spares that read asked for. Before the
+    // next read's first inference, adopt_requested_contexts waits for them.
+    void create_requested_contexts() noexcept;
+    void adopt_requested_contexts() noexcept;
+    void disable_replay_before_inference();
+    void test_fail_next_bind();
+    [[nodiscard]] std::string test_layer_information() const;
+private:struct Impl;std::unique_ptr<Impl> impl_;
+};
+std::vector<std::string> load_dictionary(const std::filesystem::path& data);
+// Worker-thread controls for verified host model/plan residency. No inference,
+// captured pixels or recognized text are retained by this model-only cache.
+void retain_model_bytes(bool enabled);
+[[nodiscard]] size_t retained_model_bytes();
+}

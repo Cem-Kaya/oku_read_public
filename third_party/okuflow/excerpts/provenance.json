@@ -1,0 +1,12 @@
+{
+  "commit": "c0e33a22bcdd9e711a114d3c155134b36242534d",
+  "source": "src/common/ultra_clear_text.cpp",
+  "source_blob_sha256": "4b8608a13d9c26cd1db1a286b0125f4a423544d1908aa9006caf33ee34ad6008",
+  "first_line": 2022,
+  "lines": 50,
+  "excerpt_sha256": "f10b43d8ad2f185ab62af79479515dbd55f905458cb2fb5ea4a3addf183f0235",
+  "dependencies": [
+    "QString",
+    "QChar"
+  ]
+}

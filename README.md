@@ -69,6 +69,9 @@ retain their own license terms, which are included in the installation.
 - **Settings → Use extra models for faster reading:** on by default. Uses the
   smaller Tiny/Small models alongside Medium and more GPU memory; off uses the
   Medium-only path. Reading can differ slightly between the two.
+- **Settings → Cover original letters:** off by default. Draws a fill behind the
+  replacement text so the original letters underneath no longer show through.
+  Off draws only the text.
 - **Minimize controls:** hide only the strip. Replacement text and Auto remain
   active; Ctrl+Alt+O restores the controls.
 
@@ -110,5 +113,36 @@ OkuRead waits for Windows to compose the screen before a read only on its first
 read and when one of its own menus, Settings or reading document may have been
 visible without that exclusion.
 
-This is the official binary distribution repository. Application source is
-maintained separately.
+## Source code
+
+This repository holds the OkuRead source code and the official Windows
+installers. OkuRead builds on 64-bit Windows with Visual Studio 2022 (MSVC),
+CMake, Ninja and Python 3.12. The NVIDIA application build also needs CUDA 12.9
+and TensorRT. The `msvc-cpu` preset builds and tests the core without either.
+
+The CMake presets write build output under
+`Z:/Projects/OkuRead/local-work-data`. Map a Z: drive to any empty folder
+before configuring, as the CI workflow does. From a Visual Studio developer
+PowerShell prompt:
+
+```powershell
+subst Z: C:\okuread-work
+cmake --preset msvc-cpu
+cmake --build Z:/Projects/OkuRead/local-work-data/build/msvc-cpu
+ctest --test-dir Z:/Projects/OkuRead/local-work-data/build/msvc-cpu -L '^window-free$' --output-on-failure
+```
+
+Design notes are in [docs](docs/core-implementation.md) and the
+[decision records](docs/decisions). Installer packaging and publication are
+described in [installer/README.md](installer/README.md) and the
+[release process](docs/release-process.md). OkuRead reuses parts of
+[OkuFlow](https://github.com/Cem-Kaya/okuflow-public); see
+[third_party/okuflow](third_party/okuflow/PROVENANCE.md).
+
+## License
+
+OkuRead is free software under GPL-3.0-only with an additional permission for
+linking NVIDIA runtime components; see [LICENSE](LICENSE). A commercial license
+and support are also available; see [COMMERCIAL.md](COMMERCIAL.md).
+Contributions are accepted under the [contributor license agreement](CLA.md).
+Third-party components keep their own license terms.

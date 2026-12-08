@@ -1,0 +1,43 @@
+# Build trees and IDE state (build outputs belong on Z:, see AGENTS.md)
+/build/
+/build-*/
+/out/
+CMakeUserPresets.json
+.vs/
+.vscode/
+.idea/
+*.user
+*.VC.db
+*.pdb
+*.idb
+*.ilk
+*.obj
+*.tlog/
+*.log
+__pycache__/
+*.pyc
+
+# Models, engines and SDK payloads are prepared locally, never committed
+*.onnx
+*.plan
+*.engine
+*.trt
+/models/
+/sdk/
+
+# Local evidence, captures and dumps (may contain private screen content)
+/evidence/
+/captures/
+*.dds
+*.etl
+
+# Credentials and signing material
+*.pfx
+*.p12
+*.key
+*.pem
+*.cer
+*.crt
+.env
+.env.*
+credentials*.json

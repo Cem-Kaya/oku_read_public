@@ -1,0 +1,402 @@
+{
+  "schema": 1,
+  "repository": "Cem-Kaya/oku_flow",
+  "commit": "c0e33a22bcdd9e711a114d3c155134b36242534d",
+  "roots": [
+    "src/cuda/uct_kernels.cu",
+    "src/common/uct_native_precision.hpp",
+    "src/common/uct_paddle_processing.cpp",
+    "src/common/uct_tensorrt.cpp",
+    "include/okuflow/common/uct_model_pins.hpp",
+    "scripts/uct/pins.json",
+    "scripts/uct/bf16-models.json",
+    "LICENSE",
+    "COMMERCIAL.md",
+    "CLA.md"
+  ],
+  "files": {
+    "CLA.md": {
+      "sha256": "8543d3bb46289e665ea5bf3bd9a76013a7fb11a98c8f9e30ec19a59ad136447d",
+      "lines": 99,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "COMMERCIAL.md": {
+      "sha256": "7665e010890cef99d132b2e81a3494002efc257001b57ded24be6574d151617f",
+      "lines": 69,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "LICENSE": {
+      "sha256": "f53516624e0c447f412762f5d7bab4ab6684e1c61a98a62f37db2f9d5ca3850b",
+      "lines": 745,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/async_cleanup.hpp": {
+      "sha256": "9fe748224c06bb5d5b6ce4411a706390783e59ddc6d996a1a4045c0d5514c94f",
+      "lines": 79,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/immutable_corroboration.hpp": {
+      "sha256": "ec8e3ed31e403d335a1f7fbeb59068cc024a8c760bc7dbb759c55c169876030b",
+      "lines": 70,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_device_image.hpp": {
+      "sha256": "68025f4d7f18cfc7ca945e9be90452f33cff6ab9383f9f382ebb1d20255c836f",
+      "lines": 102,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_formula.hpp": {
+      "sha256": "d22e2dd2bcaf0df3bf518d3f22573790b28fe9ae54fdc9e0c2d50bab6b81b349",
+      "lines": 52,
+      "local_includes": [
+        "include/okuflow/common/uct_device_image.hpp",
+        "include/okuflow/common/uct_formula_settings.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_formula_artifact.hpp": {
+      "sha256": "5b8f86e6420617d12ebc9cb6e77afc2a9110cbb74a8ca4c449cfa43f9888b3db",
+      "lines": 29,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_formula_settings.hpp": {
+      "sha256": "b53e5275be7d79f5586e54ef738e9982c058d1b8359d52f23bde853e1cd8a982",
+      "lines": 14,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ink_outline_core.hpp": {
+      "sha256": "cd38d1e18b8f04b010c4dfa27cf943296e9822a65a876f47c8d07c20e704c58b",
+      "lines": 192,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ink_outline_types.hpp": {
+      "sha256": "db766bdf0d3a105d33e569640376bdecf719dfee00aa3cfd0709bc056360cac7",
+      "lines": 76,
+      "local_includes": [
+        "include/okuflow/common/uct_ink_outline_core.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_model_pins.hpp": {
+      "sha256": "ceb2764c7529bfbab27dd00f8feae31dade8f7ee3b31786507bd7447b787ee47",
+      "lines": 25,
+      "local_includes": [
+        "include/okuflow/common/uct_model_settings.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_model_settings.hpp": {
+      "sha256": "afd33968e31f379131cfdbbb00e8e32f4a58539feaac3a2e4d4828ace8c9718d",
+      "lines": 34,
+      "local_includes": [
+        "include/okuflow/common/uct_formula_settings.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_paddle.hpp": {
+      "sha256": "a2bd99a75efcf401a16e07726defea10e9c2c7c0fd05834344b2c2ac6ace2fc9",
+      "lines": 157,
+      "local_includes": [
+        "include/okuflow/common/uct_ribbon.hpp",
+        "include/okuflow/common/ultra_clear_text.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ribbon.hpp": {
+      "sha256": "556f2f6e6ece48b49b2db1978a0bb90887f237635cdcce9830cd4520f220a162",
+      "lines": 165,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_timing_trace.hpp": {
+      "sha256": "ff1bd7f1d7f79a745f0f5ccdf9bc4075c705500d83cffaadcf38450ee8b8ab3f",
+      "lines": 115,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/ultra_clear_text.hpp": {
+      "sha256": "89b56a635fbfa1dfe296ee282d51288b47d1bb1151ceb3a867fe7d4dc184e72e",
+      "lines": 1057,
+      "local_includes": [
+        "include/okuflow/common/immutable_corroboration.hpp",
+        "include/okuflow/common/uct_device_image.hpp",
+        "include/okuflow/common/uct_formula_artifact.hpp",
+        "include/okuflow/common/uct_ink_outline_types.hpp",
+        "include/okuflow/common/uct_model_settings.hpp",
+        "include/okuflow/common/uct_timing_trace.hpp",
+        "include/okuflow/common/view_transform.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/view_transform.hpp": {
+      "sha256": "05b4a4e842cd87c16cc09edac5b67de500583ae303519184a28aeeffce644ff3",
+      "lines": 107,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/cuda/uct_analysis_pool.hpp": {
+      "sha256": "105baa12c0b2e65a5c3fb639af61e83a8bfefbe796f3e4cee4aef5dd5e46f221",
+      "lines": 124,
+      "local_includes": [
+        "include/okuflow/common/uct_device_image.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/cuda/uct_kernels.hpp": {
+      "sha256": "c550c72f31988b62d7f06739ed44d4cf166600d9bb539202b228dba5ae3611e1",
+      "lines": 124,
+      "local_includes": [
+        "include/okuflow/common/uct_ink_outline_core.hpp",
+        "include/okuflow/common/uct_ribbon.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "scripts/uct/bf16-models.json": {
+      "sha256": "7733233c707edd290a8059ef612de4646af08bf8ba1177d0086136d8e8b3a5c1",
+      "lines": 84,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "scripts/uct/pins.json": {
+      "sha256": "b578a72665afe2fd723c66ab1555c2542a578b5b5953f5feb27d40ba14fb66d0",
+      "lines": 91,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_bf16_detector.hpp": {
+      "sha256": "e925ad766e9815ea00409b341895b667c9e60b4af5635708e3496fe47ae8379a",
+      "lines": 48,
+      "local_includes": [
+        "src/common/uct_bf16_runtime.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_bf16_runtime.hpp": {
+      "sha256": "42da11522da205a4e85bb56b77223a0329f0e8fa564b5041fcabf546263d036a",
+      "lines": 17,
+      "local_includes": [
+        "src/common/uct_public_bf16.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_color_policy.hpp": {
+      "sha256": "4b40812939711e81c8a83cbe17ef70b718d292f904d26bd7a8a73a351a3c6052",
+      "lines": 98,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_engine_cache.hpp": {
+      "sha256": "0e3f75aee345bf9533396a825c9b36356dc4cffaeeef4c1453fd5eeddf72cc78",
+      "lines": 40,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_formula_input_policy.hpp": {
+      "sha256": "873872d3c06a63ae14539f23bf6747ba4de9e018ded8ddc1114232a43cad4902",
+      "lines": 29,
+      "local_includes": [
+        "src/common/uct_color_policy.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_formula_internal.hpp": {
+      "sha256": "968b08e2e09b4504569b167f5d79778abe94de93cc2e85e9c56ebda48d93cada",
+      "lines": 32,
+      "local_includes": [
+        "include/okuflow/common/uct_formula.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_formula_tensorrt.hpp": {
+      "sha256": "7af166fe25d745a018f445a9a33b305996b47fc257384f1ce52966ff97403e9b",
+      "lines": 378,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_frozen_upload.hpp": {
+      "sha256": "35100e265493d704b691fcec94a0a7b3fd95fe340371c6f28de1591650c31897",
+      "lines": 61,
+      "local_includes": [
+        "include/okuflow/common/async_cleanup.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_native_precision.hpp": {
+      "sha256": "5bdadf9a8cb1c14d420bed4cb2a2e3d7bf54a163152185463e178a844cc08644",
+      "lines": 120,
+      "local_includes": [
+        "src/common/uct_tensorrt_failures.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_paddle_processing.cpp": {
+      "sha256": "23e60576f825bb8e2b0b60da6d50adf089481ff2866106eb6bc49d29b773811c",
+      "lines": 870,
+      "local_includes": [
+        "include/okuflow/common/uct_model_pins.hpp",
+        "include/okuflow/common/uct_paddle.hpp",
+        "src/common/uct_runtime_paths.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_precision_artifacts.hpp": {
+      "sha256": "d6f1ab5013078cd7ce8d3ada8dc1817dcb63817e7392256184f9c9cefa1d41e9",
+      "lines": 310,
+      "local_includes": [
+        "include/okuflow/common/uct_model_pins.hpp",
+        "src/common/uct_runtime_precision.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_precision_experiment.hpp": {
+      "sha256": "a09e967956c967cd9e36ef1f78887c52b1de2315c4fe3dc50e99ca9dea501395",
+      "lines": 65,
+      "local_includes": [
+        "include/okuflow/common/uct_model_pins.hpp",
+        "src/common/uct_runtime_precision.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_public_bf16.hpp": {
+      "sha256": "b5a03c208dba61c76747cfdc3da1b6a2479baf056eb101d6d9df64616fed5017",
+      "lines": 264,
+      "local_includes": [
+        "src/common/uct_precision_artifacts.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_public_bf16_runtime.hpp": {
+      "sha256": "ebcf26e4da1b1887f4a1faacaab3a3c61e3ae5d49bb0fbdda906495c6804519c",
+      "lines": 573,
+      "local_includes": [
+        "src/common/uct_public_bf16.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_recognition_groups.hpp": {
+      "sha256": "5eb51f9db59061ed8cf4ccab828f176f81bec07fccae54776f00e992e1dd0f8a",
+      "lines": 40,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_recognizer_width.hpp": {
+      "sha256": "6b76eb41afce0a5ec35e7a70b4d1a619bfc38b0269840ad09e3c0cc72a50f7a6",
+      "lines": 54,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_runtime_paths.hpp": {
+      "sha256": "2af6c6700fc827a7904ec004bfc577ca36cacf840fc198c6ddd491e9455ae6cb",
+      "lines": 30,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_runtime_precision.hpp": {
+      "sha256": "7f5766a148817a5a254a0dae0a026c31fbda35c6c2c038028c1a24917892bce7",
+      "lines": 222,
+      "local_includes": [
+        "include/okuflow/common/uct_paddle.hpp",
+        "src/common/uct_tensorrt_identity.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_surface_geometry.hpp": {
+      "sha256": "551b4e31f0df9a79d5d1765b768357574026a5d1ed459ab5c89ffef0cf35fb17",
+      "lines": 341,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_tensorrt.cpp": {
+      "sha256": "8cd95985252c1ce3bf89cc538e223f6e3bdb5a492778b0b26387e3e192330680",
+      "lines": 2092,
+      "local_includes": [
+        "include/okuflow/common/async_cleanup.hpp",
+        "include/okuflow/common/uct_paddle.hpp",
+        "include/okuflow/cuda/uct_analysis_pool.hpp",
+        "include/okuflow/cuda/uct_kernels.hpp",
+        "src/common/uct_bf16_detector.hpp",
+        "src/common/uct_engine_cache.hpp",
+        "src/common/uct_formula_internal.hpp",
+        "src/common/uct_formula_tensorrt.hpp",
+        "src/common/uct_frozen_upload.hpp",
+        "src/common/uct_native_precision.hpp",
+        "src/common/uct_precision_experiment.hpp",
+        "src/common/uct_public_bf16_runtime.hpp",
+        "src/common/uct_recognition_groups.hpp",
+        "src/common/uct_recognizer_width.hpp",
+        "src/common/uct_runtime_paths.hpp",
+        "src/common/uct_runtime_precision.hpp",
+        "src/common/uct_tensorrt_failures.hpp",
+        "src/common/uct_tensorrt_identity.hpp",
+        "src/common/uct_tensorrt_profile.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_tensorrt_failures.hpp": {
+      "sha256": "1d68a067cd5da08b8ac4b4a99af1cb03bdd856541792c7cb0483abbd715741fe",
+      "lines": 38,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_tensorrt_identity.hpp": {
+      "sha256": "5f7721d56b6fd991f2e6b979da9f40d9697a964ee12cf9790a70357eea5fba7a",
+      "lines": 78,
+      "local_includes": [
+        "src/common/uct_recognizer_width.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_tensorrt_profile.hpp": {
+      "sha256": "b4b8dc1e3f3f823f0d9202c404b6c5aada7a487cf6ae2c75555da91366ece8aa",
+      "lines": 242,
+      "local_includes": [
+        "include/okuflow/common/uct_ribbon.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/cuda/uct_formula_kernels.cuh": {
+      "sha256": "3003038017c39353a4c58e9fe7c782393f8fbd67c740b44ee71df1c1cf3772ff",
+      "lines": 70,
+      "local_includes": [
+        "src/common/uct_formula_input_policy.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/cuda/uct_ink_outline_kernels.cuh": {
+      "sha256": "b00a82fe95d9c76c65b1f7497b319d8c1b77df39edd7c81e494092eaa4ee76a1",
+      "lines": 132,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/cuda/uct_kernels.cu": {
+      "sha256": "983ce7569dab075a3ec406efec823762c0c9a44148eb9a7f5fe4f3abf37abef5",
+      "lines": 703,
+      "local_includes": [
+        "include/okuflow/cuda/uct_kernels.hpp",
+        "src/common/uct_recognizer_width.hpp",
+        "src/cuda/uct_formula_kernels.cuh",
+        "src/cuda/uct_ink_outline_kernels.cuh",
+        "src/cuda/uct_validation_kernels.cuh"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/cuda/uct_validation_kernels.cuh": {
+      "sha256": "e8606312ca2b8454d6926a79f325261808abd2cc1dccf04f205358dc7ff489c8",
+      "lines": 1188,
+      "local_includes": [
+        "src/common/uct_color_policy.hpp",
+        "src/common/uct_surface_geometry.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    }
+  }
+}

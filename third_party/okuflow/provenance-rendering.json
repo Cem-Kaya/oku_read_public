@@ -1,0 +1,163 @@
+{
+  "schema": 1,
+  "repository": "Cem-Kaya/oku_flow",
+  "commit": "c0e33a22bcdd9e711a114d3c155134b36242534d",
+  "roots": [
+    "src/ui/ultra_clear_text_overlay.cpp",
+    "src/common/ultra_clear_text.cpp"
+  ],
+  "files": {
+    "include/okuflow/common/immutable_corroboration.hpp": {
+      "sha256": "ec8e3ed31e403d335a1f7fbeb59068cc024a8c760bc7dbb759c55c169876030b",
+      "lines": 70,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_device_image.hpp": {
+      "sha256": "68025f4d7f18cfc7ca945e9be90452f33cff6ab9383f9f382ebb1d20255c836f",
+      "lines": 102,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_formula_artifact.hpp": {
+      "sha256": "5b8f86e6420617d12ebc9cb6e77afc2a9110cbb74a8ca4c449cfa43f9888b3db",
+      "lines": 29,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_formula_settings.hpp": {
+      "sha256": "b53e5275be7d79f5586e54ef738e9982c058d1b8359d52f23bde853e1cd8a982",
+      "lines": 14,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ink_outline.hpp": {
+      "sha256": "3f3005c374c2c955a7a8ca7e96201cf595ff2aed220d7a86d6c57d3938b5b5c3",
+      "lines": 348,
+      "local_includes": [
+        "include/okuflow/common/uct_ink_outline_types.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ink_outline_core.hpp": {
+      "sha256": "cd38d1e18b8f04b010c4dfa27cf943296e9822a65a876f47c8d07c20e704c58b",
+      "lines": 192,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ink_outline_types.hpp": {
+      "sha256": "db766bdf0d3a105d33e569640376bdecf719dfee00aa3cfd0709bc056360cac7",
+      "lines": 76,
+      "local_includes": [
+        "include/okuflow/common/uct_ink_outline_core.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_model_settings.hpp": {
+      "sha256": "afd33968e31f379131cfdbbb00e8e32f4a58539feaac3a2e4d4828ace8c9718d",
+      "lines": 34,
+      "local_includes": [
+        "include/okuflow/common/uct_formula_settings.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_paddle.hpp": {
+      "sha256": "a2bd99a75efcf401a16e07726defea10e9c2c7c0fd05834344b2c2ac6ace2fc9",
+      "lines": 157,
+      "local_includes": [
+        "include/okuflow/common/uct_ribbon.hpp",
+        "include/okuflow/common/ultra_clear_text.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_region_planner.hpp": {
+      "sha256": "9e7a3a8e674907c7b9a6bebcc9e09c03e6317a80aa7b8f8d571cfc24c4af0ff7",
+      "lines": 341,
+      "local_includes": [
+        "include/okuflow/common/ultra_clear_text.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_ribbon.hpp": {
+      "sha256": "556f2f6e6ece48b49b2db1978a0bb90887f237635cdcce9830cd4520f220a162",
+      "lines": 165,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/uct_timing_trace.hpp": {
+      "sha256": "ff1bd7f1d7f79a745f0f5ccdf9bc4075c705500d83cffaadcf38450ee8b8ab3f",
+      "lines": 115,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/ultra_clear_text.hpp": {
+      "sha256": "89b56a635fbfa1dfe296ee282d51288b47d1bb1151ceb3a867fe7d4dc184e72e",
+      "lines": 1057,
+      "local_includes": [
+        "include/okuflow/common/immutable_corroboration.hpp",
+        "include/okuflow/common/uct_device_image.hpp",
+        "include/okuflow/common/uct_formula_artifact.hpp",
+        "include/okuflow/common/uct_ink_outline_types.hpp",
+        "include/okuflow/common/uct_model_settings.hpp",
+        "include/okuflow/common/uct_timing_trace.hpp",
+        "include/okuflow/common/view_transform.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/common/view_transform.hpp": {
+      "sha256": "05b4a4e842cd87c16cc09edac5b67de500583ae303519184a28aeeffce644ff3",
+      "lines": 107,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/ui/uct_overlay_snapshot.hpp": {
+      "sha256": "4bb301a13745f86a237acc1e23eba0693e4a810eefa4498d80afef69e530f4ee",
+      "lines": 23,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "include/okuflow/ui/ultra_clear_text_overlay.hpp": {
+      "sha256": "d3327f4d1d4de5b0efa4d57bf0ff460598e94bd6a7d6ed2982aee6a33f2e8596",
+      "lines": 264,
+      "local_includes": [
+        "include/okuflow/common/uct_timing_trace.hpp",
+        "include/okuflow/common/ultra_clear_text.hpp",
+        "include/okuflow/ui/uct_overlay_snapshot.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_color_policy.hpp": {
+      "sha256": "4b40812939711e81c8a83cbe17ef70b718d292f904d26bd7a8a73a351a3c6052",
+      "lines": 98,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/uct_surface_geometry.hpp": {
+      "sha256": "551b4e31f0df9a79d5d1765b768357574026a5d1ed459ab5c89ffef0cf35fb17",
+      "lines": 341,
+      "local_includes": [],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/common/ultra_clear_text.cpp": {
+      "sha256": "4b8608a13d9c26cd1db1a286b0125f4a423544d1908aa9006caf33ee34ad6008",
+      "lines": 4874,
+      "local_includes": [
+        "include/okuflow/common/uct_ink_outline.hpp",
+        "include/okuflow/common/uct_paddle.hpp",
+        "include/okuflow/common/uct_region_planner.hpp",
+        "include/okuflow/common/ultra_clear_text.hpp",
+        "src/common/uct_color_policy.hpp",
+        "src/common/uct_surface_geometry.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    },
+    "src/ui/ultra_clear_text_overlay.cpp": {
+      "sha256": "cf3e8f1fe4d6a9c634a8b187a5429f50bc65394130109333bc1eb3dbded5df28",
+      "lines": 1261,
+      "local_includes": [
+        "include/okuflow/ui/ultra_clear_text_overlay.hpp"
+      ],
+      "disposition": "pristine reference; not compiled wholesale"
+    }
+  }
+}

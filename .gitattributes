@@ -1,0 +1,13 @@
+* text=auto
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.png binary
+*.jpg binary
+*.ttf binary
+*.otf binary
+
+# The OCR generator verifies pristine upstream bytes before extraction.
+third_party/okuflow/src/cuda/uct_kernels.cu text eol=lf
+third_party/okuflow/src/cuda/uct_validation_kernels.cuh text eol=lf
+# Keep the checked-in generated output byte-identical on Windows.
+cuda/prototype_ocr.cu text eol=lf

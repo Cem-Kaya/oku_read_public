@@ -1,0 +1,208 @@
+"""Package an installed-layout build. No model download or engine reuse here.
+
+All outputs must be new directories under the local Z: build/output storage.
+The MSI's deferred action downloads pinned Medium models. Device plans are
+prepared offline on first read, or explicitly during setup. This script does
+not install or launch the application.
+"""
+import argparse
+import hashlib
+from html.parser import HTMLParser
+import json
+import os
+import shutil
+from pathlib import Path
+import re
+import struct
+import subprocess
+import uuid
+import xml.etree.ElementTree as ET
+
+NS = "http://wixtoolset.org/schemas/v4/wxs"
+ET.register_namespace("", NS)
+STORAGE = Path(r"Z:\Projects\OkuRead\local-work-data")
+PROGRAMS = ("oku_read.exe", "oku_read_worker.exe", "oku_read_document.exe",
+            "oku_read_snapshot_decoder.exe", "oku_read_setup_gpu.exe")
+TRT = ("nvinfer_11.dll", "nvonnxparser_11.dll", "nvinfer_builder_resource_ptx_11.dll",
+       "nvinfer_builder_resource_sm89_11.dll")
+CRT = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def local_output(path):
+    path = path.resolve()
+    if not path.is_relative_to(STORAGE.resolve()) or path == STORAGE.resolve():
+        raise ValueError("Installer output must be a new directory under OkuRead local storage on Z:.")
+    return path
+
+
+def imports(path):
+    """Inspect PE imports without loading any executable or vendor DLL."""
+    data = path.read_bytes()
+    pe = struct.unpack_from("<I", data, 0x3c)[0]
+    if data[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, pe + 4)[0] != 0x8664:
+        raise ValueError(f"Not an x64 PE: {path.name}")
+    sections, optsize = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
+    optional = pe + 24
+    if struct.unpack_from("<H", data, optional)[0] != 0x20b:
+        raise ValueError("Only PE32+ payloads are supported.")
+    table = optional + optsize
+    mappings = [struct.unpack_from("<IIII", data, table + 40 * i + 8) for i in range(sections)]
+    def offset(rva):
+        for virtual, address, rawsize, raw in mappings:
+            if address <= rva < address + max(virtual, rawsize):
+                return raw + rva - address
+        raise ValueError("Invalid PE import mapping.")
+    rva = struct.unpack_from("<I", data, optional + 112 + 8)[0]
+    if not rva:
+        return []
+    start, result = offset(rva), []
+    for index in range(512):
+        descriptor = struct.unpack_from("<5I", data, start + 20 * index)
+        if not any(descriptor):
+            return result
+        name = offset(descriptor[3]); end = data.index(b"\0", name, name + 256)
+        result.append(data[name:end].decode("ascii").lower())
+    raise ValueError("PE import count exceeds the package audit bound.")
+
+
+class ArticleText(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.active = False; self.text = []
+    def handle_starttag(self, tag, attrs):
+        if tag == "article": self.active = True
+        if self.active and tag in ("p", "h1", "h2", "h3", "li", "br"): self.text.append("\n")
+    def handle_endtag(self, tag):
+        if self.active and tag in ("p", "h1", "h2", "h3", "li"): self.text.append("\n")
+        if tag == "article": self.active = False
+    def handle_data(self, value):
+        if self.active: self.text.append(value)
+
+
+def rtf_text(text):
+    result = []
+    for char in text:
+        if char in "\\{}": result.append("\\" + char)
+        elif char == "\n": result.append("\\par\n")
+        elif ord(char) < 128: result.append(char)
+        else:
+            for unit in struct.unpack("<" + "H" * (len(char.encode("utf-16-le")) // 2), char.encode("utf-16-le")):
+                result.append("\\u" + str(unit if unit < 32768 else unit - 65536) + "?")
+    return "".join(result)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
+        p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
+    p.add_argument("--version", default="0.2.23")
+    a = p.parse_args()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", a.version): raise ValueError("Use a three-part MSI version.")
+    cache = (a.build / "CMakeCache.txt").read_text()
+    if "OKUREAD_INSTALLED_LAYOUT:BOOL=ON" not in cache or "OKUREAD_BUILD_INSTALLER:BOOL=ON" not in cache:
+        raise ValueError("Package only a build explicitly configured for installed layout and installer helpers.")
+    out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
+    payload = out / "payload"; payload.mkdir()
+    identities = []
+    def copy(source, relative, expected=None):
+        before = digest(source)
+        if expected and before != expected: raise ValueError(f"Pinned asset differs: {relative}")
+        target = payload / relative; target.parent.mkdir(parents=True, exist_ok=True)
+        # Immutable SDK/model inputs stay linked. Build products must remain
+        # independent of later relinks, and CRT sources may be on another volume.
+        if source.resolve().is_relative_to((STORAGE / "sdks").resolve()) or source.resolve().is_relative_to((STORAGE / "models").resolve()):
+            os.link(source, target)
+        else:
+            shutil.copyfile(source, target)
+        if digest(target) != before: raise ValueError("Payload changed while copying.")
+        identities.append(dict(path=relative, bytes=target.stat().st_size, sha256=before))
+    for name in PROGRAMS: copy(a.build / name, name)
+    for name in CRT: copy(a.crt / name, name)
+    pins = json.loads((a.sdk.parent / "local-assets-v2.json").read_text())["files"]
+    for name in TRT: copy(a.sdk / "bin" / name, "runtime/" + name, pins["bin/" + name])
+    for name in ("nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll"):
+        copy(a.cuda / "bin" / name, "runtime/" + name)
+    copy(a.dictionary, "setup/dictionary.bin", DICTIONARY_SHA)
+    repo = Path(__file__).resolve().parents[1]
+    copy(repo / "third_party/okuflow/LICENSE", "licenses/OkuFlow-LICENSE.txt")
+    copy(repo / "third_party/nvapi/LICENSE", "licenses/NVAPI-LICENSE.txt")
+    copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
+    copy(a.crt_license, "licenses/Visual-Cpp-LICENSE.rtf")
+    copy(a.model_license, "licenses/Medium-model-LICENSE.txt", pins["models/MODEL_LICENSES.txt"])
+    copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
+    notice = payload / "licenses/NOTICE.txt"
+    notice.write_text("OkuRead prototype\nLocal whole-screen OCR using PaddleOCR PP-OCRv6 Medium with optional Tiny/Small accelerators.\n"
+                      "NVIDIA TensorRT and CUDA are distributed under the included NVIDIA agreements, not the OkuFlow or model license.\n"
+                      "Microsoft Visual C++ runtime terms are included separately.\n"
+                      "Setup downloads pinned models; first read prepares device-specific engines offline.\n"
+                      "No images or recognized text are saved by default.\n", encoding="utf-8")
+    identities.append(dict(path="licenses/NOTICE.txt", bytes=notice.stat().st_size, sha256=digest(notice)))
+    parser = ArticleText(); parser.feed(a.trt_license.read_text(encoding="utf-8"))
+    vendor = "".join(parser.text)
+    if "license grant" not in vendor.lower() or "TensorRT SUPPLEMENT" not in vendor:
+        raise ValueError("TensorRT license article is incomplete.")
+    terms = ("OkuRead prototype setup\n\nThis per-user installer downloads the Medium models and optional Tiny detector / Small recognizer. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
+             "Internet is needed during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
+             "Included NVIDIA components are subject to the following NVIDIA agreement and the CUDA terms installed in licenses. "
+             "Other included component notices are installed in licenses.\n\n" + vendor)
+    license_rtf = out / "SetupLicense.rtf"
+    license_rtf.write_text("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22\n" + rtf_text(terms) + "}", encoding="ascii")
+    audit = {}
+    for row in identities:
+        path = payload / row["path"]
+        if path.suffix.lower() in (".exe", ".dll"):
+            dependencies = imports(path); audit[row["path"]] = dependencies
+            if any("qt6" in dep or "onnxruntime" in dep or "python" in dep for dep in dependencies):
+                raise ValueError("Shipping payload acquired an unintended framework dependency.")
+    # One deterministic component per file. HKCU key paths correctly identify
+    # per-user installation of files under LocalAppData and the Start menu.
+    wix = ET.Element("{" + NS + "}Wix"); fragment = ET.SubElement(wix, "{" + NS + "}Fragment")
+    directories = {"": "INSTALLFOLDER"}; removable = set()
+    for row in sorted(identities, key=lambda r:r["path"]):
+        parent = Path(row["path"]).parent.as_posix()
+        if parent == ".": parent = ""
+        parts = parent.split("/") if parent else []
+        current = ""
+        for part in parts:
+            previous = current; current = (current + "/" + part).lstrip("/")
+            if current not in directories:
+                key = "D" + hashlib.sha256(current.encode()).hexdigest()[:20]; directories[current] = key
+                ref = ET.SubElement(fragment, "{" + NS + "}DirectoryRef", Id=directories[previous])
+                ET.SubElement(ref, "{" + NS + "}Directory", Id=key, Name=part)
+        key = "F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24]
+        ref = ET.SubElement(fragment, "{" + NS + "}DirectoryRef", Id=directories[parent])
+        component = ET.SubElement(ref, "{" + NS + "}Component", Id=key, Guid=str(uuid.uuid5(uuid.NAMESPACE_URL, "okuread-msi/" + row["path"])).upper())
+        ET.SubElement(component, "{" + NS + "}File", Id=key + "File", Source=str(payload / row["path"]))
+        ET.SubElement(component, "{" + NS + "}RegistryValue", Root="HKCU", Key=r"Software\OkuRead\Installer\Components", Name=key, Type="string", Value=a.version, KeyPath="yes")
+        if parent not in removable:
+            ET.SubElement(component, "{" + NS + "}RemoveFolder", Id=key + "Folder", Directory=directories[parent], On="uninstall")
+            removable.add(parent)
+    group = ET.SubElement(fragment, "{" + NS + "}ComponentGroup", Id="OkuReadPayload")
+    for row in identities:
+        ET.SubElement(group, "{" + NS + "}ComponentRef", Id="F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24])
+    files_wxs = out / "Payload.wxs"; ET.ElementTree(wix).write(files_wxs, encoding="utf-8", xml_declaration=True)
+    msi = out / ("OkuRead-" + a.version + "-x64.msi")
+    command = [str(a.wix), "build", "-arch", "x64", "-ext", str(a.ui_extension), "-d", "Version=" + a.version,
+               "-d", "ActionsDll=" + str(a.build / "oku_read_setup_actions.dll"), "-d", "LicenseRtf=" + str(license_rtf),
+               "-d", "AppIcon=" + str(repo / "src/native/resources/okuread.ico"),
+               "-pdbtype", "none", "-intermediatefolder", str(out / "wix-intermediate"),
+               str(repo / "installer/Package.wxs"), str(files_wxs), "-o", str(msi)]
+    with (out / "wix-build.log").open("w", encoding="utf-8") as log:
+        completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
+    manifest = dict(schema=1, version=a.version, installed_layout=True, runtime_offline=True,
+                    bundled_model_weights=False, bundled_device_plans=False, payload=identities, imports=audit,
+                    custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
+                    wix_exit=completed.returncode, msi_installed=False)
+    if completed.returncode == 0: manifest.update(msi=str(msi), msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)
+    (out / "package-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    if completed.returncode: raise RuntimeError("WiX packaging failed; see retained wix-build.log.")
+    print(json.dumps(dict(event="msi_packaged", path=str(msi), bytes=msi.stat().st_size, installed=False)))
+
+
+if __name__ == "__main__":
+    main()

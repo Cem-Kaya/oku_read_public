@@ -1,0 +1,114 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 28,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "msvc-cpu",
+      "displayName": "Headless CPU validation",
+      "generator": "Ninja",
+      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "OKUREAD_ENABLE_CUDA": "OFF",
+        "OKUREAD_ENABLE_WINDOW_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "msvc-cuda-debug",
+      "inherits": "msvc-cpu",
+      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_CUDA": "ON"
+      }
+    },
+    {
+      "name": "msvc-cuda-release",
+      "inherits": "msvc-cuda-debug",
+      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "msvc-prototype",
+      "inherits": "msvc-cuda-release",
+      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_PROTOTYPE": "ON",
+        "CMAKE_PREFIX_PATH": "C:/Qt/6.12.0/msvc2022_64"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msvc-cpu",
+      "configurePreset": "msvc-cpu"
+    },
+    {
+      "name": "msvc-cuda-debug",
+      "configurePreset": "msvc-cuda-debug"
+    },
+    {
+      "name": "msvc-cuda-release",
+      "configurePreset": "msvc-cuda-release"
+    },
+    {
+      "name": "msvc-prototype",
+      "configurePreset": "msvc-prototype"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msvc-cpu",
+      "configurePreset": "msvc-cpu",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-cuda-debug",
+      "configurePreset": "msvc-cuda-debug",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-cuda-release",
+      "configurePreset": "msvc-cuda-release",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msvc-prototype",
+      "configurePreset": "msvc-prototype",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

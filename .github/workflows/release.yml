@@ -1,0 +1,90 @@
+name: Publish qualified installer
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag and draft release (for example v0.2.2)
+        required: true
+        type: string
+      prerelease:
+        description: Mark this build as a release candidate
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  validation:
+    uses: ./.github/workflows/validation.yml
+    with:
+      ref: refs/tags/${{ inputs.tag }}
+
+  publish:
+    name: Verify and publish the locally qualified MSI
+    needs: validation
+    runs-on: windows-2022
+    timeout-minutes: 55
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+      RELEASE_PRERELEASE: ${{ inputs.prerelease }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Download the draft release into ephemeral storage
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
+          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $draft.isDraft) { throw 'Only an existing draft can be published.' }
+          if (Test-Path Z:\) { throw 'Unexpected pre-existing Z: drive.' }
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\okuread-storage" | Out-Null
+          subst Z: "$env:RUNNER_TEMP\okuread-storage"
+          if ($LASTEXITCODE) { throw 'Cannot map release storage.' }
+          New-Item -ItemType Directory -Path 'Z:\Projects\OkuRead\local-work-data\release' -Force | Out-Null
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir 'Z:\Projects\OkuRead\local-work-data\release' --pattern '*.msi' --pattern 'SHA256SUMS' --pattern 'package-manifest.json' --pattern 'release-manifest.json'
+          if ($LASTEXITCODE) { throw 'Draft assets are incomplete.' }
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - name: Build real launch diagnostic probe
+        run: |
+          New-Item -ItemType Directory -Path "Z:/Projects/OkuRead/local-work-data/build/launch-probe" | Out-Null
+          cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"Z:/Projects/OkuRead/local-work-data/build/launch-probe/" /Fe"Z:/Projects/OkuRead/local-work-data/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
+          if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
+      - name: Verify checksum, source binding, qualification and MSI structure
+        run: |
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE) { throw 'Cannot identify the release source.' }
+          & installer/verify_release.ps1 -Directory 'Z:\Projects\OkuRead\local-work-data\release' -Tag $env:RELEASE_TAG -Commit $commit
+      - name: Install and uninstall silently without an NVIDIA GPU
+        run: |
+          $version = $env:RELEASE_TAG.Substring(1)
+          & installer/test_unattended.ps1 -Msi "Z:\Projects\OkuRead\local-work-data\release\OkuRead-$version-x64.msi" -PackageManifest 'Z:\Projects\OkuRead\local-work-data\release\package-manifest.json' -ReportDirectory "$env:RUNNER_TEMP\unattended-installer"
+      - name: Upgrade and uninstall while the published application is running
+        run: |
+          $previous = 'Z:\Projects\OkuRead\local-work-data\previous'
+          New-Item -ItemType Directory -Path $previous | Out-Null
+          gh release download v0.2.12 --repo $env:GITHUB_REPOSITORY --dir $previous --pattern 'OkuRead-0.2.12-x64.msi'
+          if ($LASTEXITCODE) { throw 'Previous published installer is required.' }
+          $version = $env:RELEASE_TAG.Substring(1)
+          & installer/test_running_upgrade.ps1 -Msi "Z:\Projects\OkuRead\local-work-data\release\OkuRead-$version-x64.msi" -PreviousMsi "$previous\OkuRead-0.2.12-x64.msi" -PackageManifest 'Z:\Projects\OkuRead\local-work-data\release\package-manifest.json' -ReportDirectory "$env:RUNNER_TEMP\unattended-installer\running" -LaunchProbe "Z:/Projects/OkuRead/local-work-data/build/launch-probe/probe.exe"
+      - name: Retain unattended installation results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unattended-installer
+          path: ${{ runner.temp }}/unattended-installer
+          if-no-files-found: ignore
+      - name: Publish after both CPU configurations and package checks pass
+        run: |
+          $arguments = @('release','edit',$env:RELEASE_TAG,'--repo',$env:GITHUB_REPOSITORY,'--draft=false')
+          $arguments += '--prerelease='+$env:RELEASE_PRERELEASE
+          & gh @arguments
+          if ($LASTEXITCODE) { throw 'Release publication failed.' }

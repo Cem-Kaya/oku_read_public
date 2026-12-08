@@ -1,0 +1,75 @@
+# Release-gate install/uninstall test on disposable GitHub runners, never the
+# owner's installation. No app launch, screen capture, input or GPU operation.
+param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$PackageManifest,[Parameter(Mandatory)][string]$ReportDirectory)
+$ErrorActionPreference='Stop'
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows'){throw 'Run only on a disposable GitHub Windows runner.'}
+$application=Join-Path $env:LOCALAPPDATA 'Programs\OkuRead'
+$assets=Join-Path $env:LOCALAPPDATA 'OkuRead\assets'
+if((Test-Path -LiteralPath (Join-Path $application 'oku_read.exe')) -or (Test-Path -LiteralPath (Join-Path $assets 'active.txt'))){throw 'An existing installation was left untouched.'}
+$desktop=[Environment]::GetFolderPath([Environment+SpecialFolder]::DesktopDirectory,[Environment+SpecialFolderOption]::DoNotVerify)
+$programs=[Environment]::GetFolderPath([Environment+SpecialFolder]::Programs,[Environment+SpecialFolderOption]::DoNotVerify)
+if(-not [IO.Path]::IsPathFullyQualified($desktop) -or -not [IO.Path]::IsPathFullyQualified($programs)){throw 'Cannot resolve the current-user shortcut folders.'}
+$shortcuts=@((Join-Path $desktop 'OkuRead.lnk'),(Join-Path $programs 'OkuRead\OkuRead.lnk'))
+foreach($shortcut in $shortcuts){if(Test-Path -LiteralPath $shortcut){throw 'An existing shortcut was left untouched.'}}
+$shell=New-Object -ComObject WScript.Shell
+$expectedIcon=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '..\src\native\resources\okuread.ico') -Algorithm SHA256).Hash
+New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
+$package=Get-Content -LiteralPath $PackageManifest -Raw | ConvertFrom-Json
+$source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setup_manifest.hpp') -Raw
+$modelEntries=[regex]::Matches($source,'Asset(?: dictionary)?\{L"([^"]+)",L"[^"]*","([0-9a-f]{64})",(\d+)\}')
+if($modelEntries.Count -ne 11){throw 'Unexpected pinned model manifest.'}
+$rows=@()
+function Run-Msi([string[]]$Arguments,[string]$Log){
+ $start=[Diagnostics.ProcessStartInfo]::new();$start.FileName=Join-Path $env:WINDIR 'System32\msiexec.exe';$start.UseShellExecute=$false
+ foreach($argument in $Arguments){$start.ArgumentList.Add($argument)}
+ foreach($argument in @('/norestart','/L*v',$Log)){$start.ArgumentList.Add($argument)}
+ $process=[Diagnostics.Process]::Start($start)
+ try {if(-not $process.WaitForExit(1320000)){$process.Kill();throw 'Unattended MSI exceeded its independent deadline.'};return $process.ExitCode}
+ finally{$process.Dispose()}
+}
+try {
+ foreach($mode in @('quiet','basic','skip')){
+  $switch=if($mode -eq 'basic'){'/qb!'}else{'/qn'}
+  $row=[ordered]@{mode=$mode;passed=$false;gpu_preparation_expected=$false;app_launched=$false}
+  $rows+=,$row
+  $installArguments=@('/i',$Msi,$switch)
+  if($mode -ne 'quiet'){$installArguments+=('OKUREAD_EXTRA_MODELS='+$(if($mode -eq 'skip'){'0'}else{'1'}))}
+  $row.install_exit=Run-Msi $installArguments (Join-Path $ReportDirectory ($mode+'-install.log'))
+  if($row.install_exit -ne 0){throw 'Unattended installation failed.'}
+  foreach($entry in $package.payload){if((Get-FileHash -LiteralPath (Join-Path $application $entry.path) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256){throw 'Installed payload differs.'}}
+  $row.payload_files=@($package.payload).Count
+  foreach($shortcutPath in $shortcuts){
+   if(-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)){throw 'An installed shortcut is missing.'}
+   $shortcut=$shell.CreateShortcut($shortcutPath)
+   if(-not [string]::Equals($shortcut.TargetPath,(Join-Path $application 'oku_read.exe'),[StringComparison]::OrdinalIgnoreCase) -or -not [string]::Equals([IO.Path]::TrimEndingDirectorySeparator($shortcut.WorkingDirectory),[IO.Path]::TrimEndingDirectorySeparator($application),[StringComparison]::OrdinalIgnoreCase) -or -not [string]::IsNullOrEmpty($shortcut.Arguments)){throw 'Installed shortcut target, working directory or arguments differ.'}
+   if($shortcut.IconLocation -notmatch '^(.*),\s*0$'){throw 'Installed shortcut uses the wrong icon index.'}
+   $iconPath=$Matches[1].Trim('"')
+   if((Get-FileHash -LiteralPath $iconPath -Algorithm SHA256).Hash -ne $expectedIcon){throw 'Installed shortcut icon differs from the selected icon.'}
+  }
+  $row.start_menu_shortcut_verified=$true
+  $row.desktop_shortcut_verified=$true
+  $id=(Get-Content -LiteralPath (Join-Path $assets 'active.txt') -Raw).Trim()
+  if($id -notmatch '^[0-9a-f]{32}$'){throw 'Invalid active model generation.'}
+  $data=Join-Path (Join-Path $assets 'generations') $id
+  foreach($entry in $modelEntries){
+   if($mode -eq 'skip' -and $entry.Groups[1].Value -match '/(tiny|small)/'){if(Test-Path -LiteralPath (Join-Path $data $entry.Groups[1].Value)){throw 'Skipped optional asset was installed.'};continue}
+   $file=Get-Item -LiteralPath (Join-Path $data $entry.Groups[1].Value);if($file.Length -ne [long]$entry.Groups[3].Value -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Groups[2].Value){throw 'Installed model asset differs.'}}
+  $row.model_assets=if($mode -eq 'skip'){7}else{11}
+  $expectedOptional=if($mode -eq 'skip'){"tiny=0`nsmall=0`n"}else{"tiny=1`nsmall=1`n"}
+  if((Get-Content -LiteralPath (Join-Path $data 'optional-models.txt') -Raw) -cne $expectedOptional){throw 'Optional availability differs.'}
+  if($mode -eq 'skip' -and (Get-Content -LiteralPath (Join-Path (Split-Path $assets) 'settings.txt') -Raw) -notmatch 'extra_models=0'){throw 'Skip preference missing.'}
+  if(@(Get-ChildItem -LiteralPath (Join-Path $data 'engines') -Filter '*.plan' -ErrorAction SilentlyContinue).Count){throw 'Default installation prepared GPU engines.'}
+  if(@(Get-Process -Name 'oku_read','oku_read_worker','oku_read_setup_gpu' -ErrorAction SilentlyContinue).Count){throw 'Installer launched runtime or GPU preparation.'}
+  $startupKey=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
+  try {if($startupKey -and $null -ne $startupKey.GetValue('OkuRead',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)){throw 'Installer enabled startup.'}}
+  finally {if($startupKey){$startupKey.Dispose()}}
+  $row.uninstall_exit=Run-Msi @('/x',$Msi,$switch) (Join-Path $ReportDirectory ($mode+'-uninstall.log'))
+  if($row.uninstall_exit -ne 0 -or (Test-Path -LiteralPath (Join-Path $application 'oku_read.exe')) -or (Test-Path -LiteralPath (Join-Path $assets 'active.txt'))){throw 'Unattended uninstall failed.'}
+  foreach($shortcutPath in $shortcuts){if(Test-Path -LiteralPath $shortcutPath){throw 'Uninstall left an OkuRead shortcut behind.'}}
+  $row.shortcuts_removed=$true
+  $row.passed=$true
+ }
+ [pscustomobject]@{event='unattended_installer';passed=$true;modes=3;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Compress
+} finally {
+ [pscustomobject]@{schema=1;rows=$rows;passed=$rows.Count -eq 3 -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
+}

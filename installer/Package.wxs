@@ -1,0 +1,108 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="OkuRead" Manufacturer="Cem Kaya" Version="$(var.Version)" Language="1033"
+           UpgradeCode="B59FF586-0C12-470F-9C49-3A16549DDE65" Scope="perUser" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of OkuRead is already installed."
+                  AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute" />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Launch Condition="Installed OR VersionNT64" Message="OkuRead requires 64-bit Windows and a supported NVIDIA RTX GPU." />
+    <!-- Keep Restart Manager disabled: setup closes only verified current-user
+         processes inside INSTALLFOLDER, without OS-wide restart participation.
+         Original property: 1466749; no separate historical rationale recorded. -->
+    <Property Id="MSIRESTARTMANAGERCONTROL" Value="Disable" />
+    <Property Id="OKUREAD_EXTRA_MODELS" Secure="yes" />
+    <Property Id="OKUREAD_PREPARE_GPU" Value="0" Secure="yes" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Cem-Kaya/oku_read_public" />
+    <Icon Id="OkuReadIcon.ico" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="OkuReadIcon.ico" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="OkuRead" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="OkuReadStartMenu" Name="OkuRead">
+        <Component Id="StartMenu" Guid="*">
+          <Shortcut Id="OkuReadShortcut" Name="OkuRead" Target="[INSTALLFOLDER]oku_read.exe" WorkingDirectory="INSTALLFOLDER" Icon="OkuReadIcon.ico" IconIndex="0" />
+          <RemoveFolder Id="RemoveStartMenu" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\OkuRead\Installer" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcut" Guid="*">
+        <Shortcut Id="OkuReadDesktopShortcut" Name="OkuRead" Target="[INSTALLFOLDER]oku_read.exe" WorkingDirectory="INSTALLFOLDER" Icon="OkuReadIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKCU" Key="Software\OkuRead\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <Feature Id="OkuReadProduct" Title="OkuRead" Level="1">
+      <ComponentGroupRef Id="OkuReadPayload" />
+      <ComponentRef Id="StartMenu" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+    <Property Id="OKUREAD_LAUNCH" Secure="yes" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Start OkuRead" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="{}" After="CostFinalize" Sequence="ui" Condition="OKUREAD_LAUNCH = &quot;0&quot;" />
+    <SetProperty Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="{}" After="ExecuteAction" Sequence="ui" Condition="REMOVE ~= &quot;ALL&quot;" />
+    <CustomAction Id="CloseOkuRead" BinaryRef="SetupActions" DllEntry="CloseOkuRead" Execute="immediate" Return="check" />
+    <CustomAction Id="LaunchOkuRead" BinaryRef="SetupActions" DllEntry="LaunchOkuRead" Execute="immediate" Return="ignore" />
+    <Binary Id="SetupActions" SourceFile="$(var.ActionsDll)" />
+    <CustomAction Id="ScheduleModels" BinaryRef="SetupActions" DllEntry="ScheduleModels" Execute="immediate" Return="check" />
+    <CustomAction Id="RollbackModels" BinaryRef="SetupActions" DllEntry="RollbackModels" Execute="rollback" Return="check" Impersonate="yes" HideTarget="yes" />
+    <CustomAction Id="InstallModels" BinaryRef="SetupActions" DllEntry="InstallModels" Execute="deferred" Return="check" Impersonate="yes" HideTarget="yes" />
+    <CustomAction Id="CommitModels" BinaryRef="SetupActions" DllEntry="CommitModels" Execute="commit" Return="check" Impersonate="yes" HideTarget="yes" />
+    <CustomAction Id="RemoveModels" BinaryRef="SetupActions" DllEntry="RemoveModels" Execute="commit" Return="check" Impersonate="yes" HideTarget="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="CloseOkuRead" Before="InstallValidate" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="LaunchOkuRead" After="InstallFinalize" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE AND OKUREAD_LAUNCH &lt;&gt; &quot;0&quot; AND (UILevel &lt; 5) AND (OKUREAD_LAUNCH = &quot;1&quot; OR OKUREAD_WAS_RUNNING = &quot;1&quot;)" />
+      <Custom Action="ScheduleModels" After="CostFinalize" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RollbackModels" After="InstallFiles" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="InstallModels" After="RollbackModels" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CommitModels" After="InstallModels" Condition="NOT (REMOVE ~= &quot;ALL&quot;) AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveModels" Before="InstallFinalize" Condition="REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchOkuRead" Order="1" Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 AND NOT (REMOVE ~= &quot;ALL&quot;) AND OKUREAD_LAUNCH &lt;&gt; &quot;0&quot;" />
+      <ProgressText Action="InstallFiles" Message="Copying OkuRead files" />
+      <ProgressText Action="RemoveFiles" Message="Removing OkuRead files" />
+      <ProgressText Action="RemoveExistingProducts" Message="Removing the previous OkuRead version" />
+      <ProgressText Action="CreateShortcuts" Message="Creating OkuRead shortcuts" />
+      <ProgressText Action="RemoveShortcuts" Message="Removing OkuRead shortcuts" />
+      <ProgressText Action="WriteRegistryValues" Message="Saving OkuRead registration" />
+      <ProgressText Action="RemoveRegistryValues" Message="Removing OkuRead registration" />
+      <ProgressText Action="InstallValidate" Message="Checking OkuRead installation" />
+      <ProgressText Action="ProcessComponents" Message="Updating OkuRead components" />
+      <ProgressText Action="PublishProduct" Message="Publishing OkuRead installation" />
+      <ProgressText Action="PublishFeatures" Message="Publishing OkuRead features" />
+      <ProgressText Action="RegisterProduct" Message="Registering OkuRead" />
+      <ProgressText Action="RegisterUser" Message="Registering OkuRead user" />
+      <ProgressText Action="UnpublishFeatures" Message="Removing OkuRead feature registration" />
+      <ProgressText Action="UnregisterProduct" Message="Removing OkuRead product registration" />
+      <ProgressText Action="InstallInitialize" Message="Starting OkuRead installation" />
+      <ProgressText Action="InstallFinalize" Message="Finishing OkuRead installation" />
+      <ProgressText Action="InstallExecute" Message="Applying OkuRead changes" />
+      <ProgressText Action="Rollback" Message="Restoring the previous OkuRead installation" />
+      <ProgressText Action="RollbackCleanup" Message="Finishing OkuRead restoration" />
+      <ProgressText Action="CloseOkuRead" Message="Closing OkuRead" />
+      <ProgressText Action="LaunchOkuRead" Message="Starting OkuRead" />
+      <ProgressText Action="CostInitialize" Message="Checking installation requirements" />
+      <ProgressText Action="FileCost" Message="Checking OkuRead file sizes" />
+      <ProgressText Action="CostFinalize" Message="Checking available space" />
+      <ProgressText Action="FindRelatedProducts" Message="Checking previous OkuRead versions" />
+      <ProgressText Action="ValidateProductID" Message="Checking OkuRead product identity" />
+      <ProgressText Action="MigrateFeatureStates" Message="Preserving OkuRead options" />
+      <ProgressText Action="AllocateRegistrySpace" Message="Preparing OkuRead registration space" />
+      <ProgressText Action="SetODBCFolders" Message="Checking installation folders" />
+      <ProgressText Action="RemoveFolders" Message="Removing empty OkuRead folders" />
+      <ProgressText Action="CreateFolders" Message="Creating OkuRead folders" />
+      <ProgressText Action="UnpublishComponents" Message="Removing OkuRead component registration" />
+      <ProgressText Action="PublishComponents" Message="Publishing OkuRead components" />
+
+      <ProgressText Action="InstallModels" Template="[1]" Message="Downloading Medium and optional Tiny detector / Small recognizer models" />
+      <ProgressText Action="RollbackModels" Message="Restoring the previous model configuration" />
+      <ProgressText Action="RemoveModels" Message="Removing OkuRead models" />
+    </UI>
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+  </Package>
+</Wix>
