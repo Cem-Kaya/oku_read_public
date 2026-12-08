@@ -1,4 +1,5 @@
-# Build trees and IDE state (build outputs belong on Z:, see AGENTS.md)
+# Build trees, project-local work/cache dir and IDE state
+/.work/
 /build/
 /build-*/
 /out/

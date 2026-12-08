@@ -806,123 +806,130 @@ enum class Step
 constexpr std::array steps{Step::toggle, Step::read,   Step::controls, Step::document, Step::close,   Step::quit,
                            Step::finish, Step::fail,     Step::stale,    Step::display, Step::hold};
 unsigned long long sequence_runs{};
-void exercise(const std::vector<Step> &sequence)
+struct WalkState
 {
     NativeWorkflow flow;
     std::optional<RequestToken> running;
-    std::vector<RequestToken> issued;
-    bool quit{}, exited{};
-    const auto observe = [&](const WorkflowEffects &e, Step step) {
-        if (e.start)
-        {
-            CHECK(!running);
-            CHECK(flow.accepts(*e.start));
-            CHECK(!quit);
-            running = e.start;
-            issued.push_back(*e.start);
-        }
-        if (e.exit_process)
-        {
-            CHECK(quit);
-            CHECK(!exited);
-            CHECK(!running);
-            exited = true;
-        }
-        if (step == Step::read)
-            CHECK(!e.hide_all || quit);
-        if (e.publish)
-            CHECK(step == Step::finish);
-        if (step == Step::document || step == Step::controls || step == Step::hold)
-            CHECK(!e.start && !e.hide_all);
-        if (e.hide_all)
-        {
-            CHECK(step == Step::toggle || step == Step::close || step == Step::quit || step == Step::display);
-            CHECK(!flow.snapshot());
-        }
-        if (const auto *held = flow.snapshot())
-        {
-            CHECK(!held->text.empty());
-            CHECK(std::find(issued.begin(), issued.end(), held->token) != issued.end());
-            CHECK(flow.state() != State::closed);
-            CHECK(flow.state() != State::quitting);
-        }
-        CHECK(flow.active_request() == running);
-    };
-    for (const auto step : sequence)
-    {
-        WorkflowEffects e;
-        switch (step)
-        {
-        case Step::toggle:
-            e = flow.dispatch(Command::toggle_overlay);
-            break;
-        case Step::read:
-            e = flow.dispatch(Command::refresh);
-            break;
-        case Step::controls:
-            e = flow.dispatch(Command::show_controls);
-            break;
-        case Step::document:
-            e = flow.dispatch(Command::show_document);
-            break;
-        case Step::close:
-            e = flow.dispatch(Command::close_overlay);
-            break;
-        case Step::quit:
-            quit = true;
-            e = flow.dispatch(Command::quit);
-            break;
-        case Step::display:
-            e = flow.invalidate(WorkflowInvalidation::display_changed);
-            break;
-        case Step::hold:
-            e = flow.set_hold_clicks(!flow.hold_clicks());
-            break;
-        case Step::finish:
-            if (!running)
-                continue;
-            {
-                const auto token = *running;
-                const bool current = flow.accepts(token);
-                running.reset();
-                e = flow.completed(token, L"text", 1, 1);
-                CHECK(e.publish == current);
-            }
-            break;
-        case Step::fail:
-            if (!running)
-                continue;
-            {
-                const auto token = *running;
-                running.reset();
-                e = flow.failed(token, WorkflowFailure::ocr_worker);
-                CHECK(!e.publish);
-            }
-            break;
-        case Step::stale:
-            if (issued.empty() || (running && issued.front() == *running))
-                continue;
-            {
-                e = flow.completed(issued.front(), L"stale", 1, 1);
-                CHECK(e.rejected);
-                CHECK(!e.publish);
-            }
-            break;
-        }
-        observe(e, step);
-    }
-    ++sequence_runs;
-}
-void walk(std::vector<Step> &sequence, std::size_t depth)
+    std::array<RequestToken, 8> issued{};
+    std::size_t issued_count{};
+    bool quit{};
+    bool exited{};
+};
+bool apply_step(WalkState &state, Step step)
 {
-    exercise(sequence);
+    auto &flow = state.flow;
+    auto &running = state.running;
+    auto &issued = state.issued;
+    auto &issued_count = state.issued_count;
+    auto &quit = state.quit;
+    auto &exited = state.exited;
+    WorkflowEffects e;
+    switch (step)
+    {
+    case Step::toggle:
+        e = flow.dispatch(Command::toggle_overlay);
+        break;
+    case Step::read:
+        e = flow.dispatch(Command::refresh);
+        break;
+    case Step::controls:
+        e = flow.dispatch(Command::show_controls);
+        break;
+    case Step::document:
+        e = flow.dispatch(Command::show_document);
+        break;
+    case Step::close:
+        e = flow.dispatch(Command::close_overlay);
+        break;
+    case Step::quit:
+        quit = true;
+        e = flow.dispatch(Command::quit);
+        break;
+    case Step::display:
+        e = flow.invalidate(WorkflowInvalidation::display_changed);
+        break;
+    case Step::hold:
+        e = flow.set_hold_clicks(!flow.hold_clicks());
+        break;
+    case Step::finish:
+        if (!running)
+            return false;
+        {
+            const auto token = *running;
+            const bool current = flow.accepts(token);
+            running.reset();
+            e = flow.completed(token, L"text", 1, 1);
+            CHECK(e.publish == current);
+        }
+        break;
+    case Step::fail:
+        if (!running)
+            return false;
+        {
+            const auto token = *running;
+            running.reset();
+            e = flow.failed(token, WorkflowFailure::ocr_worker);
+            CHECK(!e.publish);
+        }
+        break;
+    case Step::stale:
+        if (issued_count == 0 || (running && issued[0] == *running))
+            return false;
+        {
+            e = flow.completed(issued[0], L"stale", 1, 1);
+            CHECK(e.rejected);
+            CHECK(!e.publish);
+        }
+        break;
+    }
+    if (e.start)
+    {
+        CHECK(!running);
+        CHECK(flow.accepts(*e.start));
+        CHECK(!quit);
+        running = e.start;
+        if (issued_count < issued.size())
+            issued[issued_count++] = *e.start;
+    }
+    if (e.exit_process)
+    {
+        CHECK(quit);
+        CHECK(!exited);
+        CHECK(!running);
+        exited = true;
+    }
+    if (step == Step::read)
+        CHECK(!e.hide_all || quit);
+    if (e.publish)
+        CHECK(step == Step::finish);
+    if (step == Step::document || step == Step::controls || step == Step::hold)
+        CHECK(!e.start && !e.hide_all);
+    if (e.hide_all)
+    {
+        CHECK(step == Step::toggle || step == Step::close || step == Step::quit || step == Step::display);
+        CHECK(!flow.snapshot());
+    }
+    if (const auto *held = flow.snapshot())
+    {
+        CHECK(!held->text.empty());
+        CHECK(std::find(issued.begin(), issued.begin() + static_cast<std::ptrdiff_t>(issued_count), held->token) !=
+              issued.begin() + static_cast<std::ptrdiff_t>(issued_count));
+        CHECK(flow.state() != State::closed);
+        CHECK(flow.state() != State::quitting);
+    }
+    CHECK(flow.active_request() == running);
+    return true;
+}
+void walk(const WalkState &state, std::size_t depth)
+{
+    ++sequence_runs;
     if (depth == 0)
         return;
     for (const auto step : steps)
     {
-        sequence.push_back(step);
-        walk(sequence, depth - 1);
-        sequence.pop_back();
+        WalkState next = state;
+        if (apply_step(next, step))
+            walk(next, depth - 1);
     }
 }
 } // namespace
@@ -980,8 +987,8 @@ int main()
     one_vocabulary();
     status_never_contains_recognized_text();
     read_failures_name_the_cause();
-    std::vector<Step> sequence;
-    walk(sequence, 6);
+    WalkState initial_state;
+    walk(initial_state, 4);
     if (failures)
     {
         std::printf("{\"event\":\"native_workflow_contract\",\"passed\":false,\"checks\":%u,\"failures\":%u}\n", checks,

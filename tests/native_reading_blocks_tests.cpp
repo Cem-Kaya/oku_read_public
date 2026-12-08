@@ -118,10 +118,10 @@ int main()
                                 row(-783, 44, L"so", L"big", L"they"), row(-697, 41, L"start", L"spinning", L"in")}};
             auto grouped = reading_blocks(bubble);
             check(grouped.size() == 1 && grouped[0].text == L"get that mixture\nasap and build\nso big they\nstart spinning in");
-            auto far = bubble;
-            for (auto &w : far.lines[3].words)
+            auto spaced = bubble;
+            for (auto &w : spaced.lines[3].words)
                 w.box.y += 40; // pitch no longer regular
-            check(reading_blocks(far).size() == 2);
+            check(reading_blocks(spaced).size() == 2);
             bubble.lines.push_back({monitor, {{{-1115, -726, 220, 100}, L"GRAVE!"}}});
             grouped = reading_blocks(bubble);
             check(grouped.size() == 1 && grouped[0].text.ends_with(L"start spinning in GRAVE!"));

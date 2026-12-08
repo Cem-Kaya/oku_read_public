@@ -3,8 +3,10 @@ metadata caps, trailer measurements, truncations and size bounds. Every
 case compares oracle vs helper on exit code and full stdout bytes in both
 --stdin (error code + reader offset) and --native-app-stdout modes.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -12,21 +14,104 @@ import sys
 sys.path.insert(0, __file__.rsplit("\\", 1)[0] if "\\" in __file__ else __file__.rsplit("/", 1)[0])
 from native_decoder_wirelib import ORACLE, HELPER, build_payload, grid_words
 
+MODE_IDS = {
+    "--native-app-stdout": 0,
+    "--stdin": 1,
+    "--native-stdout": 2,
+}
+MAX_BATCH_PAYLOAD = 4 * 1024 * 1024
+
 fails = []
 total = 0
+queued = []
+
+
+class BatchClient:
+    def __init__(self, binary):
+        self.p = subprocess.Popen(
+            [binary, "--differential-batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        )
+
+    def _read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.p.stdout.read(n - len(buf))
+            if not chunk:
+                raise RuntimeError("Batch decoder closed unexpectedly")
+            buf += chunk
+        return bytes(buf)
+
+    def call(self, mode_id, payload):
+        self.p.stdin.write(struct.pack("<II", mode_id, len(payload)))
+        if payload:
+            self.p.stdin.write(payload)
+        self.p.stdin.flush()
+        rc, out_len, err_len = struct.unpack("<III", self._read_exact(12))
+        out = self._read_exact(out_len) if out_len else b""
+        if err_len:
+            self._read_exact(err_len)
+        return rc, out
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(timeout=15)
+        except Exception:
+            self.p.kill()
+            self.p.wait(timeout=5)
 
 
 def check(label, payload, args=("--stdin", "--native-app-stdout")):
     global total
     for mode in args:
         total += 1
-        a = subprocess.run([ORACLE, mode], input=payload, capture_output=True, timeout=120)
-        b = subprocess.run([HELPER, mode], input=payload, capture_output=True, timeout=120)
-        if a.returncode != b.returncode or a.stdout != b.stdout:
-            fails.append({"label": label, "mode": mode, "oracle_exit": a.returncode, "helper_exit": b.returncode,
-                          "oracle": a.stdout[:200].decode(errors="replace"),
-                          "helper": b.stdout[:200].decode(errors="replace")})
-            print("MISMATCH", label, mode, a.returncode, b.returncode, flush=True)
+        if len(payload) > MAX_BATCH_PAYLOAD or mode not in MODE_IDS:
+            a = subprocess.run([ORACLE, mode], input=payload, capture_output=True, timeout=120)
+            b = subprocess.run([HELPER, mode], input=payload, capture_output=True, timeout=120)
+            if a.returncode != b.returncode or a.stdout != b.stdout:
+                fails.append({"label": label, "mode": mode, "oracle_exit": a.returncode, "helper_exit": b.returncode,
+                              "oracle": a.stdout[:200].decode(errors="replace"),
+                              "helper": b.stdout[:200].decode(errors="replace")})
+                print("MISMATCH", label, mode, a.returncode, b.returncode, flush=True)
+        else:
+            queued.append((label, mode, payload))
+
+
+def flush_queued():
+    if not queued:
+        return
+    workers = min(4, max(1, os.cpu_count() or 2), len(queued))
+    shards = [queued[i::workers] for i in range(workers)]
+
+    def run_shard(items):
+        shard_fails = []
+        o = BatchClient(ORACLE)
+        h = BatchClient(HELPER)
+        try:
+            for label, mode, payload in items:
+                mode_id = MODE_IDS[mode]
+                a_rc, a_out = o.call(mode_id, payload)
+                b_rc, b_out = h.call(mode_id, payload)
+                if a_rc != b_rc or a_out != b_out:
+                    shard_fails.append({
+                        "label": label, "mode": mode, "oracle_exit": a_rc, "helper_exit": b_rc,
+                        "oracle": a_out[:200].decode(errors="replace"),
+                        "helper": b_out[:200].decode(errors="replace"),
+                    })
+                    print("MISMATCH", label, mode, a_rc, b_rc, flush=True)
+        finally:
+            o.close()
+            h.close()
+        return shard_fails
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for shard_fails in pool.map(run_shard, shards):
+            fails.extend(shard_fails)
+    queued.clear()
 
 
 def word(**over):
@@ -146,6 +231,8 @@ for i in range(200):
 check("document-too-large", build_payload(doc_words, page=(0, 0, 20000, 20000)),
       args=("--native-app-stdout", "--native-stdout"))
 
+flush_queued()
+fails.sort(key=lambda item: (item["label"], item["mode"]))
 print(json.dumps({"total": total, "fails": fails}, indent=1))
 print("digest", hashlib.sha256(json.dumps(fails).encode()).hexdigest())
 sys.exit(1 if fails else 0)

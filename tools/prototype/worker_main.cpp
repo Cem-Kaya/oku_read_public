@@ -31,7 +31,7 @@ void trace_worker_exception(std::string_view message) noexcept {
         if(!on_isolated_test_desktop())return;
         wchar_t path[32768]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_PIPELINE_TRACE",path,32768);
         if(!n || n>=32768)return;
-        const std::wstring name(path);if(!name.starts_with(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\") || name.find(L"..")!=name.npos)return;
+        const std::wstring name(path);if(!installation::is_under_evidence(std::filesystem::path(name)))return;
         const auto digest=hex_digest(sha256(std::as_bytes(std::span(message.data(),message.size()))));
         std::ofstream out{std::filesystem::path(path),std::ios::app};
         out<<"{\"event\":\"worker_exception_identity\",\"cuda_error\":"<<static_cast<int>(cudaPeekAtLastError())<<",\"sha256\":\""<<digest<<"\"}\n";
@@ -86,7 +86,7 @@ void model_memory_trace(const char* event,const std::array<size_t,4>& bytes,std:
     wchar_t name[1024]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_MODEL_MEMORY_LOG",name,1024);
     if(n){
         auto path=std::filesystem::path(name).lexically_normal();path.make_preferred();
-        if(n>=1024 || !path.wstring().starts_with(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\") || path.wstring().find(L"..")!=std::wstring::npos)throw std::invalid_argument("Private model-memory path invalid.");
+        if(n>=1024 || !installation::is_under_evidence(path))throw std::invalid_argument("Private model-memory path invalid.");
         std::ofstream log(path,std::ios::app);log<<row;if(!log)throw std::runtime_error("Private model-memory trace failed.");
     }
 }

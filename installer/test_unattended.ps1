@@ -1,6 +1,11 @@
 # Release-gate install/uninstall test on disposable GitHub runners, never the
 # owner's installation. No app launch, screen capture, input or GPU operation.
-param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$PackageManifest,[Parameter(Mandatory)][string]$ReportDirectory)
+param(
+    [Parameter(Mandatory)][string]$Msi,
+    [Parameter(Mandatory)][string]$PackageManifest,
+    [Parameter(Mandatory)][string]$ReportDirectory,
+    [ValidateSet('all','quiet','skip')][string]$Mode='all'
+)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows'){throw 'Run only on a disposable GitHub Windows runner.'}
 $application=Join-Path $env:LOCALAPPDATA 'Programs\OkuRead'
@@ -27,8 +32,9 @@ function Run-Msi([string[]]$Arguments,[string]$Log){
  try {if(-not $process.WaitForExit(1320000)){$process.Kill();throw 'Unattended MSI exceeded its independent deadline.'};return $process.ExitCode}
  finally{$process.Dispose()}
 }
+$modes = if($Mode -eq 'all'){@('quiet','skip')}else{@($Mode)}
 try {
- foreach($mode in @('quiet','basic','skip')){
+ foreach($mode in $modes){
   $switch=if($mode -eq 'basic'){'/qb!'}else{'/qn'}
   $row=[ordered]@{mode=$mode;passed=$false;gpu_preparation_expected=$false;app_launched=$false}
   $rows+=,$row
@@ -69,7 +75,7 @@ try {
   $row.shortcuts_removed=$true
   $row.passed=$true
  }
- [pscustomobject]@{event='unattended_installer';passed=$true;modes=3;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Compress
+ [pscustomobject]@{event='unattended_installer';passed=$true;mode=$Mode;modes=$modes.Count;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Compress
 } finally {
- [pscustomobject]@{schema=1;rows=$rows;passed=$rows.Count -eq 3 -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
+ [pscustomobject]@{schema=1;mode=$Mode;expected_modes=$modes.Count;rows=$rows;passed=$rows.Count -eq $modes.Count -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
 }

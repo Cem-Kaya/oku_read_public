@@ -10,7 +10,7 @@ import uuid
 import zipfile
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-DATA = pathlib.Path("Z:/Projects/OkuRead/local-work-data")
+DATA = pathlib.Path(os.environ.get("OKUREAD_WORK_DIR") or (ROOT / ".work"))
 
 def digest(path: pathlib.Path) -> str:
     checksum = hashlib.sha256()
@@ -35,12 +35,13 @@ def store(path: pathlib.Path, payload: bytes) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream-data", type=pathlib.Path, required=True)
+    parser.add_argument("--tensorrt-root", type=pathlib.Path, default=pathlib.Path(os.environ.get("TENSORRT_ROOT") or (DATA / "sdks/tensorrt")))
     args = parser.parse_args()
     pins = json.loads((ROOT / "third_party/okuflow/scripts/uct/pins.json").read_text())
     archive = args.upstream_data / "ocr-deps" / pins["tensorrt"]["archive"]
     if digest(archive) != pins["tensorrt"]["sha256"]:
         raise RuntimeError("Pinned TensorRT archive digest mismatch.")
-    sdk = DATA / "sdks" / "tensorrt-11.4.0.106"
+    sdk = args.tensorrt_root
     manifest = {"schema": 1, "tensorrt_archive_sha256": pins["tensorrt"]["sha256"], "files": {}}
     with zipfile.ZipFile(archive) as bundle:
         for entry in bundle.infolist():

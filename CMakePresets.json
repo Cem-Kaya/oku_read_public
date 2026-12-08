@@ -10,7 +10,7 @@
       "name": "msvc-cpu",
       "displayName": "Headless CPU validation",
       "generator": "Ninja",
-      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "OKUREAD_ENABLE_CUDA": "OFF",
@@ -20,26 +20,36 @@
     {
       "name": "msvc-cuda-debug",
       "inherits": "msvc-cpu",
-      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
-        "OKUREAD_ENABLE_CUDA": "ON"
+        "OKUREAD_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
       }
     },
     {
       "name": "msvc-cuda-release",
       "inherits": "msvc-cuda-debug",
-      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release"
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "75-real;86-real;89-real;120-real;120-virtual"
       }
     },
     {
       "name": "msvc-prototype",
       "inherits": "msvc-cuda-release",
-      "binaryDir": "Z:/Projects/OkuRead/local-work-data/build/${presetName}",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
-        "OKUREAD_ENABLE_PROTOTYPE": "ON",
-        "CMAKE_PREFIX_PATH": "C:/Qt/6.12.0/msvc2022_64"
+        "OKUREAD_ENABLE_PROTOTYPE": "ON"
+      }
+    },
+    {
+      "name": "msvc-prototype-dev",
+      "displayName": "Fast local GPU prototype (native arch only)",
+      "inherits": "msvc-prototype",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CUDA_ARCHITECTURES": "native"
       }
     }
   ],
@@ -59,6 +69,10 @@
     {
       "name": "msvc-prototype",
       "configurePreset": "msvc-prototype"
+    },
+    {
+      "name": "msvc-prototype-dev",
+      "configurePreset": "msvc-prototype-dev"
     }
   ],
   "testPresets": [
@@ -72,6 +86,9 @@
       },
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
       }
     },
     {
@@ -84,6 +101,9 @@
       },
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
       }
     },
     {
@@ -96,6 +116,9 @@
       },
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
       }
     },
     {
@@ -108,6 +131,24 @@
       },
       "output": {
         "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
+      }
+    },
+    {
+      "name": "msvc-prototype-dev",
+      "configurePreset": "msvc-prototype-dev",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8
       }
     }
   ]

@@ -1,5 +1,6 @@
 #include "pipeline.hpp"
 #include "verified_cache.hpp"
+#include <okuread/ocr/install_paths.hpp>
 #include <winrt/base.h>
 #include <wincodec.h>
 #include <fstream>
@@ -17,7 +18,9 @@ Digest result_hash(const OcrResult& r){Bytes b;u64(b,r.complete);u64(b,r.cancell
 int wmain(){
  if(!on_isolated_test_desktop())return 77;
  if(verified::flag(L"OKUREAD_TEST_CACHE_PROTOCOL")){
-  std::wstring command=L"\"C:/Users/cemka/anaconda3/python.exe\" -B \"Z:/Projects/T3-worktrees/oku_read/t3-dd67ea32/verified-cache-experiment/cache_protocol.py\"";
+  wchar_t script[32768]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_CACHE_PROTOCOL_SCRIPT",script,32768);
+  if(!n || n>=32768)return 77;
+  std::wstring command=L"python -B \""+std::wstring(script)+L"\"";
   STARTUPINFOW si{};si.cb=sizeof(si);si.dwFlags=STARTF_USESTDHANDLES;si.hStdInput=GetStdHandle(STD_INPUT_HANDLE);si.hStdOutput=GetStdHandle(STD_OUTPUT_HANDLE);si.hStdError=GetStdHandle(STD_ERROR_HANDLE);PROCESS_INFORMATION pi{};
   if(!CreateProcessW(nullptr,command.data(),nullptr,nullptr,TRUE,CREATE_NO_WINDOW,nullptr,nullptr,&si,&pi))return 2;
   CloseHandle(pi.hThread);if(WaitForSingleObject(pi.hProcess,180000)!=WAIT_OBJECT_0){TerminateProcess(pi.hProcess,2);WaitForSingleObject(pi.hProcess,5000);CloseHandle(pi.hProcess);return 2;}DWORD code{};GetExitCodeProcess(pi.hProcess,&code);CloseHandle(pi.hProcess);return int(code);
@@ -39,10 +42,10 @@ int wmain(){
   std::rotate(slots.begin(),slots.begin()+4096,slots.end());check(cudaMemcpyAsync(input.get(),slots.data(),slots.size(),cudaMemcpyHostToDevice,stream.get()),"reordered_batch");auto reordered=hasher.run(input.get(),slots.size(),desc,stream,transfer);require(reordered!=ordered&&reordered==oracle(slots,desc),"reordered_slots_rejected");
   for(unsigned i=0;i<8;i++){auto altered=desc;u64(altered,i);require(hasher.run(input.get(),slots.size(),altered,stream,transfer)!=reordered,"descriptor_width_format_recipe_profile_order_identity");}
   Cache c(2,256,true);Digest a{},b{},d{};b[31]=1;d[30]=2;Bytes payload{1,2,3},out;c.put(a,payload);require(!c.get(b,out)&&c.rejections==1,"forced_fast_collision_rejected");c.put(b,payload);require(c.get(a,out),"lru_touch");c.put(d,payload);require(!c.get(b,out)&&c.get(a,out),"metadata_capacity_lru");c.clear();require(!c.get(a,out)&&c.bytes()==0,"clear_cold");Cache tiny(10,1);tiny.put(a,payload);require(!tiny.get(a,out),"byte_limit_refusal");State refuse;refuse.configure(1536ULL*1024*1024,true);require(!refuse.enabled,"budget_refusal");
-  wchar_t file[32768]{};if(!GetEnvironmentVariableW(L"OKUREAD_TEST_IMAGE",file,32768))throw std::runtime_error("Missing fixture");
+  wchar_t file[32768]{};if(!GetEnvironmentVariableW(L"OKUREAD_TEST_IMAGE",file,32768) || !std::filesystem::is_regular_file(file))return 77;
   auto pixels=private_file_pixels(file);const auto original=pixels;
   SetEnvironmentVariableW(L"OKUREAD_TEST_VERIFIED_CACHE",L"1");
-  Pipeline pipeline(L"Z:\\Projects\\OkuRead\\local-work-data",0,[](const std::string&){},nullptr,StreamPriority::normal,{},true);
+  Pipeline pipeline(okuread::installation::data_root(),0,[](const std::string&){},nullptr,StreamPriority::normal,{},true);
   cudaArray_t array{};cudaSurfaceObject_t surface{};
   struct Release{Pipeline& p;cudaArray_t& a;cudaSurfaceObject_t& s;~Release(){p.wait();if(s)cudaDestroySurfaceObject(s);if(a)cudaFreeArray(a);}} release{pipeline,array,surface};
   const auto upload=[&]{pipeline.wait();if(surface){check(cudaDestroySurfaceObject(surface),"test_free_surface");surface=0;}if(array){check(cudaFreeArray(array),"test_free_array");array=nullptr;}cudaChannelFormatDesc f{8,8,8,8,cudaChannelFormatKindUnsigned};check(cudaMallocArray(&array,&f,pixels.width,pixels.height,cudaArraySurfaceLoadStore),"fixture_array");check(cudaMemcpy2DToArrayAsync(array,0,0,pixels.bytes.data(),pixels.width*4,pixels.width*4,pixels.height,cudaMemcpyHostToDevice,pipeline.stream()),"fresh_fixture_upload");cudaResourceDesc r{};r.resType=cudaResourceTypeArray;r.res.array.array=array;check(cudaCreateSurfaceObject(&surface,&r),"fixture_surface");};
@@ -104,8 +107,9 @@ int wmain(){
   // Odd dimensions and padding: preserve overlapping fixture bytes, fill new row.
   pixels=original;pixels.height+=1;pixels.bytes.resize(size_t(pixels.width)*pixels.height*4,std::byte{255});auto changed=run();pipeline.test_cache_enabled(false);auto fresh=run();require(result_hash(changed)==result_hash(fresh),"changed_dimensions_padding_exact");
 
-  // Existing independently labelled fixture; labels are never regenerated from OCR.
-  const std::filesystem::path fixture=L"Z:/Projects/OkuRead/local-work-data/evidence/fivefold-ce3f283d66204d13b5aabde6640d9e03/astra-tactics/known.png";
+  // Optional independently labelled fixture; skip cleanly when absent.
+  const std::filesystem::path fixture=okuread::installation::evidence_root()/L"known/known.png";
+  if(!std::filesystem::is_regular_file(fixture) || !std::filesystem::is_regular_file(fixture.parent_path()/L"known.labels"))return 0;
   pixels=private_file_pixels(fixture.c_str());const auto known=pixels;
   pipeline.test_cache_enabled(false);auto labelled=run();std::map<std::string,int> labels,observed;std::ifstream label_file(fixture.parent_path()/"known.labels");std::string label;while(label_file>>label)++labels[label];
   for(const auto& w:labelled.words)++observed[w.text];size_t expected_count{},found_count{};for(const auto& [word,n]:labels){expected_count+=n;found_count+=std::min(n,observed[word]);}

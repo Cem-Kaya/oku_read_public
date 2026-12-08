@@ -6,7 +6,7 @@
 
 B (and A) are Release build directories that contain the scorer commit
 (oku_read_image_diagnostic.exe with OKUREAD_TEST_FIT_REFERENCE support).
-O must be a NEW folder under Z:/Projects/OkuRead/local-work-data/evidence/.
+O must be a NEW folder under <work>/evidence/ (OKUREAD_WORK_DIR or <repo>/.work).
 
 What it measures, on the four owner targets (rerender-targets/):
  1. Fit of the product's REAL drawn overlay against frozen source ink. Each
@@ -51,7 +51,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import rerender_reference  # noqa: E402
 
-ROOT = Path('Z:/Projects/OkuRead/local-work-data')
+ROOT = Path(os.environ.get('OKUREAD_WORK_DIR') or (HERE.parents[1] / '.work'))
 EVIDENCE = ROOT / 'evidence'
 TARGETS = EVIDENCE / 'ui-council-20261128/rerender-targets'
 # Published scorer run of 68d211c (rounds 1-6, before any round 7 change). A
@@ -96,7 +96,12 @@ def host(build, folder, args, env_extra, timeout_ms=600000):
     folder.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith('OKUREAD_TEST_')}
     env.update(env_extra)
-    env['PATH'] = str(ROOT / 'sdks/cuda-12.9/bin') + ';' + env['PATH']
+    cuda_path = os.environ.get('CUDA_PATH')
+    if cuda_path:
+        cuda_root = Path(cuda_path)
+        cuda_bins = [str(p) for p in (cuda_root / 'bin/x64', cuda_root / 'bin') if p.is_dir()]
+        if cuda_bins:
+            env['PATH'] = ';'.join(cuda_bins) + ';' + env['PATH']
     cmd = [str(Path(build) / 'oku_read_desktop_host.exe'), str(folder).replace('/', '\\'), str(timeout_ms)] + args
     began = time.monotonic()
     done = sp.run(cmd, env=env, capture_output=True, creationflags=sp.CREATE_NO_WINDOW, timeout=timeout_ms / 1000 + 120)

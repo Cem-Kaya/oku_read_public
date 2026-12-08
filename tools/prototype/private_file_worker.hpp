@@ -130,7 +130,7 @@ int private_file_worker(const wchar_t* path) {
             if(GetEnvironmentVariableW(L"OKUREAD_TEST_CLOCK_LOAD_ONLY",isolated_clock,2)==1 && isolated_clock[0]==L'1'){
                 pipeline->wait();wchar_t load_path[1024]{};const auto length=GetEnvironmentVariableW(L"OKUREAD_TEST_CLOCK_LOAD_TRACE",load_path,1024);
                 const std::wstring name(load_path);
-                if(!length || length>=1024 || !name.starts_with(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\") || name.find(L"..")!=name.npos)throw std::invalid_argument("Clock stop trace path invalid.");
+                if(!length || length>=1024 || !installation::is_under_evidence(std::filesystem::path(name)))throw std::invalid_argument("Clock stop trace path invalid.");
                 LARGE_INTEGER tick{},frequency{};QueryPerformanceCounter(&tick);QueryPerformanceFrequency(&frequency);
                 {std::ofstream log(std::filesystem::path(name),std::ios::app);log<<std::format("{{\"event\":\"clock_load_stopped\",\"pid\":{},\"request\":{},\"tick_ms\":{},\"qpc\":{},\"qpc_frequency\":{}}}\n",GetCurrentProcessId(),command.token.request,GetTickCount64(),tick.QuadPart,frequency.QuadPart);if(!log)throw std::runtime_error("Clock stop trace write failed.");}
                 Sleep(5000); // Isolate decay before any file decode, upload or OCR.
@@ -162,7 +162,7 @@ int private_file_worker(const wchar_t* path) {
                 check(cudaEventSynchronize(wake_image.ready),"private_image_ready_wait");
                 const auto image_tick=GetTickCount64();finish_wake();
                 wchar_t trace[1024]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_CLOCK_LOAD_TRACE",trace,1024);
-                const std::wstring name(trace);if(n && n<1024 && name.starts_with(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\") && name.find(L"..")==name.npos){
+                const std::wstring name(trace);if(n && n<1024 && installation::is_under_evidence(std::filesystem::path(name))){
                     std::ofstream log(std::filesystem::path(name),std::ios::app);log<<std::format("{{\"event\":\"wake_image_available\",\"request\":{},\"image_tick_ms\":{},\"joined_tick_ms\":{}}}\n",command.token.request,image_tick,GetTickCount64());if(!log)throw std::runtime_error("Private image-ready trace failed.");
                 }
             }else {if(through_image)check(cudaStreamSynchronize(upload_stream),"private_upload_drain");pipeline->wait();}
@@ -170,7 +170,7 @@ int private_file_worker(const wchar_t* path) {
             stage=4;
             wchar_t trace_path[1024]{};const auto trace_size=GetEnvironmentVariableW(L"OKUREAD_TEST_PIPELINE_TRACE",trace_path,1024);
             const std::wstring trace_name(trace_path);const bool profile=trace_size>0 && trace_size<1024;
-            if(trace_size && (!profile || !trace_name.starts_with(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\") || trace_name.find(L"..")!=std::wstring::npos))throw std::invalid_argument("Private timing trace must stay in local evidence.");
+            if(trace_size && (!profile || !installation::is_under_evidence(std::filesystem::path(trace_name))))throw std::invalid_argument("Private timing trace must stay in local evidence.");
             PipelineTiming detail;
             const auto result=pipeline->analyze({surface,static_cast<int>(pixels.width),static_cast<int>(pixels.height),0,80,nullptr,0},{},2,cancel,[](const std::string&){},true,{},{},profile?&detail:nullptr);
             mark(ipc::WorkerTiming::ocr);timing.detector_calls=result.detector_calls;timing.recognizer_calls=result.recognizer_calls;

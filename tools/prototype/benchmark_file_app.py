@@ -38,7 +38,7 @@ def run(directory, image, repeats, expected, preload=False, reading_caption=Fals
     if short_gap:assert not gaps and not auto_interval
     if gaps or short_gap:
         if gaps:assert len(gaps) == repeats and all(type(g) in (int, float) and 0 <= g <= 60 for g in gaps)
-        from fivefold_nvml import Nvml
+        from nvml import Nvml
         telemetry = Nvml()
         if os.environ.get('OKUREAD_TEST_CLOCK_TRACE'):
             def clock_trace():

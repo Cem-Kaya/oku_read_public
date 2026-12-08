@@ -46,7 +46,7 @@ retain their own license terms, which are included in the installation.
 
 ## Requirements and current limits
 
-- 64-bit Windows and a supported NVIDIA RTX GPU with a compatible CUDA 12.9 driver.
+- 64-bit Windows and a supported NVIDIA RTX GPU with a compatible CUDA 12.9+ driver.
 - Every enabled display must currently be driven by a supported NVIDIA GPU.
   Displays driven by an Intel or AMD integrated GPU are not yet supported.
 - Device preparation covers the RTX 2060, RTX 3050 family, RTX 4090 and RTX 5070 Ti
@@ -116,20 +116,19 @@ visible without that exclusion.
 ## Source code
 
 This repository holds the OkuRead source code and the official Windows
-installers. OkuRead builds on 64-bit Windows with Visual Studio 2022 (MSVC),
-CMake, Ninja and Python 3.12. The NVIDIA application build also needs CUDA 12.9
-and TensorRT. The `msvc-cpu` preset builds and tests the core without either.
+installers. OkuRead builds on 64-bit Windows with Visual Studio 2022 or 2026 (MSVC),
+CMake, Ninja and Python 3.11+. The NVIDIA application build also needs a global
+CUDA Toolkit (12.9+, via `CUDA_PATH`) and TensorRT SDK (via `TENSORRT_ROOT`).
+The `msvc-cpu` preset builds and tests the core and Win32 front end without either.
 
-The CMake presets write build output under
-`Z:/Projects/OkuRead/local-work-data`. Map a Z: drive to any empty folder
-before configuring, as the CI workflow does. From a Visual Studio developer
-PowerShell prompt:
+The CMake presets write build output under `.work/build/<preset>` inside the
+checkout (gitignored, overridable via `OKUREAD_WORK_DIR`). From a Visual Studio
+developer PowerShell prompt:
 
 ```powershell
-subst Z: C:\okuread-work
 cmake --preset msvc-cpu
-cmake --build Z:/Projects/OkuRead/local-work-data/build/msvc-cpu
-ctest --test-dir Z:/Projects/OkuRead/local-work-data/build/msvc-cpu -L '^window-free$' --output-on-failure
+cmake --build .work/build/msvc-cpu
+ctest --test-dir .work/build/msvc-cpu -L '^window-free$' --output-on-failure
 ```
 
 Design notes are in [docs](docs/core-implementation.md) and the

@@ -23,6 +23,7 @@
 #include "isolated_desktop.hpp"
 #include <windows.h>
 #include <cstdio>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -133,6 +134,127 @@ int resident() {
         if (!write_all(&size, sizeof(size)) || !write_all(response.data(), response.size())) return 1;
     }
 }
+std::string format_coverage_line(const Coverage& c) {
+    char buf[1024]{};
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "{\"event\":\"native_source_coverage\",\"monitors\":%u,\"recognized_words\":%u,\"displayed_words\":%u,"
+        "\"displayed_lines\":%u,\"uncertain_words\":%u,\"geometry_words\":%u,\"ink_words\":%u,\"curved_words\":%u,"
+        "\"rotated_words\":%u,\"unsupported_token_words\":%u,\"invalid_box_words\":%u,\"overlap_words\":%u,"
+        "\"budget_words\":%u,\"omitted_words\":%u,\"reading_only_words\":%u,\"reading_only_ink_words\":%u,"
+        "\"reading_only_curved_words\":%u,\"reading_only_rotated_words\":%u}\r\n",
+        c.monitors, c.recognized_words, c.displayed_words, c.displayed_lines, c.uncertain_words,
+        c.geometry_words, c.ink_words, c.curved_words, c.rotated_words, c.unsupported_token_words,
+        c.invalid_box_words, c.overlap_words, c.budget_words, c.omitted_words(), c.reading_only_words,
+        c.reading_only_ink_words, c.reading_only_curved_words, c.reading_only_rotated_words);
+    return n > 0 ? std::string(buf, static_cast<std::size_t>(n)) : std::string{};
+}
+
+struct BatchReply {
+    std::uint32_t exit_code{};
+    std::vector<std::byte> out;
+    std::string err;
+};
+
+BatchReply run_mode_bytes(std::uint32_t mode_id, const std::vector<std::byte>& bytes) {
+    BatchReply reply;
+    const bool app_stdout = mode_id == 0;
+    const bool stdin_mode = mode_id == 1;
+    const bool native_stdout = mode_id == 2;
+    const bool native_source = mode_id == 3;
+    const bool native_batch = mode_id == 4 || mode_id == 5;
+    const bool retain_readable = mode_id == 5;
+    if (!app_stdout && !stdin_mode && !native_stdout && !native_source && !native_batch) {
+        reply.exit_code = 77;
+        return reply;
+    }
+    ipc::Reader reader{bytes};
+    try {
+        const auto value = decode_snapshot(reader);
+        std::size_t words{}, characters{};
+        for (const auto& page : value.pages)
+            for (const auto& word : page.words) { ++words; characters += word.text.size(); }
+        if (app_stdout) {
+            auto out = encode_app_stdout(value);
+            reply.exit_code = static_cast<std::uint32_t>(out.code);
+            if (out.code == 0) reply.out = std::move(out.bytes);
+            return reply;
+        }
+        if (native_source || native_batch) {
+            if (native_batch) {
+                const auto exported = export_source_lines(value, retain_readable);
+                reply.err = format_coverage_line(exported.coverage);
+                reply.out = okuread::reading_fixture::encode_source_lines(exported.batch);
+            } else {
+                reply.out = source_line(value);
+            }
+            reply.exit_code = 0;
+            return reply;
+        }
+        if (native_stdout) {
+            std::size_t accepted{};
+            for (const auto& page : value.pages)
+                for (const auto& word : page.words) accepted += word.can_read() ? 1 : 0;
+            if (!accepted) { reply.exit_code = 2; return reply; }
+            const auto document = std::wstring(L"Screen snapshot \u2014 capture and OCR are stopped\n") +
+                                  reading_text(value, false);
+            const auto count = static_cast<std::uint32_t>(document.size());
+            if (count > 524288) { reply.exit_code = 2; return reply; }
+            reply.out.resize(sizeof(count) + document.size() * sizeof(wchar_t));
+            std::memcpy(reply.out.data(), &count, sizeof(count));
+            std::memcpy(reply.out.data() + sizeof(count), document.data(), document.size() * sizeof(wchar_t));
+            reply.exit_code = 0;
+            return reply;
+        }
+        char buf[512]{};
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "{\"event\":\"native_snapshot_decode\",\"passed\":true,\"monitors\":%zu,\"words\":%zu,\"characters\":%zu,\"payload_bytes\":%zu,\"text_saved\":false,\"windows_created\":false}\r\n",
+            value.pages.size(), words, characters, bytes.size());
+        if (n > 0) {
+            reply.out.resize(static_cast<std::size_t>(n));
+            std::memcpy(reply.out.data(), buf, static_cast<std::size_t>(n));
+        }
+        reply.exit_code = 0;
+        return reply;
+    } catch (const std::exception& error) {
+        reply.exit_code = 1;
+        if (stdin_mode) {
+            char buf[512]{};
+            const int n = std::snprintf(
+                buf, sizeof(buf),
+                "{\"event\":\"native_snapshot_decode\",\"passed\":false,\"error_code\":%u,\"offset\":%zu,\"payload_bytes\":%zu,\"text_saved\":false,\"windows_created\":false}\r\n",
+                snapshot_error_code(error.what()), reader.offset, bytes.size());
+            if (n > 0) {
+                reply.out.resize(static_cast<std::size_t>(n));
+                std::memcpy(reply.out.data(), buf, static_cast<std::size_t>(n));
+            }
+        }
+        return reply;
+    }
+}
+
+int differential_batch() {
+    for (;;) {
+        std::uint32_t header[2]{};
+        const auto got = read_up_to(header, sizeof(header));
+        if (got == 0) return 0;
+        if (got != sizeof(header)) return 2;
+        const auto mode_id = header[0], length = header[1];
+        if (length > ipc::maximum_payload) return 2;
+        std::vector<std::byte> bytes(length);
+        if (length && read_up_to(bytes.data(), length) != length) return 2;
+        const auto reply = run_mode_bytes(mode_id, bytes);
+        const std::uint32_t resp[3]{
+            reply.exit_code,
+            static_cast<std::uint32_t>(reply.out.size()),
+            static_cast<std::uint32_t>(reply.err.size()),
+        };
+        if (!write_all(resp, sizeof(resp))) return 1;
+        if (!reply.out.empty() && !write_all(reply.out.data(), reply.out.size())) return 1;
+        if (!reply.err.empty() && !write_all(reply.err.data(), reply.err.size())) return 1;
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -159,6 +281,7 @@ int main(int argc, char** argv) {
         return okay ? 0 : 1;
     }
     if (mode == "--native-app-resident") return resident();
+    if (mode == "--differential-batch") return differential_batch();
     const bool delayed = mode == "--native-app-delayed-stdout";
     if (delayed && !on_isolated_test_desktop()) return 77;
     const bool app_stdout = delayed || mode == "--native-app-stdout";

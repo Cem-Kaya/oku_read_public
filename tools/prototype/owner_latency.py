@@ -1,5 +1,5 @@
 """Reserved owner timing launcher. No source-app input, saved pixels or OCR text."""
-import argparse,hashlib,json,os,platform,subprocess as sp,sys,time,uuid
+import argparse,hashlib,json,os,platform,subprocess as sp,sys,uuid
 from pathlib import Path
 import measure_native_latency as m
 ROOT=m.ROOT
@@ -44,7 +44,7 @@ def main():
   for base in ['src','include','cuda']:
    source += [p for p in (repo/base).rglob('*') if p.is_file() and p.suffix in ['.cpp','.hpp','.cu','.cuh']]
   source += [p for p in (repo/'tools/prototype').rglob('*') if p.is_file() and p.suffix in ['.cpp','.hpp']]
-  source += [repo/p for p in ['tools/prototype/owner_latency.py','tools/prototype/measure_native_latency.py','tools/prototype/run_owner_latency.ps1','tools/prototype/minimal_reading/ocr_test.py','tools/generate_ocr_port.py','CMakeLists.txt','cmake/Prototype.cmake','CMakePresets.json']]
+  source += [repo/p for p in ['tools/prototype/owner_latency.py','tools/prototype/measure_native_latency.py','tools/prototype/run_owner_latency.ps1','tools/prototype/minimal_reading/ocr_test.py','tools/generate_ocr_port.py','CMakeLists.txt','cmake/Native.cmake','cmake/Prototype.cmake','CMakePresets.json']]
   gpu=sp.run(['nvidia-smi','--query-gpu=name,driver_version,memory.total','--format=csv,noheader'],capture_output=True,creationflags=sp.CREATE_NO_WINDOW)
   proof=dict(schema=1,exit_code=0,complete=True,owner_kit_qualified=True,scope='generated-capture owner-latency plumbing only',generated_capture_only=True,case_count=8,reading_hold_seconds=60,build_directory=str(build),source_directory=str(repo),private_host=str(evidence/'host.jsonl'),gpu=gpu.stdout.decode(errors='replace').splitlines(),cpu=platform.processor(),sources=[dict(path=str(p.relative_to(repo)),sha256=sha(p)) for p in sorted(set(source))],binaries=[dict(path=p.name,sha256=sha(p)) for p in build.iterdir() if p.suffix in ['.exe','.dll']])
   (run/'manifest.json').write_text(json.dumps(proof,separators=(',',':')))

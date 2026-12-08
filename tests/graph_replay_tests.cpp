@@ -1,6 +1,7 @@
 #include "engine.hpp"
 #include "isolated_desktop.hpp"
 #include <okuread/ocr/artifacts.hpp>
+#include <okuread/ocr/install_paths.hpp>
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -28,7 +29,7 @@ int main(){
     if(!on_isolated_test_desktop())return 77;
     try{
         select_device(0);
-        const std::filesystem::path data=L"Z:\\Projects\\OkuRead\\local-work-data";
+        const std::filesystem::path data=okuread::installation::data_root();
         const auto cancel=[] {return false;};const auto progress=[](const std::string&){};
         Stream ordinary_stream,replay_stream;
         SetEnvironmentVariableW(L"OKUREAD_TEST_GRAPH_DISABLED",L"1");

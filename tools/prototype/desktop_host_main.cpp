@@ -7,6 +7,7 @@
 // If any job process owns a window on the host's own (owner's) desktop, the
 // job is terminated immediately and the run fails.
 #include "isolated_desktop.hpp"
+#include <okuread/ocr/install_paths.hpp>
 #include <windows.h>
 #include <objbase.h>
 #include <algorithm>
@@ -60,22 +61,21 @@ int wmain(int argc,wchar_t** argv) {
     const std::wstring evidence=argv[1],scenario=argv[3];size_t used{};const auto timeout=std::stoul(argv[2],&used);
     const auto maximum_timeout=scenario==L"methods"?3600000UL:1200000UL;
     if(used!=wcslen(argv[2]) || timeout<1000 || timeout>maximum_timeout)return 2;
-    const bool memory_study=scenario==L"model-memory";const bool methods=scenario==L"methods";const bool owner_kit=scenario==L"owner-latency-kit";
+    const bool methods=scenario==L"methods";const bool owner_kit=scenario==L"owner-latency-kit";
     const bool file_app=scenario==L"file-app-latency" || scenario==L"file-app-preloaded-latency";
     const bool latency=scenario==L"offline-latency" || scenario==L"offline-latency-high" ||
         scenario==L"offline-latency-loaded" || scenario==L"offline-latency-loaded-high";
     const bool offline_image=latency || scenario==L"offline-image";
+    if(!methods && !owner_kit && !file_app && !offline_image)return 2;
     if(offline_image) { if(argc<9 || argc>73)return 2;for(int i=4;i<argc;++i) { const std::wstring value(argv[i]);if(value.empty() || value.back()==L'\\' || value.find_first_of(L"\"\r\n")!=std::wstring::npos)return 2; } }
     else if(file_app){
         if(argc!=7)return 2;
         for(int i=4;i<argc;++i){const std::wstring value(argv[i]);if(value.empty() || value.back()==L'\\' || value.find_first_of(L"\"\r\n")!=std::wstring::npos)return 2;}
     }
-    else if(memory_study){if(argc!=5 || (std::wstring_view(argv[4])!=L"study" && std::wstring_view(argv[4])!=L"budgets" && std::wstring_view(argv[4])!=L"expiry" && std::wstring_view(argv[4])!=L"expiry-off"))return 2;}
     else if((argc!=4 && argc!=5) || (argc==5 && !methods))return 2;
     const std::wstring filter=methods && argc==5?argv[4]:L"";
     if(filter.find_first_of(L"\"\r\n")!=std::wstring::npos)return 2;
-    constexpr wchar_t evidence_root[]=L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\";
-    if(_wcsnicmp(evidence.c_str(),evidence_root,wcslen(evidence_root))!=0 || evidence.find(L"..")!=std::wstring::npos)return 2;
+    if(!okuread::installation::is_under_evidence(std::filesystem::path(evidence)))return 2;
     std::ofstream log(evidence+L"\\host.jsonl",std::ios::binary);if(!log)return 2;
     const auto write=[&](const std::string& line) { log<<line<<'\n';log.flush();std::printf("%s\n",line.c_str());std::fflush(stdout); };
 
@@ -116,16 +116,13 @@ int wmain(int argc,wchar_t** argv) {
     // *whole* method batch inside this desktop/job, including its descendants.
     // The fixed CTest path comes from the same CMake installation as the build;
     // it is never resolved through an untrusted executable search path.
-    const std::wstring driver=methods?OKUREAD_CTEST_EXECUTABLE:(file_app || owner_kit || memory_study)?OKUREAD_PYTHON_EXECUTABLE:directory+(offline_image?L"oku_read_image_diagnostic.exe":L"oku_read_desktop_driver.exe");
+    const std::wstring driver=methods?OKUREAD_CTEST_EXECUTABLE:(file_app || owner_kit)?OKUREAD_PYTHON_EXECUTABLE:directory+L"oku_read_image_diagnostic.exe";
     std::wstring command=L"\""+driver+L"\" ";
     if(methods) {
-        command+=L"--test-dir \""+directory+L".\" -L \"^(headless|offscreen)$\" --no-tests=error --output-on-failure";
+        const unsigned jobs=std::min(8U,std::max(2U,std::thread::hardware_concurrency()));
+        command+=L"--test-dir \""+directory+L".\" -L \"^(headless|offscreen)$\" --parallel "+std::to_wstring(jobs)+L" --no-tests=error --output-on-failure";
         if(!filter.empty())command+=L" -R \""+filter+L"\"";
-        write("{\"event\":\"private_method_batch\",\"method_tests\":true,\"filtered\":"+std::string(filter.empty()?"false":"true")+",\"windows_settings_changed\":false}");
-    } else if(memory_study){
-        const auto script=(std::filesystem::path(OKUREAD_FILE_BENCH_SCRIPT).parent_path()/L"release_phase2_memory.py").wstring();
-        command+=L"-B \""+script+L"\" --directory \""+directory+L".\" --case \""+argv[4]+L"\" --evidence \""+evidence+L"\"";
-        write("{\"event\":\"private_model_memory\",\"capture_used\":false}");
+        write("{\"event\":\"private_method_batch\",\"method_tests\":true,\"parallel_jobs\":"+std::to_string(jobs)+",\"filtered\":"+std::string(filter.empty()?"false":"true")+",\"windows_settings_changed\":false}");
     } else if(owner_kit){
         const auto script=(std::filesystem::path(OKUREAD_FILE_BENCH_SCRIPT).parent_path()/L"owner_latency.py").wstring();
         command+=L"-B \""+script+L"\" --through-powershell --build-directory \""+directory+L".\" --evidence-directory \""+evidence+L"\"";
@@ -134,13 +131,12 @@ int wmain(int argc,wchar_t** argv) {
         command+=L"-B \""+std::wstring(OKUREAD_FILE_BENCH_SCRIPT)+L"\" --directory \""+directory+L".\" --image \""+argv[4]+L"\" --repeats \""+argv[5]+L"\" --expected-native-sha \""+argv[6]+L"\"";
         if(scenario==L"file-app-preloaded-latency")command+=L" --preload";
         write("{\"event\":\"private_file_app_benchmark\",\"capture_used\":false,\"recognized_text_saved\":false}");
-    } else if(offline_image) {
+    } else {
         command+=scenario==L"offline-latency-high"?L"--latency-high-file":scenario==L"offline-latency-loaded"?L"--latency-loaded-file":
             scenario==L"offline-latency-loaded-high"?L"--latency-loaded-high-file":latency?L"--latency-file":L"--private-render";
         for(int i=4;i<argc;++i)command+=L" \""+std::wstring(argv[i])+L"\"";
         write("{\"event\":\"private_offline_image\",\"capture_used\":false,\"recognized_text_saved\":false}");
     }
-    else command+=scenario;
     std::wstring target=station_name+L"\\"+name;STARTUPINFOW startup{sizeof(startup)};startup.lpDesktop=target.data();startup.dwFlags=STARTF_USESTDHANDLES;
     startup.hStdInput=null_input;startup.hStdOutput=write_end;startup.hStdError=write_end;PROCESS_INFORMATION process{};
     const bool started=CreateProcessW(driver.c_str(),command.data(),nullptr,nullptr,TRUE,CREATE_SUSPENDED|CREATE_NO_WINDOW,nullptr,evidence.c_str(),&startup,&process)!=FALSE;

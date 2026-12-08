@@ -2,13 +2,15 @@
 // Stdin mode keeps recognized strings in memory and emits numeric metadata only.
 #include "snapshot.hpp"
 #include "isolated_desktop.hpp"
-#include "minimal_reading/source_line.hpp"
-#include "minimal_reading/source_lines.hpp"
+#include "source_line.hpp"
+#include "source_lines.hpp"
 #include "minimal_reading/source_export.hpp"
-#include "minimal_reading/reading_document.hpp"
+#include "reading_document.hpp"
 #include "../../src/native/snapshot_wire.hpp"
 #include <windows.h>
 #include <cstdio>
+#include <cstring>
+#include <string>
 #include <string_view>
 
 namespace {
@@ -69,6 +71,110 @@ std::vector<std::byte> source_lines(const Snapshot& snapshot,bool trace_play,boo
     report(c,false);if(trace_play)report(traced,true);
     return encode_source_lines(result.batch);
 }
+std::string format_coverage(const okuread::reading_fixture::SourceCoverage& c,bool target) {
+    char buf[1024]{};
+    const int n=std::snprintf(buf,sizeof(buf),
+        "%s\"monitors\":%u,\"recognized_words\":%u,\"displayed_words\":%u,\"displayed_lines\":%u,\"uncertain_words\":%u,\"geometry_words\":%u,\"ink_words\":%u,\"curved_words\":%u,\"rotated_words\":%u,\"unsupported_token_words\":%u,\"invalid_box_words\":%u,\"overlap_words\":%u,\"budget_words\":%u,\"omitted_words\":%u,\"reading_only_words\":%u,\"reading_only_ink_words\":%u,\"reading_only_curved_words\":%u,\"reading_only_rotated_words\":%u}\r\n",
+        target?"{\"event\":\"native_target_coverage\",\"target_id\":1,":"{\"event\":\"native_source_coverage\",",
+        c.monitors,c.recognized_words,c.displayed_words,c.displayed_lines,c.uncertain_words,c.geometry_words,c.ink_words,c.curved_words,c.rotated_words,c.unsupported_token_words,c.invalid_box_words,c.overlap_words,c.budget_words,c.omitted_words(),c.reading_only_words,c.reading_only_ink_words,c.reading_only_curved_words,c.reading_only_rotated_words);
+    return n>0?std::string(buf,static_cast<std::size_t>(n)):std::string{};
+}
+bool write_all_stdout(const void* data,std::size_t size) {
+    const auto* cursor=static_cast<const std::byte*>(data);
+    while(size){DWORD done{};if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),cursor,static_cast<DWORD>(std::min<std::size_t>(size,65536)),&done,nullptr) || !done)return false;cursor+=done;size-=done;}
+    return true;
+}
+std::size_t read_up_to_stdin(void* data,std::size_t size) {
+    auto* cursor=static_cast<std::byte*>(data);std::size_t total{};
+    while(total<size){DWORD got{};if(!ReadFile(GetStdHandle(STD_INPUT_HANDLE),cursor+total,static_cast<DWORD>(std::min<std::size_t>(size-total,65536)),&got,nullptr) || !got)break;total+=got;}
+    return total;
+}
+struct OracleBatchReply {
+    std::uint32_t exit_code{};
+    std::vector<std::byte> out;
+    std::string err;
+};
+OracleBatchReply run_oracle_batch_item(std::uint32_t mode_id,const std::vector<std::byte>& bytes) {
+    OracleBatchReply reply;
+    const bool app_stdout=mode_id==0,stdin_mode=mode_id==1,native_stdout=mode_id==2,native_source=mode_id==3,native_batch=mode_id==4 || mode_id==5,retain_readable=mode_id==5;
+    if(!app_stdout && !stdin_mode && !native_stdout && !native_source && !native_batch){reply.exit_code=77;return reply;}
+    ipc::Reader reader{bytes};
+    try {
+        const auto value=decode_snapshot(reader);size_t words{},characters{};
+        for(const auto& page:value.pages)for(const auto& word:page.words){++words;characters+=word.text.size();}
+        if(app_stdout) {
+            using namespace okuread::native_app;using namespace okuread::reading_fixture;
+            const auto exported=export_source_lines(value,nullptr,QString{},true,true);
+            std::vector<std::byte> source;if(!exported.batch.lines.empty())source=encode_source_lines(exported.batch);
+            unsigned accepted{},line_count{};
+            for(const auto& page:value.pages){std::optional<unsigned> line;for(const auto& word:page.words)if(word.can_read()){++accepted;if(!line || *line!=word.line){++line_count;line=word.line;}}}
+            std::vector<DocumentPage> document_pages;std::uint32_t origin{};
+            for(const auto& page:value.pages){
+                auto& target=document_pages.emplace_back();target.monitor={page.desktop.x,page.desktop.y,page.desktop.width,page.desktop.height};
+                for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString()});++origin;}
+            }
+            const auto document=accepted?block_reading_text(exported.batch,document_pages):std::wstring{};
+            if(document.size()>maximum_document_characters){reply.exit_code=2;return reply;}
+            SnapshotHeader header;header.source_bytes=static_cast<unsigned>(source.size());header.document_characters=static_cast<unsigned>(document.size());
+            header.recognized=static_cast<unsigned>(words);header.uncertain=static_cast<unsigned>(words)-accepted;
+            header.words=accepted;header.lines=line_count;header.session=value.token.session;header.request=value.token.request;
+            reply.out.resize(sizeof(header)+source.size()+document.size()*2);
+            std::memcpy(reply.out.data(),&header,sizeof(header));
+            if(!source.empty())std::memcpy(reply.out.data()+sizeof(header),source.data(),source.size());
+            if(!document.empty())std::memcpy(reply.out.data()+sizeof(header)+source.size(),document.data(),document.size()*2);
+            reply.exit_code=0;return reply;
+        }
+        if(native_source || native_batch) {
+            if(native_batch) {
+                using namespace okuread::reading_fixture;
+                const auto result=export_source_lines(value,nullptr,QString{},retain_readable);
+                reply.err=format_coverage(result.coverage,false);
+                reply.out=encode_source_lines(result.batch);
+            } else {
+                reply.out=source_line(value);
+            }
+            reply.exit_code=0;return reply;
+        }
+        if(native_stdout) {
+            size_t accepted{};for(const auto& page:value.pages)for(const auto& word:page.words)accepted+=word.can_read();if(!accepted){reply.exit_code=2;return reply;}
+            const auto document=QStringLiteral("Screen snapshot \u2014 capture and OCR are stopped\n")+reading_text(value,false);
+            const auto count=static_cast<std::uint32_t>(document.size());if(count>524288){reply.exit_code=2;return reply;}
+            reply.out.resize(sizeof(count)+static_cast<std::size_t>(count)*sizeof(char16_t));
+            std::memcpy(reply.out.data(),&count,sizeof(count));
+            std::memcpy(reply.out.data()+sizeof(count),document.utf16(),static_cast<std::size_t>(count)*sizeof(char16_t));
+            reply.exit_code=0;return reply;
+        }
+        char buf[512]{};
+        const int n=std::snprintf(buf,sizeof(buf),"{\"event\":\"native_snapshot_decode\",\"passed\":true,\"monitors\":%zu,\"words\":%zu,\"characters\":%zu,\"payload_bytes\":%zu,\"text_saved\":false,\"windows_created\":false}\r\n",value.pages.size(),words,characters,bytes.size());
+        if(n>0){reply.out.resize(static_cast<std::size_t>(n));std::memcpy(reply.out.data(),buf,static_cast<std::size_t>(n));}
+        reply.exit_code=0;return reply;
+    }catch(const std::exception& error) {
+        reply.exit_code=1;
+        if(stdin_mode){
+            char buf[512]{};
+            const int n=std::snprintf(buf,sizeof(buf),"{\"event\":\"native_snapshot_decode\",\"passed\":false,\"error_code\":%u,\"offset\":%zu,\"payload_bytes\":%zu,\"text_saved\":false,\"windows_created\":false}\r\n",snapshot_error_code(error.what()),reader.offset,bytes.size());
+            if(n>0){reply.out.resize(static_cast<std::size_t>(n));std::memcpy(reply.out.data(),buf,static_cast<std::size_t>(n));}
+        }
+        return reply;
+    }
+}
+int oracle_differential_batch() {
+    for(;;) {
+        std::uint32_t header[2]{};
+        const auto got=read_up_to_stdin(header,sizeof(header));
+        if(got==0)return 0;
+        if(got!=sizeof(header))return 2;
+        const auto mode_id=header[0],length=header[1];
+        if(length>ipc::maximum_payload)return 2;
+        std::vector<std::byte> bytes(length);
+        if(length && read_up_to_stdin(bytes.data(),length)!=length)return 2;
+        const auto reply=run_oracle_batch_item(mode_id,bytes);
+        const std::uint32_t resp[3]{reply.exit_code,static_cast<std::uint32_t>(reply.out.size()),static_cast<std::uint32_t>(reply.err.size())};
+        if(!write_all_stdout(resp,sizeof(resp)))return 1;
+        if(!reply.out.empty() && !write_all_stdout(reply.out.data(),reply.out.size()))return 1;
+        if(!reply.err.empty() && !write_all_stdout(reply.err.data(),reply.err.size()))return 1;
+    }
+}
 }
 int main(int argc,char** argv) {
     if(argc<2 || argc>4)return 77;
@@ -86,6 +192,7 @@ int main(int argc,char** argv) {
             validate(short_packet)==9 && validate(extra)==11;
         std::printf("{\"event\":\"native_snapshot_decoder_self_test\",\"passed\":%s,\"negative_cases\":5,\"windows_created\":false}\n",okay?"true":"false");return okay?0:1;
     }
+    if(std::string_view(argv[1])=="--differential-batch")return oracle_differential_batch();
     const bool delayed=std::string_view(argv[1])=="--native-app-delayed-stdout";
     if(delayed && !on_isolated_test_desktop())return 77;
     const bool app_stdout=delayed || std::string_view(argv[1])=="--native-app-stdout";

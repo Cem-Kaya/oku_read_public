@@ -4,6 +4,10 @@
 // is proven separately by tests/differential.py; these checks pin the rules
 // so a table or port regression fails even without the oracle binary.
 #include "snapshot_native.hpp"
+#include "unicode_tables.hpp"
+#include "source_overlap.hpp"
+#include "best_effort_source.hpp"
+#include "reading_document.hpp"
 #include "worker_word_wire.hpp"
 #include <cmath>
 #include <cstdio>

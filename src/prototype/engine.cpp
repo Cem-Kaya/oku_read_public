@@ -32,46 +32,58 @@ bool bucket_experiment() {
 }
 constexpr std::uint64_t plan_limit=1024ULL*1024*1024;
 constexpr size_t envelope_size=116;
-constexpr std::string_view detector_hash="eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1";
-constexpr std::string_view recognizer_hash="9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba";
-constexpr std::string_view detector_config="7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871";
+constexpr std::string_view dictionary_hash="81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a";
+constexpr std::string_view tiny_dictionary_hash="818fc29eff7949c3ab45692583e7f2ef9c3d9e5e66e82ed863e84849891f01ff";
 
-struct DetectorPin {const char* tier;std::string_view model,config;};
-thread_local bool proposal_tiny_pin=false;
-const DetectorPin& detector_pin(){
-    static const DetectorPin tiny{"tiny","193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8","3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593"};
-    if(proposal_tiny_pin)return tiny;
-    static const DetectorPin selected=[] {
+enum class ModelKind { detector, recognizer };
+struct ModelSpec {
+    ModelKind kind;
+    const char* tier;
+    std::string_view model_hash;
+    std::string_view config_hash;
+    std::string_view dict_hash;
+    unsigned classes;
+    bool is_detection() const noexcept { return kind==ModelKind::detector; }
+    bool is_medium() const noexcept { return std::string_view(tier)=="medium"; }
+    bool is_tiny() const noexcept { return std::string_view(tier)=="tiny"; }
+};
+constexpr ModelSpec kDetMedium{ModelKind::detector,"medium","eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1","7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871",dictionary_hash,0};
+constexpr ModelSpec kDetSmall{ModelKind::detector,"small","d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e","193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516",dictionary_hash,0};
+constexpr ModelSpec kDetTiny{ModelKind::detector,"tiny","193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8","3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593",dictionary_hash,0};
+constexpr ModelSpec kRecMedium{ModelKind::recognizer,"medium","9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba","991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129",dictionary_hash,18710};
+constexpr ModelSpec kRecSmall{ModelKind::recognizer,"small","5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634","ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",dictionary_hash,18710};
+constexpr ModelSpec kRecTiny{ModelKind::recognizer,"tiny","9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6","66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1",tiny_dictionary_hash,6906};
+
+const ModelSpec& default_detector_spec() {
+    static const ModelSpec* selected=[] {
         char buffer[16]{};
         const auto length=on_isolated_test_desktop()?GetEnvironmentVariableA("OKUREAD_TEST_DETECTOR_TIER",buffer,16):0;
         if(length>=sizeof(buffer))throw std::invalid_argument("Private detector tier exceeds its bound.");
-        const char* value=length?buffer:nullptr;
-        if(value && std::string_view(value)=="tiny")return DetectorPin{"tiny","193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8","3ac018be6f97499a08faa3bbdeb33640968d9307f6736d152902747a9f259593"};
-        if(value && std::string_view(value)=="medium")return DetectorPin{"medium","eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1","7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871"};
-        if(value && std::string_view(value)=="small")return DetectorPin{"small","d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e","193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516"};
-        if(value && *value)throw std::invalid_argument("Unknown private detector tier.");
-        return DetectorPin{"medium",detector_hash,detector_config};
-    }();return selected;
+        const std::string_view tier=length?std::string_view(buffer,length):std::string_view("medium");
+        if(tier=="medium")return &kDetMedium;
+        if(tier=="tiny")return &kDetTiny;
+        if(tier=="small")return &kDetSmall;
+        throw std::invalid_argument("Unknown private detector tier.");
+    }();
+    return *selected;
 }
-constexpr std::string_view recognizer_config="991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129";
-struct RecognizerPin {const char* tier;std::string_view model,config;};
-thread_local bool recognizer_small_pin=false;
-const RecognizerPin& recognizer_pin(){
-    static const RecognizerPin routed_small{"small","5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634","ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"};
-    if(recognizer_small_pin)return routed_small;
-    static const RecognizerPin selected=[] {
-        char buffer[16]{};const auto n=on_isolated_test_desktop()?GetEnvironmentVariableA("OKUREAD_TEST_RECOGNIZER_TIER",buffer,16):0;
-        if(n>=sizeof(buffer))throw std::invalid_argument("Private recognizer tier exceeds its bound.");
-        const std::string_view tier=n?buffer:"medium";
-        if(tier=="medium")return RecognizerPin{"medium",recognizer_hash,recognizer_config};
-        if(tier=="tiny")return RecognizerPin{"tiny","9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6","66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1"};
-        if(tier=="small")return RecognizerPin{"small","5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634","ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1"};
+const ModelSpec& default_recognizer_spec() {
+    static const ModelSpec* selected=[] {
+        char buffer[16]{};
+        const auto length=on_isolated_test_desktop()?GetEnvironmentVariableA("OKUREAD_TEST_RECOGNIZER_TIER",buffer,16):0;
+        if(length>=sizeof(buffer))throw std::invalid_argument("Private recognizer tier exceeds its bound.");
+        const std::string_view tier=length?std::string_view(buffer,length):std::string_view("medium");
+        if(tier=="medium")return &kRecMedium;
+        if(tier=="tiny")return &kRecTiny;
+        if(tier=="small")return &kRecSmall;
         throw std::invalid_argument("Unknown private recognizer tier.");
-    }();return selected;
+    }();
+    return *selected;
 }
-constexpr std::string_view dictionary_hash="81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a";
-unsigned recognizer_classes(){return std::string_view(recognizer_pin().tier)=="tiny"?6906:18710;}
-std::string_view recognizer_dictionary_hash(){return std::string_view(recognizer_pin().tier)=="tiny"?"818fc29eff7949c3ab45692583e7f2ef9c3d9e5e66e82ed863e84849891f01ff":dictionary_hash;}
+const ModelSpec& resolve_model_spec(bool detection,bool proposal_tiny,bool recognizer_small) {
+    if(detection)return proposal_tiny?kDetTiny:default_detector_spec();
+    return recognizer_small?kRecSmall:default_recognizer_spec();
+}
 ResidentAssets& model_bytes(){static ResidentAssets cache;return cache;}
 
 std::vector<std::byte> pinned_snapshot(const std::filesystem::path& path,std::string_view digest,std::uint64_t limit) {
@@ -166,9 +178,10 @@ bool supported_bf16_refusal(std::string error) {
         error.find("unsupported fp16")!=std::string::npos || error.find("fp16 is not supported")!=std::string::npos ||
         error.find("unsupported bf16")!=std::string::npos || error.find("bfloat16 is not supported")!=std::string::npos;
 }
-std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::byte> model,bool detection,bool bf16,
+std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::byte> model,const ModelSpec& spec,bool bf16,
     int device,cudaStream_t stream,const Cancel& stop) {
     using namespace nvinfer1;
+    const bool detection=spec.is_detection();
     lib.prepare_builder(device);logger.clear();
     ProgressMonitor progress(stop);native_precision::Weights weights;
     std::unique_ptr<IBuilder> builder(static_cast<IBuilder*>(lib.builder(&logger,NV_TENSORRT_VERSION)));
@@ -190,7 +203,7 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(network->getNbInputs()!=1 || network->getNbOutputs()!=1)throw std::runtime_error("Pinned OCR graph I/O count changed.");
     std::unique_ptr<IBuilderConfig> config(builder->createBuilderConfig());
     if(!config)throw std::runtime_error("TensorRT preparation configuration is unavailable.");
-    config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && std::string_view(recognizer_pin().tier)=="medium"?1024ULL:256ULL)*1024*1024);
+    config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && spec.is_medium()?1024ULL:256ULL)*1024*1024);
     config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(2);config->setProfileStream(stream);
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
     const auto* name=network->getInput(0)->getName();
@@ -211,15 +224,16 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!plan->size() || plan->size()>plan_limit-envelope_size)throw std::runtime_error("Prepared OCR plan exceeds its bound.");
     const auto* bytes=static_cast<const std::byte*>(plan->data());return {bytes,bytes+plan->size()};
 }
-Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,bool detection,bool bf16,unsigned refusal) {
+Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelSpec& spec,bool bf16,unsigned refusal) {
     const auto* uuid=reinterpret_cast<const unsigned char*>(&properties.uuid);
     std::string identity;constexpr char hex[]="0123456789abcdef";
     for(size_t i=0;i<sizeof(properties.uuid);++i) { identity+=hex[uuid[i]>>4];identity+=hex[uuid[i]&15]; }
     int runtime{};check(cudaRuntimeGetVersion(&runtime),"recipe_cuda_version");
+    const bool detection=spec.is_detection();
     return digest_text(std::format("okuread-prototype-engine-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}.{}\n{}\n{}\n{}\n{}",
-        detection?detector_pin().model:recognizer_pin().model,detection?detector_pin().config:recognizer_pin().config,detection?dictionary_hash:recognizer_dictionary_hash(),
+        spec.model_hash,spec.config_hash,spec.dict_hash,
         lib.version,lib.inference_digest,identity,runtime,properties.major,properties.minor,bf16?"FP16":"FP32",refusal,
-        detection?"N1-C3-HW32..960-opt544x960":(bucket_experiment()?(std::string_view(recognizer_pin().tier)=="medium"?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512"):"N1..8-C3-H48-W1024"),
+        detection?"N1-C3-HW32..960-opt544x960":(bucket_experiment()?(spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512"):"N1..8-C3-H48-W1024"),
         bf16?"opt2-workspace256MiB-aux0-native-fp16-graph-v1":"opt2-workspace256MiB-aux0-native-bf16-conv-matmul-v1"));
 }
 std::vector<std::byte> envelope(std::span<const std::byte> plan,const Digest& key,const Digest& source,unsigned refusal) {
@@ -271,18 +285,11 @@ std::optional<PlanBytes> cached(const std::filesystem::path& root,const Digest& 
     if(damaged && !repair)throw std::runtime_error("A prepared model is damaged. Use Options, Prepare local models to preserve it and rebuild safely.");
     return std::nullopt;
 }
-struct PinScope {
-    bool old_proposal=proposal_tiny_pin,old_routed=recognizer_small_pin;
-    PinScope(bool proposal,bool routed){proposal_tiny_pin=proposal;recognizer_small_pin=routed;}
-    ~PinScope(){proposal_tiny_pin=old_proposal;recognizer_small_pin=old_routed;}
-    PinScope(const PinScope&)=delete;PinScope& operator=(const PinScope&)=delete;
-};
-// Callers set the pins on their own thread.
-std::filesystem::path model_root(const std::filesystem::path& data,bool detection) {
-    return detection?data/"models/det"/detector_pin().tier:data/"models/rec"/recognizer_pin().tier;
+std::filesystem::path model_root(const std::filesystem::path& data,const ModelSpec& spec) {
+    return (spec.is_detection()?data/"models/det":data/"models/rec")/spec.tier;
 }
-std::filesystem::path plan_root(const std::filesystem::path& data,bool detection) {
-    return !detection && bucket_experiment()?data/"evidence/fivefold-round5b-20261112/plans":data/"engines";
+std::filesystem::path plan_root(const std::filesystem::path& data,const ModelSpec& spec) {
+    return !spec.is_detection() && bucket_experiment()?data/"evidence/fivefold-round5b-20261112/plans":data/"engines";
 }
 using VerifiedModel=std::pair<std::vector<VerifiedAsset>,double>;
 // Verify source pins before accepting a prepared plan. With host residency,
@@ -305,16 +312,16 @@ VerifiedModel verify_model(const std::filesystem::path& modelRoot,const Cancel& 
     return {std::move(verified),elapsed_ms(began)};
 }
 // The cached FP16 plan, else the cached FP32 plan with its refusal receipt.
-PlanBytes lookup_plan(const std::filesystem::path& data,const Libraries& lib,const cudaDeviceProp& properties,bool detection,
+PlanBytes lookup_plan(const std::filesystem::path& data,const Libraries& lib,const cudaDeviceProp& properties,const ModelSpec& spec,
     bool diagnostic,bool repair,const Digest& source,std::string& sha,bool& bf16) {
     const unsigned refusal=diagnostic?3U:properties.major>=8?1U:2U;PlanBytes plan;
     if(!diagnostic && properties.major>=8) {
-        const auto key=recipe(lib,properties,detection,true,0);
-        if(auto bytes=cached(plan_root(data,detection),key,source,0,repair,&sha)) { plan=std::move(*bytes);bf16=true; }
+        const auto key=recipe(lib,properties,spec,true,0);
+        if(auto bytes=cached(plan_root(data,spec),key,source,0,repair,&sha)) { plan=std::move(*bytes);bf16=true; }
     }
     if(plan.empty()) {
-        const auto key=recipe(lib,properties,detection,false,refusal);
-        if(auto bytes=cached(plan_root(data,detection),key,source,refusal,repair,&sha))plan=std::move(*bytes);
+        const auto key=recipe(lib,properties,spec,false,refusal);
+        if(auto bytes=cached(plan_root(data,spec),key,source,refusal,repair,&sha))plan=std::move(*bytes);
     }
     return plan;
 }
@@ -447,6 +454,7 @@ struct Engine::Impl {
     EngineOutputScratch* shared_output{};
     size_t activation_charge{},output_charge{};
     std::string input_name,output_name,plan_sha;
+    const ModelSpec* spec{};
     bool detection{},bf16{};
     static constexpr size_t replay_charge=64ULL*1024*1024;
     bool replay{},blocked{},warmed{},bound{},fail_bind{};
@@ -638,7 +646,7 @@ struct Engine::Impl {
 };
 struct EngineFiles::State {
     struct Plan {PlanBytes bytes;std::string sha;bool bf16{};};
-    std::filesystem::path data;bool detection{},proposal{},routed{};int device{-1};
+    std::filesystem::path data;const ModelSpec* spec{};int device{-1};
     std::future<VerifiedModel> assets;
     // nullopt: no usable cached plan was found; the Engine repeats the lookup.
     std::future<std::optional<Plan>> plan;
@@ -654,9 +662,8 @@ static std::future<VerifiedModel> start_model_verification(const std::filesystem
 }
 EngineFiles::EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny,bool recognizer_small):
     state_(std::make_unique<State>()) {
-    auto& s=*state_;s.data=data;s.detection=detection;s.proposal=proposal_tiny;s.routed=recognizer_small;
-    PinScope pins(proposal_tiny,recognizer_small);
-    s.assets=start_model_verification(model_root(data,detection),cancel);
+    auto& s=*state_;s.data=data;s.spec=&resolve_model_spec(detection,proposal_tiny,recognizer_small);
+    s.assets=start_model_verification(model_root(data,*s.spec),cancel);
 }
 EngineFiles::~EngineFiles()=default;
 void EngineFiles::prefetch_plan(int device) {
@@ -666,11 +673,11 @@ void EngineFiles::prefetch_plan(int device) {
     try {
         cudaDeviceProp properties{};if(cudaGetDeviceProperties(&properties,device)!=cudaSuccess)return;
         const auto& lib=libraries(s.data);s.device=device;
-        s.plan=std::async(std::launch::async,[&lib,properties,data=s.data,detection=s.detection,proposal=s.proposal,routed=s.routed]()->std::optional<State::Plan> {
+        s.plan=std::async(std::launch::async,[&lib,properties,data=s.data,spec=s.spec]()->std::optional<State::Plan> {
             try {
-                PinScope pins(proposal,routed);State::Plan result;
-                const auto source=parse_digest(std::string(detection?detector_pin().model:recognizer_pin().model));
-                result.bytes=lookup_plan(data,lib,properties,detection,false,false,source,result.sha,result.bf16);
+                State::Plan result;
+                const auto source=parse_digest(std::string(spec->model_hash));
+                result.bytes=lookup_plan(data,lib,properties,*spec,false,false,source,result.sha,result.bf16);
                 if(result.bytes.empty())return std::nullopt;
                 return result;
             } catch(...) { return std::nullopt; }
@@ -680,20 +687,20 @@ void EngineFiles::prefetch_plan(int device) {
 Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaStream_t stream,
     bool allowPreparation,const Cancel& cancel,const Progress& progress,EnginePrecision precision,EngineLoadTiming* timing,bool prepare_missing,const EnginePreparation& preparation,bool proposal_tiny,bool recognizer_small,EngineWorkspace* workspace,EngineOutputScratch* shared_output,EngineFiles* files) {
 
-    if(files && (files->state_->data!=data || files->state_->detection!=detection || files->state_->proposal!=proposal_tiny || files->state_->routed!=recognizer_small))
+    const auto& spec=resolve_model_spec(detection,proposal_tiny,recognizer_small);
+    if(files && (files->state_->data!=data || files->state_->spec!=&spec))
         throw std::logic_error("Prefetched OCR files belong to another engine.");
-    PinScope pin_scope(proposal_tiny,recognizer_small);
-    const auto modelRoot=model_root(data,detection);
+    const auto modelRoot=model_root(data,spec);
     // CPU-only stream verification overlaps runtime verification/loading.
     auto assets=files?std::move(files->state_->assets):start_model_verification(modelRoot,cancel);
     impl_=std::make_unique<Impl>(data);
-    auto& p=*impl_;p.detection=detection;p.stream=stream;p.shared_output=shared_output;
+    auto& p=*impl_;p.spec=&spec;p.detection=spec.is_detection();p.stream=stream;p.shared_output=shared_output;
     if(timing){timing->runtime_verification_ms=p.lib.verification_ms;timing->runtime_loading_ms=p.lib.loading_ms;}
     auto phase=std::chrono::steady_clock::now();
-    const auto sourceHash=parse_digest(std::string(detection?detector_pin().model:recognizer_pin().model));
+    const auto sourceHash=parse_digest(std::string(spec.model_hash));
     const auto verified_assets=assets.valid()?assets.get():verify_model(modelRoot,cancel);
     if(verified_assets.first[0].digest!=sourceHash ||
-       verified_assets.first[1].digest!=parse_digest(std::string(detection?detector_pin().config:recognizer_pin().config))){
+       verified_assets.first[1].digest!=parse_digest(std::string(spec.config_hash))){
         model_bytes().discard(modelRoot/"inference.onnx");model_bytes().discard(modelRoot/"inference.yml");
         throw std::runtime_error(worker_message::model_changed);
     }
@@ -709,24 +716,24 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     auto prefetched=files && files->state_->plan.valid()?files->state_->plan.get():std::nullopt;
     if(prefetched && !diagnostic && !allowPreparation && files->state_->device==device) {
         plan=std::move(prefetched->bytes);p.plan_sha=std::move(prefetched->sha);p.bf16=prefetched->bf16;
-    } else plan=lookup_plan(data,p.lib,properties,detection,diagnostic,allowPreparation,sourceHash,p.plan_sha,p.bf16);
+    } else plan=lookup_plan(data,p.lib,properties,spec,diagnostic,allowPreparation,sourceHash,p.plan_sha,p.bf16);
     prefetched.reset();
     if(plan.empty()) {
         if(!allowPreparation && !prepare_missing)throw std::runtime_error("OCR models need preparation. Choose Prepare models, then read the screen again.");
         // The pinned graph is needed only by the explicit builder. Re-read
         // and verify its owned bytes here; cached inference retains no ONNX
         // copy and never relies on a pathname-only verification receipt.
-        const auto model=pinned_snapshot(modelRoot/"inference.onnx",detection?detector_pin().model:recognizer_pin().model,256ULL*1024*1024);
-        progress(detection?"Preparing the Medium text detector":"Preparing the Medium text recognizer");needsBuild=true;
-        if(preparation)preparation(detection,PreparationPhase::optimizing);
+        const auto model=pinned_snapshot(modelRoot/"inference.onnx",spec.model_hash,256ULL*1024*1024);
+        progress(spec.is_detection()?"Preparing the Medium text detector":"Preparing the Medium text recognizer");needsBuild=true;
+        if(preparation)preparation(spec.is_detection(),PreparationPhase::optimizing);
         if(!diagnostic && properties.major>=8) {
-            try { plan={build(p.lib,p.logger,model,detection,true,device,stream,cancel)};p.bf16=true;refusal=0; }
+            try { plan={build(p.lib,p.logger,model,spec,true,device,stream,cancel)};p.bf16=true;refusal=0; }
             catch(const PrecisionRefused&) { progress("FP16 is unsupported here; preparing the same Medium model in FP32"); }
         }
-        if(plan.empty())plan={build(p.lib,p.logger,model,detection,false,device,stream,cancel)};
+        if(plan.empty())plan={build(p.lib,p.logger,model,spec,false,device,stream,cancel)};
     }
     if(cancel())throw std::runtime_error("Model preparation cancelled.");
-    if(needsBuild && preparation)preparation(detection,PreparationPhase::validating);
+    if(needsBuild && preparation)preparation(spec.is_detection(),PreparationPhase::validating);
     if(timing){timing->plan_ms=elapsed_ms(phase);timing->plan_bytes=plan.size();}
     phase=std::chrono::steady_clock::now();
     p.engine.reset(p.runtime->deserializeCudaEngine(plan.data(),plan.size()));check(cudaPeekAtLastError(),"deserialize_runtime_state");
@@ -735,19 +742,19 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     phase=std::chrono::steady_clock::now();p.validate(workspace,properties.textureAlignment);
     p.replay=!allowPreparation && !diagnostic && p.bf16 && !replay_test(L"OKUREAD_TEST_GRAPH_DISABLED");
     // Spare contexts only share the user-managed workspace; they add no activation memory.
-    p.device=device;p.spare_limit=p.replay && p.activation?spare_shape_contexts(detection,proposal_tiny):0U;
+    p.device=device;p.spare_limit=p.replay && p.activation?spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
     if(timing)timing->context_ms=elapsed_ms(phase);
     phase=std::chrono::steady_clock::now();if(p.plan_sha.empty())p.plan_sha=hex_digest(sha256(plan.view()));
     if(timing)timing->digest_ms=elapsed_ms(phase);
     if(needsBuild) {
-        if(preparation)preparation(detection,PreparationPhase::saving);
-        const auto key=recipe(p.lib,properties,detection,p.bf16,p.bf16?0:refusal);
+        if(preparation)preparation(spec.is_detection(),PreparationPhase::saving);
+        const auto key=recipe(p.lib,properties,spec,p.bf16,p.bf16?0:refusal);
         const auto bytes=envelope(plan.view(),key,sourceHash,p.bf16?0:refusal);
         const ArtifactIdentity identity{key,sha256(bytes),bytes.size()};
-        if(publish_artifact(!detection && bucket_experiment()?data/"evidence/fivefold-round5b-20261112/plans":data/"engines",identity,bytes,plan_limit)==Publication::refused)
+        if(publish_artifact(plan_root(data,spec),identity,bytes,plan_limit)==Publication::refused)
             throw std::runtime_error("Prepared OCR engine could not be published safely.");
     }
-    if(preparation)preparation(detection,PreparationPhase::ready);
+    if(preparation)preparation(spec.is_detection(),PreparationPhase::ready);
 }
 Engine::~Engine()=default;
 TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
@@ -786,7 +793,7 @@ TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
     if(p.detection) {
         if(result.nbDims!=4 || result.d[0]!=1 || result.d[1]!=1 || result.d[2]>960 || result.d[3]>960)
             throw std::runtime_error("Unexpected detector output shape.");
-    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 || result.d[2]!=recognizer_classes())
+    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 || result.d[2]!=p.spec->classes)
         throw std::runtime_error("Recognizer dictionary or output shape mismatch.");
     auto* input=p.input.reserve(volume(dimensions));
     const auto output_elements=volume(result);
@@ -845,10 +852,11 @@ void Engine::disable_replay_before_inference(){
 void retain_model_bytes(bool enabled){model_bytes().enable(enabled);}
 size_t retained_model_bytes(){return static_cast<size_t>(model_bytes().statistics().bytes);}
 std::vector<std::string> load_dictionary(const std::filesystem::path& data) {
-    const auto bytes=pinned_dictionary(data/"models/rec"/(std::string_view(recognizer_pin().tier)=="tiny"?"tiny":"medium")/"dictionary.bin",recognizer_dictionary_hash(),2ULL*1024*1024);
+    const auto& spec=default_recognizer_spec();
+    const auto bytes=pinned_dictionary(data/"models/rec"/(spec.is_tiny()?"tiny":"medium")/"dictionary.bin",spec.dict_hash,2ULL*1024*1024);
     if(bytes.size()<12 || std::memcmp(bytes.data(),"ORDICT01",8))throw std::runtime_error("OCR dictionary header is invalid.");
     auto number=[&](size_t offset) { std::uint32_t value{};if(offset>bytes.size()-4)throw std::runtime_error("OCR dictionary is truncated.");std::memcpy(&value,bytes.data()+offset,4);return value; };
-    const auto count=number(8);if(count!=recognizer_classes())throw std::runtime_error("OCR dictionary class count changed.");
+    const auto count=number(8);if(count!=spec.classes)throw std::runtime_error("OCR dictionary class count changed.");
     std::vector<std::string> result;result.reserve(count);size_t offset=12;
     for(unsigned i=0;i<count;++i) {
         const auto size=number(offset);offset+=4;

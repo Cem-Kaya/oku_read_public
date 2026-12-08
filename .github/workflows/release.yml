@@ -20,12 +20,135 @@ jobs:
     uses: ./.github/workflows/validation.yml
     with:
       ref: refs/tags/${{ inputs.tag }}
+      configuration: Release
+
+  verify-release:
+    name: Verify checksum, source binding, qualification and MSI structure
+    runs-on: windows-2022
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Download the draft release and verify structure
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
+          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $draft.isDraft) { throw 'Only an existing draft can be published.' }
+          $releaseDir = "$env:RUNNER_TEMP\okuread-work\release"
+          New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $releaseDir --pattern '*.msi' --pattern 'SHA256SUMS' --pattern 'package-manifest.json' --pattern 'release-manifest.json'
+          if ($LASTEXITCODE) { throw 'Draft assets are incomplete.' }
+          $commit = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE) { throw 'Cannot identify the release source.' }
+          & installer/verify_release.ps1 -Directory $releaseDir -Tag $env:RELEASE_TAG -Commit $commit
+      - name: Upload verified draft MSI for installer shards
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-draft-msi
+          path: |
+            ${{ runner.temp }}/okuread-work/release/*.msi
+            ${{ runner.temp }}/okuread-work/release/package-manifest.json
+          retention-days: 1
+
+  unattended-installer:
+    name: Unattended MSI (${{ matrix.mode }})
+    needs: [verify-release]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [quiet, skip]
+    env:
+      RELEASE_TAG: ${{ inputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Download verified draft MSI
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-draft-msi
+          path: ${{ runner.temp }}/okuread-work/release
+      - name: Run unattended mode on verified MSI
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
+          $releaseDir = "$env:RUNNER_TEMP\okuread-work\release"
+          $version = $env:RELEASE_TAG.Substring(1)
+          & installer/test_unattended.ps1 -Msi "$releaseDir\OkuRead-$version-x64.msi" -PackageManifest "$releaseDir\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\unattended-installer\${{ matrix.mode }}" -Mode '${{ matrix.mode }}'
+      - name: Retain unattended shard results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unattended-installer-${{ matrix.mode }}
+          path: ${{ runner.temp }}/unattended-installer/${{ matrix.mode }}
+          if-no-files-found: ignore
+
+  running-upgrade:
+    name: Running upgrade (${{ matrix.scenario }})
+    needs: [verify-release]
+    runs-on: windows-2022
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh-launch, quiet-upgrade, cancel-upgrade]
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - name: Download verified draft MSI
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-draft-msi
+          path: ${{ runner.temp }}/okuread-work/release
+      - name: Build probe, download previous MSI, and run upgrade scenario
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
+          $root = "$env:RUNNER_TEMP\okuread-work"
+          $rootCmake = $root -replace '\\','/'
+          New-Item -ItemType Directory -Path "$root\previous", "$root\build\launch-probe" -Force | Out-Null
+          cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"$rootCmake/build/launch-probe/" /Fe"$rootCmake/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
+          if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
+          gh release download v0.2.12 --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern 'OkuRead-0.2.12-x64.msi'
+          if ($LASTEXITCODE) { throw 'Previous published installer is required.' }
+          $version = $env:RELEASE_TAG.Substring(1)
+          & installer/test_running_upgrade.ps1 -Msi "$root\release\OkuRead-$version-x64.msi" -PreviousMsi "$root\previous\OkuRead-0.2.12-x64.msi" -PackageManifest "$root\release\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\running-upgrade\${{ matrix.scenario }}" -LaunchProbe "$rootCmake/build/launch-probe/probe.exe" -Scenario '${{ matrix.scenario }}'
+      - name: Retain upgrade shard results
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: running-upgrade-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/running-upgrade/${{ matrix.scenario }}
+          if-no-files-found: ignore
 
   publish:
-    name: Verify and publish the locally qualified MSI
-    needs: validation
+    name: Aggregate shard proofs and publish the qualified MSI
+    needs: [validation, verify-release, unattended-installer, running-upgrade]
     runs-on: windows-2022
-    timeout-minutes: 55
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
@@ -36,53 +159,26 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
-          persist-credentials: false
-      - name: Download the draft release into ephemeral storage
-        run: |
-          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
-          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
-          if ($LASTEXITCODE -or -not $draft.isDraft) { throw 'Only an existing draft can be published.' }
-          if (Test-Path Z:\) { throw 'Unexpected pre-existing Z: drive.' }
-          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\okuread-storage" | Out-Null
-          subst Z: "$env:RUNNER_TEMP\okuread-storage"
-          if ($LASTEXITCODE) { throw 'Cannot map release storage.' }
-          New-Item -ItemType Directory -Path 'Z:\Projects\OkuRead\local-work-data\release' -Force | Out-Null
-          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir 'Z:\Projects\OkuRead\local-work-data\release' --pattern '*.msi' --pattern 'SHA256SUMS' --pattern 'package-manifest.json' --pattern 'release-manifest.json'
-          if ($LASTEXITCODE) { throw 'Draft assets are incomplete.' }
-      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
-      - name: Build real launch diagnostic probe
-        run: |
-          New-Item -ItemType Directory -Path "Z:/Projects/OkuRead/local-work-data/build/launch-probe" | Out-Null
-          cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"Z:/Projects/OkuRead/local-work-data/build/launch-probe/" /Fe"Z:/Projects/OkuRead/local-work-data/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
-          if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
-      - name: Verify checksum, source binding, qualification and MSI structure
-        run: |
-          $commit = (git rev-parse HEAD).Trim()
-          if ($LASTEXITCODE) { throw 'Cannot identify the release source.' }
-          & installer/verify_release.ps1 -Directory 'Z:\Projects\OkuRead\local-work-data\release' -Tag $env:RELEASE_TAG -Commit $commit
-      - name: Install and uninstall silently without an NVIDIA GPU
-        run: |
-          $version = $env:RELEASE_TAG.Substring(1)
-          & installer/test_unattended.ps1 -Msi "Z:\Projects\OkuRead\local-work-data\release\OkuRead-$version-x64.msi" -PackageManifest 'Z:\Projects\OkuRead\local-work-data\release\package-manifest.json' -ReportDirectory "$env:RUNNER_TEMP\unattended-installer"
-      - name: Upgrade and uninstall while the published application is running
-        run: |
-          $previous = 'Z:\Projects\OkuRead\local-work-data\previous'
-          New-Item -ItemType Directory -Path $previous | Out-Null
-          gh release download v0.2.12 --repo $env:GITHUB_REPOSITORY --dir $previous --pattern 'OkuRead-0.2.12-x64.msi'
-          if ($LASTEXITCODE) { throw 'Previous published installer is required.' }
-          $version = $env:RELEASE_TAG.Substring(1)
-          & installer/test_running_upgrade.ps1 -Msi "Z:\Projects\OkuRead\local-work-data\release\OkuRead-$version-x64.msi" -PreviousMsi "$previous\OkuRead-0.2.12-x64.msi" -PackageManifest 'Z:\Projects\OkuRead\local-work-data\release\package-manifest.json' -ReportDirectory "$env:RUNNER_TEMP\unattended-installer\running" -LaunchProbe "Z:/Projects/OkuRead/local-work-data/build/launch-probe/probe.exe"
-      - name: Retain unattended installation results
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          pattern: unattended-installer-*
+          path: ${{ runner.temp }}/unattended
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          name: unattended-installer
-          path: ${{ runner.temp }}/unattended-installer
-          if-no-files-found: ignore
-      - name: Publish after both CPU configurations and package checks pass
+          pattern: running-upgrade-*
+          path: ${{ runner.temp }}/running
+      - name: Verify unattended and running-upgrade shards passed
+        run: |
+          $unattended = @(Get-ChildItem "$env:RUNNER_TEMP/unattended" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $uModes = ($unattended | Measure-Object -Property expected_modes -Sum).Sum
+          $uFailed = @($unattended | Where-Object { -not $_.passed })
+          if ($uFailed.Count -gt 0 -or $unattended.Count -ne 2 -or $uModes -ne 2) { throw "Unattended aggregate failed: shards=$($unattended.Count) modes=$uModes failed=$($uFailed.Count)" }
+          $running = @(Get-ChildItem "$env:RUNNER_TEMP/running" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $rCases = ($running | Measure-Object -Property passed_cases -Sum).Sum
+          $rFailed = @($running | Where-Object { -not $_.passed })
+          if ($rFailed.Count -gt 0 -or $running.Count -ne 3 -or $rCases -ne 6) { throw "Running-upgrade aggregate failed: shards=$($running.Count) cases=$rCases failed=$($rFailed.Count)" }
+          Write-Output "Verified 2/2 unattended modes and $rCases/6 running-upgrade cases."
+      - name: Publish after all validation, structure, unattended, and upgrade checks pass
         run: |
           $arguments = @('release','edit',$env:RELEASE_TAG,'--repo',$env:GITHUB_REPOSITORY,'--draft=false')
           $arguments += '--prerelease='+$env:RELEASE_PRERELEASE

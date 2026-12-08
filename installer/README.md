@@ -1,11 +1,13 @@
 # OkuRead direct MSI
 
-Build `msvc-prototype` in the designated Z: Release build directory with
-`OKUREAD_INSTALLED_LAYOUT=ON` and `OKUREAD_BUILD_INSTALLER=ON`. Build the five
-shipping executables and `oku_read_setup_actions`, then run `build_msi.py`.
-Its required arguments explicitly identify the installed build, pinned local
-SDKs, Microsoft x64 app-local CRT, dictionary, vendor notices, WiX executable
-and UI extension, and a new Z: output folder. It never installs or launches.
+Build `msvc-prototype` in a Release build directory under `.work\build\` (or
+`OKUREAD_WORK_DIR\build\`) with `OKUREAD_INSTALLED_LAYOUT=ON` and
+`OKUREAD_BUILD_INSTALLER=ON`. Build the five shipping executables and
+`oku_read_setup_actions`, then run `build_msi.py`. Its required arguments
+explicitly identify the installed build, global CUDA/TensorRT SDKs, Microsoft
+x64 app-local CRT, dictionary, vendor notices, WiX executable and UI extension,
+and a new output folder under `.work\` (or `OKUREAD_WORK_DIR`). It never
+installs or launches.
 `package-manifest.json` binds every payload byte and records imported DLLs.
 
 The MSI is per-user, needs no runtime model download, and offers an optional launch on successful full-UI Finish. Its default deferred action downloads

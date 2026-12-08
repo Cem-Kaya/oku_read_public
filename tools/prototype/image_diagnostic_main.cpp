@@ -6,11 +6,12 @@
 #include "paper_cover.hpp"
 #include "isolated_desktop.hpp"
 #include "minimal_reading/source_export.hpp"
-#include "minimal_reading/block_visual.hpp"
-#include "minimal_reading/drawing_blocks.hpp"
-#include "minimal_reading/reading_document.hpp"
+#include "block_visual.hpp"
+#include "drawing_blocks.hpp"
+#include "reading_document.hpp"
 #include "rerender_fit.hpp"
 #include <okuread/ocr/artifacts.hpp>
+#include <okuread/ocr/install_paths.hpp>
 #include <windows.h>
 #include <wincodec.h>
 #include <winrt/base.h>
@@ -705,7 +706,7 @@ int latency_fixture(IWICImagingFactory* factory,int argc,wchar_t** argv,bool hig
         for(unsigned long index=0;index<=reloads;++index){
             if(index && gap)Sleep(gap);
             PipelineSetupTiming reload;const auto began=std::chrono::steady_clock::now();
-            {Pipeline loaded(L"Z:\\Projects\\OkuRead\\local-work-data",0,[](const std::string&){},&reload,
+            {Pipeline loaded(okuread::installation::data_root(),0,[](const std::string&){},&reload,
                 high?StreamPriority::highest:StreamPriority::normal,{},false,false);
              const auto load_ms=elapsed_ms(began);
              // assets_ms is the verification task's own duration; plan_ms is
@@ -717,7 +718,7 @@ int latency_fixture(IWICImagingFactory* factory,int argc,wchar_t** argv,bool hig
             std::printf("{\"event\":\"latency_model_reload_release\",\"index\":%lu,\"total_ms\":%.4f}\n",index,elapsed_ms(began));
         }
     }
-    Pipeline pipeline(L"Z:\\Projects\\OkuRead\\local-work-data",0,[](const std::string&){},&setup,
+    Pipeline pipeline(okuread::installation::data_root(),0,[](const std::string&){},&setup,
                       high?StreamPriority::highest:StreamPriority::normal,{},false,flag(L"OKUREAD_TEST_PREPARE_DETECTOR"));
     const auto models_ms=elapsed_ms(models_begin);const auto upload_begin=std::chrono::steady_clock::now();
     FileSurface surface(input,pipeline.stream());pipeline.wait();
@@ -854,7 +855,7 @@ int wmain(int argc,wchar_t** argv) {
         const auto comparison_key=word_comparison_key();
         const auto reference=private_render?fit_reference(factory.get(),input):std::nullopt;
         const auto pictures=private_render?fit_picture_directory():std::wstring{};
-        stage=2;select_device(0);Pipeline pipeline(L"Z:\\Projects\\OkuRead\\local-work-data",0,[](const std::string&){});FileSurface surface(input,pipeline.stream());
+        stage=2;select_device(0);Pipeline pipeline(okuread::installation::data_root(),0,[](const std::string&){});FileSurface surface(input,pipeline.stream());
         for(const bool curved:{true,false}) {
             unsigned raw_primary{},raw_fallback{},raw_primary_matches{},raw_fallback_matches{},raw_detections{},collected_detections{};
             stage=3;const auto result=pipeline.analyze(surface.view(),{},2,[]{return false;},[](const std::string&){},curved,

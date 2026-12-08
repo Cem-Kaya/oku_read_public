@@ -96,7 +96,8 @@ def digest(path):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument('--targets', default='Z:/Projects/OkuRead/local-work-data/evidence/ui-council-20261128/rerender-targets')
+    default_work = Path(os.environ.get('OKUREAD_WORK_DIR') or (Path(__file__).resolve().parents[2] / '.work'))
+    p.add_argument('--targets', default=str(default_work / 'evidence/rerender-targets'))
     p.add_argument('--check', action='store_true')
     p.add_argument('--pictures', help='write mask pictures for inspection into this folder')
     o = p.parse_args()

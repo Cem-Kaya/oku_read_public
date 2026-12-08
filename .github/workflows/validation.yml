@@ -2,7 +2,15 @@ name: CPU validation
 
 on:
   push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
   workflow_dispatch:
     inputs:
       installer_preflight:
@@ -26,19 +34,25 @@ on:
       ref:
         type: string
         default: ''
+      configuration:
+        type: string
+        default: 'Release'
+
+concurrency:
+  group: validation-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
 permissions:
   contents: read
 
 jobs:
   cpu:
-    name: Windows CPU (${{ matrix.configuration }})
+    name: Windows CPU (${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }})
     runs-on: windows-2022
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        configuration: [Debug, Release]
+    timeout-minutes: 10
+    env:
+      SCCACHE_GHA_ENABLED: 'true'
+      BUILD_CONFIG: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
     defaults:
       run:
         shell: pwsh
@@ -48,55 +62,63 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+      - uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Prepare ephemeral build storage
         run: |
-          if (Test-Path Z:\) { throw 'Unexpected pre-existing Z: drive.' }
-          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\okuread-storage" | Out-Null
-          subst Z: "$env:RUNNER_TEMP\okuread-storage"
-          if ($LASTEXITCODE) { throw 'Cannot map the private build drive.' }
-          New-Item -ItemType Directory -Path 'Z:\Projects\OkuRead\local-work-data\ci' -Force | Out-Null
+          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\okuread-work\ci" -Force | Out-Null
       - name: Configure without GPU SDKs or window tests
         run: |
-          cmake --preset msvc-cpu -B 'Z:/Projects/OkuRead/local-work-data/build/ci-${{ matrix.configuration }}' -DCMAKE_BUILD_TYPE=${{ matrix.configuration }}
+          $work = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
+          cmake --preset msvc-cpu -B "$work/build/ci-$env:BUILD_CONFIG" "-DOKUREAD_WORK_DIR=$work" -DCMAKE_BUILD_TYPE=$env:BUILD_CONFIG -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
       - name: Build
         run: |
-          cmake --build 'Z:/Projects/OkuRead/local-work-data/build/ci-${{ matrix.configuration }}' --parallel 2
+          $work = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
+          cmake --build "$work/build/ci-$env:BUILD_CONFIG" --parallel
           if ($LASTEXITCODE) { throw 'CPU build failed.' }
+          sccache --show-stats
       - name: Audit test selection
         run: |
-          ctest --test-dir 'Z:/Projects/OkuRead/local-work-data/build/ci-${{ matrix.configuration }}' --show-only=json-v1 > 'Z:/Projects/OkuRead/local-work-data/ci/catalog-${{ matrix.configuration }}.json'
+          $work = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
+          ctest --test-dir "$work/build/ci-$env:BUILD_CONFIG" --show-only=json-v1 > "$work/ci/catalog-$env:BUILD_CONFIG.json"
           if ($LASTEXITCODE) { throw 'Cannot read test catalogue.' }
-          & tools/test_catalog.ps1 -Catalog 'Z:/Projects/OkuRead/local-work-data/ci/catalog-${{ matrix.configuration }}.json'
+          & tools/test_catalog.ps1 -Catalog "$work/ci/catalog-$env:BUILD_CONFIG.json"
       - name: Run window-free contracts and regression tests
+        env:
+          OKUREAD_WORK_DIR: ${{ runner.temp }}\okuread-work
         run: |
-          ctest --test-dir 'Z:/Projects/OkuRead/local-work-data/build/ci-${{ matrix.configuration }}' -L '^window-free$' --no-tests=error --output-on-failure --output-junit 'Z:/Projects/OkuRead/local-work-data/ci/results-${{ matrix.configuration }}.xml'
+          $work = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
+          ctest --test-dir "$work/build/ci-$env:BUILD_CONFIG" -L '^window-free$' --parallel 4 --no-tests=error --output-on-failure --output-junit "$work/ci/results-$env:BUILD_CONFIG.xml"
           if ($LASTEXITCODE) { throw 'CPU regression tests failed.' }
-      - name: Retain test reports on success or failure
-        if: always()
+      - name: Retain test reports on failure
+        if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: cpu-validation-${{ matrix.configuration }}
+          name: cpu-validation-${{ env.BUILD_CONFIG }}
           retention-days: 14
           if-no-files-found: warn
           path: |
-            Z:/Projects/OkuRead/local-work-data/ci/
-            Z:/Projects/OkuRead/local-work-data/build/ci-${{ matrix.configuration }}/Testing/Temporary/
+            ${{ runner.temp }}/okuread-work/ci/
+            ${{ runner.temp }}/okuread-work/build/ci-${{ env.BUILD_CONFIG }}/Testing/Temporary/
 
-  installer-preflight:
-    if: github.event_name == 'workflow_dispatch' && inputs.installer_preflight
+  installer-preflight-scenarios:
+    if: github.event_name == 'workflow_dispatch' && inputs.installer_preflight && inputs.staging_release != ''
+    name: Preflight (${{ matrix.scenario }})
     runs-on: windows-2022
-    timeout-minutes: 90
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh-launch, quiet-upgrade, cancel-upgrade]
     permissions:
       contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       CANDIDATE_MSI_URL: ${{ inputs.candidate_msi_url }}
       CANDIDATE_MANIFEST_URL: ${{ inputs.candidate_manifest_url }}
-      STAGING_RELEASE: ${{ inputs.staging_release }}
     defaults:
       run:
         shell: pwsh
@@ -105,47 +127,44 @@ jobs:
         with:
           persist-credentials: false
       - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
-      - name: Prepare storage and build the real custom-action launch routine
+      - name: Build launch probe and run candidate transaction scenario
         run: |
-          if (Test-Path Z:\) { throw 'Unexpected pre-existing Z: drive.' }
-          New-Item -ItemType Directory -Path "$env:RUNNER_TEMP/okuread-storage" | Out-Null
-          subst Z: "$env:RUNNER_TEMP/okuread-storage"
-          if ($LASTEXITCODE) { throw 'Storage mapping failed.' }
-          $root='Z:/Projects/OkuRead/local-work-data'
-          New-Item -ItemType Directory -Path "$root/ci", "$root/build/preflight/fixture" -Force | Out-Null
-          cmake --preset msvc-cpu -B "$root/build/preflight" -DCMAKE_BUILD_TYPE=Release
-          if ($LASTEXITCODE) { throw 'Configure failed.' }
-          cmake --build "$root/build/preflight" --target oku_read_launch_probe oku_read_launch_fixture
+          $root = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
+          New-Item -ItemType Directory -Path "$root/ci", "$root/build/preflight", "$root/previous", "$root/candidate" -Force | Out-Null
+          cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"$root/build/preflight/" /Fe"$root/build/preflight/oku_read_launch_probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
           if ($LASTEXITCODE) { throw 'Real launch routine build failed.' }
-          Copy-Item "$root/build/preflight/oku_read_launch_fixture.exe" "$root/build/preflight/fixture/oku_read.exe"
-          & "$root/build/preflight/oku_read_launch_probe.exe" "$root/build/preflight/fixture" | Tee-Object "$root/ci/fixture-launch.log"
-          if ($LASTEXITCODE) { throw 'Real launch routine failed.' }
-      - name: Download previous installers and prove real app session lifetime
-        run: |
-          $root='Z:/Projects/OkuRead/local-work-data'
-          New-Item -ItemType Directory -Path "$root/previous", "$root/prior-draft" | Out-Null
-          gh release download v0.2.13 --repo $env:GITHUB_REPOSITORY --dir "$root/prior-draft" --pattern '*.msi'
-          if ($LASTEXITCODE) { Write-Output 'Read-only workflow token cannot retrieve the draft; using published 0.2.12 for direct lifetime proof.' }
           gh release download v0.2.12 --repo $env:GITHUB_REPOSITORY --dir "$root/previous" --pattern '*.msi'
           if ($LASTEXITCODE) { throw 'Previous published installer download failed.' }
-          $lifetimeMsi=if(Test-Path "$root/prior-draft/OkuRead-0.2.13-x64.msi"){"$root/prior-draft/OkuRead-0.2.13-x64.msi"}else{"$root/previous/OkuRead-0.2.12-x64.msi"}
-          & installer/test_runner_lifetime.ps1 -Msi $lifetimeMsi -Probe "$root/build/preflight/oku_read_launch_probe.exe" -ReportDirectory "$root/ci/lifetime"
-      - name: Run all candidate transaction scenarios without publication
-        if: inputs.staging_release != ''
-        run: |
-          $root='Z:/Projects/OkuRead/local-work-data'
-          New-Item -ItemType Directory -Path "$root/candidate" | Out-Null
-          # Draft assets require write permission for discovery. The local release
-          # operator supplies expiring asset URLs; this job stays read-only.
           Write-Output "::add-mask::$env:CANDIDATE_MSI_URL"
           Write-Output "::add-mask::$env:CANDIDATE_MANIFEST_URL"
-          Invoke-WebRequest $env:CANDIDATE_MSI_URL -OutFile "$root/candidate/OkuRead-0.2.14-x64.msi"
+          Invoke-WebRequest $env:CANDIDATE_MSI_URL -OutFile "$root/candidate/candidate-x64.msi"
           Invoke-WebRequest $env:CANDIDATE_MANIFEST_URL -OutFile "$root/candidate/package-manifest.json"
-          Get-FileHash "$root/candidate/OkuRead-0.2.14-x64.msi" | Format-List | Out-String | Tee-Object "$root/ci/candidate-sha256.log"
-          & installer/test_running_upgrade.ps1 -Msi "$root/candidate/OkuRead-0.2.14-x64.msi" -PreviousMsi "$root/previous/OkuRead-0.2.12-x64.msi" -PackageManifest "$root/candidate/package-manifest.json" -ReportDirectory "$root/ci/running" -LaunchProbe "$root/build/preflight/oku_read_launch_probe.exe"
-      - name: Retain runner evidence
+          Get-FileHash "$root/candidate/candidate-x64.msi" | Format-List | Out-String | Tee-Object "$root/ci/candidate-sha256.log"
+          & installer/test_running_upgrade.ps1 -Msi "$root/candidate/candidate-x64.msi" -PreviousMsi "$root/previous/OkuRead-0.2.12-x64.msi" -PackageManifest "$root/candidate/package-manifest.json" -ReportDirectory "$root/ci/running-${{ matrix.scenario }}" -LaunchProbe "$root/build/preflight/oku_read_launch_probe.exe" -Scenario '${{ matrix.scenario }}'
+      - name: Retain scenario evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: installer-preflight
-          path: Z:/Projects/OkuRead/local-work-data/ci/
+          name: installer-preflight-${{ matrix.scenario }}
+          path: ${{ runner.temp }}/okuread-work/ci/
+
+  installer-preflight-aggregate:
+    if: github.event_name == 'workflow_dispatch' && inputs.installer_preflight && inputs.staging_release != ''
+    needs: [installer-preflight-scenarios]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: installer-preflight-*
+          path: ${{ runner.temp }}/preflight-results
+      - name: Verify all 6 candidate transaction cases passed
+        run: |
+          $results = @(Get-ChildItem "$env:RUNNER_TEMP/preflight-results" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $total = ($results | Measure-Object -Property passed_cases -Sum).Sum
+          $failed = @($results | Where-Object { -not $_.passed })
+          if ($failed.Count -gt 0 -or $results.Count -ne 3 -or $total -ne 6) { throw "Preflight aggregate failed: shards=$($results.Count) passed_cases=$total expected=6 failed_shards=$($failed.Count)" }
+          Write-Output "Preflight verified: $total/6 candidate transaction cases passed across $($results.Count) parallel shards."

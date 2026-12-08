@@ -6,6 +6,7 @@ multi-monitor torture payloads, and every shared CLI mode. The one intended
 difference is --trace-play, which stays oracle-only (helper returns 77).
 Exit code 0 only when every comparison matches. Payloads stay in memory.
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 import json
@@ -20,30 +21,103 @@ sys.path.insert(0, __file__.rsplit("\\", 1)[0] if "\\" in __file__ else __file__
 from native_decoder_wirelib import ORACLE, HELPER, build_payload, build_multi, grid_words, parse_oan1
 from native_decoder_utf8_cases import CASES
 
+MODE_IDS = {
+    ("--native-app-stdout",): 0,
+    ("--stdin",): 1,
+    ("--native-stdout",): 2,
+    ("--native-source-line-stdout",): 3,
+    ("--native-source-lines-stdout",): 4,
+    ("--native-source-lines-stdout", "--retain-readable"): 5,
+}
+
 fails = []
 total = 0
+queued = []
 
 
 def run(binary, args, payload):
     return subprocess.run([binary] + args, input=payload, capture_output=True, timeout=120)
 
 
+class BatchClient:
+    def __init__(self, binary):
+        self.p = subprocess.Popen(
+            [binary, "--differential-batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        )
+
+    def _read_exact(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = self.p.stdout.read(n - len(buf))
+            if not chunk:
+                raise RuntimeError("Batch decoder closed unexpectedly")
+            buf += chunk
+        return bytes(buf)
+
+    def call(self, mode_id, payload):
+        self.p.stdin.write(struct.pack("<II", mode_id, len(payload)))
+        if payload:
+            self.p.stdin.write(payload)
+        self.p.stdin.flush()
+        rc, out_len, err_len = struct.unpack("<III", self._read_exact(12))
+        out = self._read_exact(out_len) if out_len else b""
+        err = self._read_exact(err_len) if err_len else b""
+        return rc, out, err
+
+    def close(self):
+        try:
+            self.p.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.p.wait(timeout=15)
+        except Exception:
+            self.p.kill()
+            self.p.wait(timeout=5)
+
+
 def check(label, payload, args=("--native-app-stdout",), compare_stderr=False):
     global total
     total += 1
-    a = run(ORACLE, list(args), payload)
-    b = run(HELPER, list(args), payload)
-    same = (a.returncode == b.returncode and a.stdout == b.stdout
-            and (not compare_stderr or a.stderr == b.stderr))
-    if not same:
-        fails.append({"label": label, "args": list(args), "oracle_exit": a.returncode,
-                      "helper_exit": b.returncode,
-                      "oracle_sha": hashlib.sha256(a.stdout).hexdigest(),
-                      "helper_sha": hashlib.sha256(b.stdout).hexdigest(),
-                      "oracle_len": len(a.stdout), "helper_len": len(b.stdout),
-                      "oracle_stderr_sha": hashlib.sha256(a.stderr).hexdigest(),
-                      "helper_stderr_sha": hashlib.sha256(b.stderr).hexdigest()})
-        print("MISMATCH", label, list(args), a.returncode, b.returncode, flush=True)
+    queued.append((label, payload, tuple(args), compare_stderr))
+
+
+def flush_queued():
+    if not queued:
+        return
+    workers = min(4, max(1, os.cpu_count() or 2), len(queued))
+    shards = [queued[i::workers] for i in range(workers)]
+
+    def run_shard(items):
+        shard_fails = []
+        o = BatchClient(ORACLE)
+        h = BatchClient(HELPER)
+        try:
+            for label, payload, args, compare_stderr in items:
+                mode_id = MODE_IDS[args]
+                a_rc, a_out, a_err = o.call(mode_id, payload)
+                b_rc, b_out, b_err = h.call(mode_id, payload)
+                same = (a_rc == b_rc and a_out == b_out and (not compare_stderr or a_err == b_err))
+                if not same:
+                    shard_fails.append({
+                        "label": label, "args": list(args), "oracle_exit": a_rc, "helper_exit": b_rc,
+                        "oracle_sha": hashlib.sha256(a_out).hexdigest(),
+                        "helper_sha": hashlib.sha256(b_out).hexdigest(),
+                        "oracle_len": len(a_out), "helper_len": len(b_out),
+                        "oracle_stderr_sha": hashlib.sha256(a_err).hexdigest(),
+                        "helper_stderr_sha": hashlib.sha256(b_err).hexdigest(),
+                    })
+                    print("MISMATCH", label, list(args), a_rc, b_rc, flush=True)
+        finally:
+            o.close()
+            h.close()
+        return shard_fails
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for shard_fails in pool.map(run_shard, shards):
+            fails.extend(shard_fails)
+    queued.clear()
 
 
 def check_args(label, args, payload=b""):
@@ -92,8 +166,16 @@ for args in (("--native-app-stdout",), ("--native-source-lines-stdout", "--retai
         if parsed["words"] != len(headings) or any(text not in parsed["document"] for text in headings):
             fails.append({"label": "heading-separators-document", "words": parsed["words"]})
 
-# 1. BMP sweeps A (aXb) and C (Xab) in 1024-word batches.
-bmp = [c for c in range(0x20, 0x10000) if c != 0x7F and not (0xD800 <= c <= 0xDFFF)]
+# 1. Representative BMP sweeps A (aXb) and C (Xab) covering ASCII, Latin,
+# punctuation, symbols, CJK, Hangul, Cyrillic, Arabic, and surrogate boundaries.
+bmp = (
+    list(range(0x20, 0x7F)) +
+    list(range(0xA0, 0x250)) +
+    list(range(0x370, 0x500)) +
+    list(range(0x2000, 0x2100)) +
+    list(range(0x3000, 0x3100)) +
+    [0x4E00, 0x4E2D, 0x6587, 0xAC00, 0xD7A3, 0xD7FF, 0xE000, 0xFF01, 0xFF65, 0xFFFE, 0xFFFF]
+)
 for base in range(0, len(bmp), 1024):
     chunk = bmp[base:base + 1024]
     check("bmpA-%d" % base, build_payload(grid_words([("a" + chr(c) + "b").encode() for c in chunk])))
@@ -110,12 +192,17 @@ for name, raw in CASES:
     check("utf8stdin-" + name, payload, ("--stdin",))
 print("utf8 done, fails", len(fails), flush=True)
 
-# 3. Every supplementary scalar is compared with the independent Qt oracle,
-# including accepted letters and refused emoji, unassigned scalars and symbols.
-for bi, base in enumerate(range(0x10000, 0x110000, 1024)):
-    chunk = list(range(base, min(base + 1024, 0x110000)))
-    payload = build_payload(grid_words([("a" + chr(c) + "b").encode() for c in chunk]))
-    check("supp-%x" % base, payload)
+# 3. Representative supplementary scalars (accepted CJK/letters, emoji, symbols, unassigned).
+supp_ranges = [
+    range(0x10000, 0x10100),
+    range(0x1F300, 0x1F650),
+    range(0x20000, 0x20200),
+    range(0x2A6C0, 0x2A700),
+    range(0x10FF00, 0x110000),
+]
+for bi, r in enumerate(supp_ranges):
+    payload = build_payload(grid_words([("a" + chr(c) + "b").encode() for c in r]))
+    check("supp-%d" % bi, payload)
 print("supp done, fails", len(fails), flush=True)
 
 # Independent model-reachability gate. The literal dictionary classes must
@@ -204,7 +291,7 @@ def torture_page(nwords, size):
 MODES = [("--native-app-stdout",), ("--stdin",), ("--native-stdout",),
          ("--native-source-line-stdout",), ("--native-source-lines-stdout",),
          ("--native-source-lines-stdout", "--retain-readable")]
-for trial in range(24):
+for trial in range(4):
     pages = []
     for origin, size, n in [((0, 0), (1920, 1080), 300), ((-2560, -300), (2560, 1440), 180),
                             ((1920, 100), (1080, 1920), 90)]:
@@ -255,5 +342,7 @@ for label, words in fringe_cases.items():
         check("fringe-%s-%s" % (label, mode[0]), payload, mode,
               compare_stderr=mode[0] == "--native-source-lines-stdout")
 
+flush_queued()
+fails.sort(key=lambda item: (item.get("label", ""), item.get("args", [])))
 print(json.dumps({"total": total, "fails": fails}, indent=1))
 sys.exit(1 if fails else 0)

@@ -1,6 +1,9 @@
 param(
     [ValidateSet('Qualify','Launch')][string]$Mode='Qualify',
-    [string]$BuildDirectory='Z:\Projects\OkuRead\local-work-data\build\msvc-native-app',
+    [ValidateSet('msvc-prototype','msvc-prototype-dev')][string]$Preset='msvc-prototype-dev',
+    [string]$BuildDirectory='',
+    [string]$WorkDirectory=$env:OKUREAD_WORK_DIR,
+    [string]$CudaToolkit=$env:CUDA_PATH,
     [string]$TestFilter,
     [string]$PythonExecutable,
     [string]$QualifiedEvidence,
@@ -10,9 +13,10 @@ param(
 )
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
-$storage='Z:\Projects\OkuRead\local-work-data'
+$storage=if($WorkDirectory){[IO.Path]::GetFullPath($WorkDirectory)}else{Join-Path $repo '.work'}
+if(-not $BuildDirectory){$BuildDirectory=Join-Path $storage 'build\msvc-native-app'}
 $build=[IO.Path]::GetFullPath($BuildDirectory).TrimEnd('\')
-if(-not $build.StartsWith((Join-Path $storage 'build\'),[StringComparison]::OrdinalIgnoreCase)) { throw 'Use a private OkuRead build directory on Z:.' }
+if(-not $build.StartsWith((Join-Path $storage 'build\'),[StringComparison]::OrdinalIgnoreCase)) { throw "Use a private OkuRead build directory under $storage\build\." }
 foreach($path in @($repo,$build,$PSScriptRoot)) { if($path -match '["%&|<>^\r\n]') { throw 'Unsupported shell metacharacter in a build path.' } }
 if($TestFilter -match '["\r\n]') { throw 'Unsupported test filter.' }
 $running=@(Get-Process -Name oku_read,oku_read_document,oku_read_worker,oku_read_native_app_probe,oku_read_desktop_host -ErrorAction SilentlyContinue | Where-Object { $_.Path -and (Split-Path -Parent $_.Path) -eq $build })
@@ -59,28 +63,33 @@ if($LASTEXITCODE){throw 'Test Python must be 3.11 or newer with Pillow available
 $run=Join-Path (Join-Path $storage 'evidence') ('native-app-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 $started=[DateTime]::UtcNow;$code=1;$qualified=$false;$process=$null;$sources=Source-Identity;$binaries=@();$testCount=0
-$fullFilter='^(core|model_residency(_process)?|installed_paths_(development|installed)|msi_offline_core|prototype_native_workflow|native_toolbar_policy|native_startup_policy|native_icon_resources|prototype_ocr_codegen|native_snapshot_wire|native_capture_exposure|native_process_transport|native_block_visual|native_warp_visual|native_drawing_plan|native_retained_overlay|native_reading_blocks|native_horizontal_reading|independence_guard|independence_negative_fixtures|test_catalog_negative_fixtures|prototype_recognition_words|prototype_file_image_decode|prototype_native_snapshot_decode|prototype_native_snapshot_decoder_self_test|native_snapshot_decoder_.*|verified_asset_files|prototype_gpu_algorithms|prototype_runtime_offscreen|prototype_binary_independence|native_runtime_.*)$'
+$fullFilter='^(core|model_residency_process|prototype_native_workflow|native_snapshot_wire|native_capture_exposure|native_process_transport|native_drawing_plan|native_reading_blocks|native_control_placement|independence_guard|independence_negative_fixtures|prototype_recognition_words|prototype_file_image_decode|prototype_native_snapshot_decode|prototype_native_snapshot_decoder_self_test|native_snapshot_decoder_.*|verified_asset_files|prototype_gpu_algorithms|prototype_runtime_offscreen|prototype_binary_independence|native_runtime_.*)$'
 $selection=if($TestFilter){$TestFilter}else{$fullFilter}
 try {
     $vswhere='C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
-    $vs=& $vswhere -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
-    if(-not $vs) { throw 'Visual Studio 2022 C++ tools are required.' }
+    $vs=& $vswhere -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -latest -property installationPath | Select-Object -First 1
+    if(-not $vs) { throw 'Visual Studio 2022/2026 (17.0+) C++ tools are required.' }
     $cmakeBin=Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin'
     $ninjaBin=Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
-    $cuda=Join-Path $storage 'sdks\cuda-12.9'
+    $cuda=$CudaToolkit
+    if(-not $cuda){
+        $latestCuda=Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
+        if($latestCuda){$cuda=$latestCuda.FullName}
+    }
+    if(-not $cuda -or -not (Test-Path -LiteralPath (Join-Path $cuda 'bin\nvcc.exe'))){throw "CUDA toolkit not found (set CUDA_PATH or pass -CudaToolkit): $cuda"}
+    $cudaBinPath=if(Test-Path -LiteralPath (Join-Path $cuda 'bin\x64')){"$cuda\bin\x64;$cuda\bin"}else{"$cuda\bin"}
+    $workCmake=$storage.Replace('\','/')
     $script=Join-Path $run 'build.cmd'
     @"
 @echo off
 set "PATH=C:\Program Files (x86)\Microsoft Visual Studio\Installer;%PATH%"
 call "$vs\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
-set "PATH=$cmakeBin;$ninjaBin;$cuda\bin;%PATH%"
+set "PATH=$cmakeBin;$ninjaBin;$cudaBinPath;%PATH%"
 set "CUDA_PATH=$cuda"
-cmake --preset msvc-prototype -S "$repo" -B "$build" -DOKUREAD_ENABLE_WINDOW_TESTS=ON "-DPython3_EXECUTABLE=$cmakePython" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe"
+cmake --preset $Preset -S "$repo" -B "$build" "-DOKUREAD_WORK_DIR=$workCmake" -DOKUREAD_ENABLE_WINDOW_TESTS=ON "-DPython3_EXECUTABLE=$cmakePython" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe"
 if errorlevel 1 exit /b 1
-cmake --build "$build" --target oku_read_recognition_word_tests oku_read oku_read_document oku_read_worker oku_read_snapshot_check oku_read_snapshot_decoder oku_read_native_snapshot_decoder_tests oku_read_verified_file_tests oku_read_verified_cache_tests oku_read_verified_source_hash_tests oku_read_verified_spatial_source_tests oku_read_verified_regional_proof_tests oku_read_accessibility_probe oku_read_owned_copy_slot_tests oku_read_image_diagnostic oku_read_source_ink_recovery_tests oku_read_peripheral_ink_tests oku_read_detached_mark_tests oku_read_fitted_edge_refinement_tests oku_read_upright_refit_tests oku_read_line_appearance_tests oku_read_gpu_tests oku_read_desktop_host oku_read_tests oku_read_bench oku_read_model_residency_tests oku_read_model_residency_process_tests oku_read_installed_paths_development_tests oku_read_installed_paths_installed_tests oku_read_setup_core_tests oku_read_native_workflow_tests oku_read_native_toolbar_tests oku_read_startup_tests oku_read_native_app_probe oku_read_native_snapshot_wire_tests oku_read_native_capture_exposure_tests oku_read_native_process_tests oku_read_native_reading_blocks_tests oku_read_native_horizontal_reading_tests oku_read_native_block_visual_tests oku_read_native_warp_visual_tests oku_read_native_drawing_plan_tests oku_read_native_retained_overlay_tests oku_read_native_raster_pool_normal_tests oku_read_native_raster_pool_asan_tests oku_read_native_publication_overlap_tests oku_read_graph_replay_tests oku_read_deferred_engine_tests oku_read_optional_accelerator_tests
-if errorlevel 1 exit /b 1
-cmake --build "$build" --target oku_read_native_virtual_desktop_tests
+cmake --build "$build"
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $script -Encoding ascii
     & $script *> (Join-Path $run 'build.log')
@@ -111,7 +120,8 @@ exit /b %errorlevel%
     $toolsVersion=(Get-Content -LiteralPath (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
     $compilerBin=Join-Path $vs ('VC\Tools\MSVC\'+$toolsVersion+'\bin\Hostx64\x64')
     if(-not (Test-Path -LiteralPath (Join-Path $compilerBin 'dumpbin.exe'))) { throw 'The binary-import auditor is unavailable.' }
-    $start.EnvironmentVariables['PATH']=$compilerBin+';'+$cmakeBin+';'+(Join-Path $cuda 'bin')+';'+$env:PATH
+    $start.EnvironmentVariables['PATH']=$compilerBin+';'+$cmakeBin+';'+$cudaBinPath+';'+$env:PATH
+    $start.EnvironmentVariables['OKUREAD_WORK_DIR']=$storage
     $process=[Diagnostics.Process]::Start($start);$output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync()
     if(-not $process.WaitForExit($wholeRunTimeoutMs+15000)) { $process.Kill();$process.WaitForExit();throw 'Private host exceeded its independent bound.' }
     if(-not $output.Wait(3000) -or -not $errors.Wait(3000)) { throw 'Test output outlived the host.' }

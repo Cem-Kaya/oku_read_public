@@ -10,10 +10,11 @@ $needsDesktop = $Mode -in 'wgc','wgc-markers','wgc-copy','wgc-copy-markers','wgc
 if ($needsDesktop -and -not $DesktopReserved) { throw 'AGENTS.md requires a current, explicit owner desktop reservation.' }
 if ($Fp16 -and $Mode -notin 'wgc','wgc-copy') { throw 'FP16 is selected separately only for wgc or wgc-copy; offscreen modes already cover both formats.' }
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..\..\..')).Path
-$buildRoot = 'Z:\Projects\OkuRead\local-work-data\build'
+$workRoot = if ($env:OKUREAD_WORK_DIR) { [IO.Path]::GetFullPath($env:OKUREAD_WORK_DIR) } else { Join-Path $repo '.work' }
+$buildRoot = Join-Path $workRoot 'build'
 $binary = (Resolve-Path -LiteralPath (Join-Path $buildRoot "$BuildPreset\oku_read_direct_probe.exe")).Path
 if (-not $binary.StartsWith($buildRoot + '\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Probe binary must be in the private build root.' }
-$run = Join-Path 'Z:\Projects\OkuRead\local-work-data\evidence' ('direct-' + $Mode + '-' + [guid]::NewGuid().ToString('N'))
+$run = Join-Path (Join-Path $workRoot 'evidence') ('direct-' + $Mode + '-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 $arguments = @(('--' + $Mode))
 if ($needsDesktop) { $arguments += '--desktop-reserved' }

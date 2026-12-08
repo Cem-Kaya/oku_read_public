@@ -11,9 +11,9 @@ ORACLE = os.environ.get("OKUREAD_ORACLE")
 if not ORACLE:
     # In a product build tree the oracle sits next to the helper.
     sibling = os.path.join(os.path.dirname(os.path.abspath(HELPER)), "oku_read_snapshot_check.exe")
-    frozen = (r"Z:\Projects\OkuRead\local-work-data\evidence\fivefold-ce3f283d66204d13b5aabde6640d9e03"
-              r"\baseline-binary\oku_read_snapshot_check.exe")
-    ORACLE = sibling if os.path.exists(sibling) else frozen
+    if not os.path.exists(sibling):
+        raise RuntimeError(f"Independent oracle binary not found (set OKUREAD_ORACLE): {sibling}")
+    ORACLE = sibling
 if os.path.samefile(HELPER, ORACLE) or hashlib.sha256(open(HELPER, 'rb').read()).digest() == hashlib.sha256(open(ORACLE, 'rb').read()).digest():
     raise RuntimeError('The native decoder gate requires an independent oracle binary.')
 FIXTURE_CHILD = os.environ.get("OKUREAD_FIXTURE_CHILD", "protocol_fixture_child.exe")

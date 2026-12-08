@@ -1,9 +1,9 @@
 """Package an installed-layout build. No model download or engine reuse here.
 
-All outputs must be new directories under the local Z: build/output storage.
-The MSI's deferred action downloads pinned Medium models. Device plans are
-prepared offline on first read, or explicitly during setup. This script does
-not install or launch the application.
+All outputs must be new directories under the local work storage (OKUREAD_WORK_DIR
+or <repo>/.work). The MSI's deferred action downloads pinned Medium models.
+Device plans are prepared offline on first read, or explicitly during setup.
+This script does not install or launch the application.
 """
 import argparse
 import hashlib
@@ -20,7 +20,8 @@ import xml.etree.ElementTree as ET
 
 NS = "http://wixtoolset.org/schemas/v4/wxs"
 ET.register_namespace("", NS)
-STORAGE = Path(r"Z:\Projects\OkuRead\local-work-data")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
 PROGRAMS = ("oku_read.exe", "oku_read_worker.exe", "oku_read_document.exe",
             "oku_read_snapshot_decoder.exe", "oku_read_setup_gpu.exe")
 TRT = ("nvinfer_11.dll", "nvonnxparser_11.dll", "nvinfer_builder_resource_ptx_11.dll",
@@ -37,7 +38,7 @@ def digest(path):
 def local_output(path):
     path = path.resolve()
     if not path.is_relative_to(STORAGE.resolve()) or path == STORAGE.resolve():
-        raise ValueError("Installer output must be a new directory under OkuRead local storage on Z:.")
+        raise ValueError(f"Installer output must be a new directory under OkuRead work storage ({STORAGE}).")
     return path
 
 
@@ -125,8 +126,14 @@ def main():
     for name in CRT: copy(a.crt / name, name)
     pins = json.loads((a.sdk.parent / "local-assets-v2.json").read_text())["files"]
     for name in TRT: copy(a.sdk / "bin" / name, "runtime/" + name, pins["bin/" + name])
-    for name in ("nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll"):
-        copy(a.cuda / "bin" / name, "runtime/" + name)
+    cuda_bin = a.cuda / "bin" / "x64"
+    if not cuda_bin.is_dir():
+        cuda_bin = a.cuda / "bin"
+    nvrtc_dlls = sorted(cuda_bin.glob("nvrtc64_*.dll")) + sorted(cuda_bin.glob("nvrtc-builtins64_*.dll"))
+    if len(nvrtc_dlls) < 2:
+        raise ValueError(f"Expected nvrtc64_*.dll and nvrtc-builtins64_*.dll in {cuda_bin}")
+    for dll in nvrtc_dlls:
+        copy(dll, "runtime/" + dll.name)
     copy(a.dictionary, "setup/dictionary.bin", DICTIONARY_SHA)
     repo = Path(__file__).resolve().parents[1]
     copy(repo / "third_party/okuflow/LICENSE", "licenses/OkuFlow-LICENSE.txt")

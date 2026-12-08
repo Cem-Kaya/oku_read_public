@@ -9,6 +9,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -19,7 +20,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).parent / 'minimal_reading'))
 import ocr_test as ipc
 
-ROOT = Path('Z:/Projects/OkuRead/local-work-data')
+ROOT = Path(os.environ.get('OKUREAD_WORK_DIR') or (Path(__file__).resolve().parents[2] / '.work'))
 PHASES = ('WakeLeadUs', 'PaceWaitUs', 'BuildSurfacesUs', 'PostCommitUs', 'TotalUs', 'ReadyUs', 'HideUs', 'PreflightUs', 'UIFlushUs', 'ReadQueueUs', 'DocumentHideUs', 'CaptureBarrierUs',
           'BrokerFinishUs', 'ResultQueueUs', 'PublishPrepareUs', 'PublishCommitUs', 'PublishMetadataUs', 'ReclipUs',
           'BeforeReadUs', 'WorkerStartUs', 'WorkerUs', 'DecoderStartUs', 'DecodeUs',

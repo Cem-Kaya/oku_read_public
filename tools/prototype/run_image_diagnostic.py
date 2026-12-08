@@ -2,12 +2,13 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import uuid
 import math
 
-ROOT = Path(r"Z:\Projects\OkuRead\local-work-data")
+ROOT = Path(os.environ.get("OKUREAD_WORK_DIR") or (Path(__file__).resolve().parents[2] / ".work"))
 parser = argparse.ArgumentParser()
 parser.add_argument("--build-directory", type=Path, required=True)
 parser.add_argument("--image", type=Path, required=True)

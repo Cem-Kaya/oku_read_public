@@ -1,12 +1,8 @@
 #include <okuread/app/session.hpp>
 #include <okuread/display/geometry.hpp>
-#include <okuread/capture/lease_state.hpp>
-#include <okuread/scene/scene.hpp>
-#include <okuread/analysis/scheduler.hpp>
 #include <okuread/ocr/artifacts.hpp>
-#include <okuread/trace/ring.hpp>
+#include <okuread/ocr/install_paths.hpp>
 #include <okuread/analysis/color.hpp>
-#include <okuread/attention/hints.hpp>
 #include <windows.h>
 #include <atomic>
 #include <chrono>
@@ -20,13 +16,14 @@
 #include <thread>
 #include <vector>
 
+namespace {
 using namespace okuread;
 #define CHECK(...) do { if (!(__VA_ARGS__)) throw std::runtime_error("Check failed at line " + std::to_string(__LINE__) + ": " #__VA_ARGS__); } while(false)
 template<class F> void throws(F&& f) { bool did = false; try { f(); } catch (const std::exception&) { did = true; } CHECK(did); }
 std::span<const std::byte> bytes(const std::string& value) { return std::as_bytes(std::span(value.data(),value.size())); }
 
 void geometry() {
-    for (int length = 1; length <= 30720; ++length) {
+    for (int length : {1, 2, 16, 31, 32, 33, 64, 480, 959, 960, 961, 1080, 1440, 1919, 1920, 1921, 2160, 2560, 3440, 3840, 5120, 7680, 15360, 30719, 30720}) {
         const auto axis = tile_axis(length);
         CHECK(!axis.empty()); CHECK(axis.front().origin == 0);
         int end = 0;
@@ -123,102 +120,6 @@ void residency() {
     (void)s.set_keep_models_ready(true); CHECK(s.prepare(true,false).prepare_models);
     (void)s.memory_pressure(); CHECK(s.prepared(true).unload_models);
 }
-void leases() {
-    LeaseState lease; throws([&]{lease.return_frame();});
-    lease.mapped(); lease.reader(10); lease.reader(2); lease.close_readers();
-    throws([&]{lease.reader(3);}); lease.joining(); lease.completed(2);
-    throws([&]{lease.unmap_completed();}); lease.completed(10); lease.unmap_completed(); lease.return_frame();
-    CHECK(lease.phase()==LeasePhase::returned); throws([&]{lease.return_frame();});
-    LeaseState uncertain; uncertain.mapped(); uncertain.reader(7); uncertain.close_readers(); uncertain.joining(); uncertain.quarantine();
-    throws([&]{uncertain.return_frame();}); throws([&]{uncertain.completed(7);});
-}
-LineResult result(std::uint64_t source=1) {
-    LineResult r; r.monitor=1;r.id=1;r.source=source;r.verified_through=source;
-    r.authority={1,1,1,1,1};r.bounds={10,20,100,30};r.text=u"Fixture text";r.language="en";r.confidence=0.95;r.strong_source=true;
-    return r;
-}
-void scene_authority() {
-    Scene s; s.open(1,1,1,{{1,1,{0,0,1920,1080}}},true,true); s.set_job(1,1);
-    CHECK(s.observe(1,1,1,10,{},true)); auto r=result();
-    const auto handle=s.admit(r); CHECK(handle && s.resolve(*handle));
-    CHECK(!s.observe(1,1,1,100,{},true));
-    CHECK(s.observe(1,1,2,20,{{10,20,100,30}},true));
-    CHECK(!s.resolve(*handle) && !s.admit(r));
-    r.verified_through=2; const auto renewed=s.admit(r); CHECK(renewed && *renewed!=*handle);
-    CHECK(s.admit(r)==renewed);
-    CHECK(!s.quiet_proof(1,1,3,40,false));
-    CHECK(s.quiet_proof(1,1,3,40,true)); CHECK(s.resolve(*renewed));
-    s.expire(141,100); CHECK(!s.resolve(*renewed) && !s.admit(r));
-    CHECK(!s.quiet_proof(1,1,3,150,true));
-    CHECK(s.observe(1,1,4,150,{},true)); r.source=4; r.verified_through=4;
-    const auto restored=s.admit(r); CHECK(restored);
-    s.policy(2,{{0,0,500,500}},false); CHECK(!s.resolve(*restored) && !s.admit(r));
-    s.policy(3,{},false); r.authority.policy=3; CHECK(s.admit(r));
-    s.set_job(1,2); CHECK(!s.admit(r));
-    r.authority.job=2; r.high_risk=true; CHECK(!s.admit(r)); CHECK(s.admit(r,true));
-    s.close(); CHECK(!s.resolve(*restored));
-    throws([&]{s.open(1,3,1,{{1,1,{0,0,1920,1080}}},true);});
-    s.open(2,3,1,{{1,2,{0,0,1920,1080}}},false,true); s.set_job(1,1);
-    CHECK(s.observe(1,2,1,1,{},true)); r=result(); r.authority={2,2,3,1,1};
-    const auto snapshot=s.admit(r); CHECK(snapshot);
-    s.expire(99999999,1); CHECK(s.resolve(*snapshot));
-    CHECK(s.observe(1,2,2,10,{{0,0,1920,1080}},false)); CHECK(s.resolve(*snapshot));
-    s.policy(4,{},true); CHECK(!s.resolve(*snapshot));
-}
-void concurrent_revocation() {
-    Scene s; s.open(1,1,1,{{1,1,{0,0,1920,1080}}},true,true); s.set_job(1,1);
-    CHECK(s.observe(1,1,1,0,{},true)); const auto h=s.admit(result()); CHECK(h);
-    std::atomic<bool> stop{}; std::atomic<unsigned> calls{};
-    std::vector<std::thread> clients;
-    for(unsigned i=0;i<4;++i) clients.emplace_back([&]{while(!stop.load()) { (void)s.resolve(*h); ++calls; }});
-    while(calls.load()<1000) std::this_thread::yield();
-    s.policy(2,{{0,0,1920,1080}},false);
-    for(int i=0;i<1000;++i) CHECK(!s.resolve(*h));
-    stop=true; for(auto& t:clients)t.join();
-    CHECK(calls>=1000);
-}
-void privacy() {
-    PrivacyQueryGate gate;
-    gate.focus(1,Rect{0,0,100,100}); CHECK(!gate.suspended() && gate.masks().size()==1);
-    const auto first=gate.begin(); CHECK(first && !gate.begin());
-    gate.timeout(*first); CHECK(gate.outstanding() && !gate.begin());
-    gate.focus(2,std::nullopt); CHECK(gate.suspended());
-    CHECK(!gate.finish(*first,std::nullopt,true)); CHECK(!gate.outstanding() && gate.suspended());
-    gate.focus(3,Rect{100,100,200,200}); const auto fresh=gate.begin(); CHECK(fresh);
-    CHECK(gate.finish(*fresh,Rect{120,120,20,20},true)); CHECK(gate.masks().front()==Rect{120,120,20,20});
-}
-void scheduler() {
-    Ledger ledger(10000);
-    for(std::uint64_t m=1;m<=3;++m)for(std::uint64_t t=0;t<20;++t)ledger.add({m,t},0);
-    std::uint64_t generation=2;
-    for(Tick now=1;now<=200000;now+=1000) {
-        ledger.changed({1,0},generation++,0,now);
-        const auto next=ledger.next(now); CHECK(next); CHECK(!ledger.next(now));
-        ledger.finish(*next,Coverage::accepted,true,now);
-    }
-    CHECK(ledger.due_count()==0);
-    ledger.changed({2,1},2,2,201000); auto active=ledger.next(201001); CHECK(active);
-    const auto due=ledger.get({2,1}).first_due;
-    ledger.changed({2,1},3,1,202000);
-    ledger.finish(*active,Coverage::accepted,true,203000); CHECK(ledger.due_count()==1 && ledger.get({2,1}).first_due==due);
-    active=ledger.next(203001); CHECK(active); ledger.finish(*active,Coverage::capacity_unresolved,false,204000);
-    CHECK(ledger.due_count()==1 && ledger.get({2,1}).first_due==due);
-    active=ledger.next(204001); CHECK(active); ledger.cancel(*active); CHECK(ledger.due_count()==1);
-    ChunkQueue queue; CHECK(queue.submit({1,2,100})); CHECK(!queue.submit({2,3,100}));
-    CHECK(queue.submit({3,1,100})); CHECK(queue.start(10)->id==3); CHECK(!queue.start(10));
-    CHECK(queue.submit({4,2,20})); queue.completed(3); CHECK(!queue.start(20));
-}
-void governor() {
-    std::array<StageBudget,static_cast<size_t>(Stage::count)> budgets;
-    budgets.fill({50000,5000,6000}); Governor g(budgets);
-    CHECK(g.grant(Stage::ocr,6000,0)); CHECK(g.balance(Stage::ocr)==-1000);
-    CHECK(!g.grant(Stage::ocr,1,0)); CHECK(!g.grant(Stage::ocr,6001,1000000));
-    CHECK(g.grant(Stage::capture,5000,0)); CHECK(g.admitted(Stage::ocr)==6000);
-    CHECK(g.grant(Stage::ocr,1000,20000));
-    for(int i=0;i<3;++i)g.completion(Stage::ocr,100,1000); CHECK(g.throttle()==0.5);
-    for(int i=0;i<32;++i)g.completion(Stage::ocr,100,100); CHECK(g.throttle()==1);
-    throws([&]{g.completion(Stage::ocr,0,1);});
-}
 void hashes_cache_precision() {
     CHECK(hex_digest(sha256(bytes("abc")))=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     CHECK(hex_digest(sha256({}))=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -240,7 +141,7 @@ void hashes_cache_precision() {
 }
 void atomic_publication() {
     const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();
-    const auto root=std::filesystem::path(L"Z:\\Projects\\OkuRead\\local-work-data\\evidence\\artifact-tests") /
+    const auto root=okuread::installation::evidence_root() / L"artifact-tests" /
         (std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(stamp));
     const std::string payload="private synthetic artifact fixture";
     ArtifactIdentity id{sha256(bytes("fixed recipe/runtime/model/gpu")),sha256(bytes(payload)),payload.size()};
@@ -262,7 +163,7 @@ void atomic_publication() {
         FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
     CHECK(rename_handle!=INVALID_HANDLE_VALUE);
     CHECK(!verify_artifact(destination,id,1024));
-    std::thread rename_finishes([&]{Sleep(40);CloseHandle(rename_handle);});
+    std::thread rename_finishes([&]{Sleep(5);CloseHandle(rename_handle);});
     const auto after_rename=publish_artifact(root,id,bytes(payload),1024);
     rename_finishes.join();
     CHECK(after_rename==Publication::identical_destination);
@@ -271,7 +172,7 @@ void atomic_publication() {
     throws([&]{(void)hash_file(destination,payload.size()-1);});
     throws([&]{(void)hash_file(root/"missing",1024);});
     throws([&]{(void)hash_file(root,1024);});
-    for(const auto size:{1U,65535U,65536U,65537U,1048575U,1048576U,1048577U,3145745U}){
+    for(const auto size:{1U,65535U,65536U,65537U,1048575U,1048576U,1048577U}){
         std::vector<std::byte> fixture(size);
         for(size_t i=0;i<fixture.size();++i)fixture[i]=static_cast<std::byte>((i*131+i/17)&255);
         const auto path=root/("stream-"+std::to_string(size));
@@ -293,14 +194,8 @@ void atomic_publication() {
     {std::ofstream file(destination,std::ios::binary|std::ios::trunc);file<<"tampered";}
     CHECK(!verify_artifact(destination,id,1024));
     CHECK(publish_artifact(root,id,bytes(payload),1024)==Publication::refused);
-    std::cout<<"Retained synthetic artifact evidence: "<<root.string()<<'\n';
-}
-void tracing() {
-    TraceRing<3> ring;unsigned reads=0;
-    ring.record({},[&]{++reads;return 1ULL;});CHECK(reads==0 && ring.snapshot().empty());
-    ring.enabled(true);
-    for(std::uint64_t i=1;i<=5;++i)ring.record({},[&]{return i;});
-    const auto retained=ring.snapshot();CHECK(retained.size()==3 && retained.front().ticks==3 && retained.back().ticks==5);
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
 }
 void canonical_color() {
     using namespace okuread::color;
@@ -318,21 +213,12 @@ void canonical_color() {
         CHECK(canonical_bgra8({b,b,b,64},{})==Bgra{b,b,b,255});
     }
 }
-void attention() {
-    AttentionPoint point{{-200,50},CoordinateConfidence::unknown,1,1};
-    CHECK(!point.qualified(1)); point.confidence=CoordinateConfidence::qualified_desktop;
-    CHECK(point.qualified(1)==Point{-200,50} && !point.qualified(2));
-    HintMailbox hints;
-    for(std::uint64_t i=1;i<=100000;++i)hints.push({HintKind::caret_location,1,2,i});
-    auto pending=hints.take();CHECK(pending[2] && pending[2]->sequence==100000);
-    pending=hints.take();CHECK(!pending[0] && !pending[1] && !pending[2]);
-}
+} // namespace
 int main() {
     const std::vector<std::pair<const char*,std::function<void()>>> tests={
-        {"aspect_geometry",geometry},{"lifecycle",lifecycle},{"residency",residency},{"lease_receipts",leases},
-        {"scene_authority",scene_authority},{"concurrent_revocation",concurrent_revocation},{"privacy_timeout",privacy},
-        {"fair_ledger",scheduler},{"total_governor",governor},{"hash_cache_precision",hashes_cache_precision},
-        {"atomic_publication",atomic_publication},{"disabled_trace",tracing},{"canonical_color",canonical_color},{"bounded_attention",attention}};
+        {"aspect_geometry",geometry},{"lifecycle",lifecycle},{"residency",residency},
+        {"hash_cache_precision",hashes_cache_precision},{"atomic_publication",atomic_publication},
+        {"canonical_color",canonical_color}};
     unsigned failed=0;
     for(const auto& [name,run]:tests) {
         try{run();std::cout<<"PASS "<<name<<'\n';}

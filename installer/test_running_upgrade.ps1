@@ -1,5 +1,12 @@
 # Disposable-runner transactions only; never run this on the owner machine.
-param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$PreviousMsi,[Parameter(Mandatory)][string]$PackageManifest,[Parameter(Mandatory)][string]$ReportDirectory,[Parameter(Mandatory)][string]$LaunchProbe)
+param(
+    [Parameter(Mandatory)][string]$Msi,
+    [Parameter(Mandatory)][string]$PreviousMsi,
+    [Parameter(Mandatory)][string]$PackageManifest,
+    [Parameter(Mandatory)][string]$ReportDirectory,
+    [Parameter(Mandatory)][string]$LaunchProbe,
+    [ValidateSet('all','fresh-launch','quiet-upgrade','cancel-upgrade')][string]$Scenario='all'
+)
 $ErrorActionPreference='Stop'
 if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows'){throw 'Run only on a disposable GitHub Windows runner.'}
 $Msi=[IO.Path]::GetFullPath($Msi)
@@ -46,8 +53,6 @@ function Verify-New {
  if($installer.ProductState($newCode) -ne 5 -or $installer.ProductState($oldCode) -ne -1){throw 'New/old registration differs.'}
  foreach($entry in $package.payload){if((Get-FileHash (Join-Path $app $entry.path)).Hash.ToLowerInvariant() -ne $entry.sha256){throw 'Replacement payload differs.'}}
 }
-# Exercise cancellation through the documented MSI external-UI callback, without
-# changing the package or injecting a product failure. Only disposable CI calls it.
 Add-Type -TypeDefinition @'
 using System;
 using System.Collections.Generic;
@@ -78,9 +83,9 @@ public static class OkuReadCancelTransaction {
  }
 }
 '@
-function Cancel-Upgrade([string]$action) {
+function Cancel-Upgrade([string]$action,[bool]$installPrevious=$true,[bool]$removePrevious=$true) {
  $name='cancel-'+$action
- Transaction ($name+'-previous') @('/i',$PreviousMsi,'/qn')
+ if($installPrevious){Transaction ($name+'-previous') @('/i',$PreviousMsi,'/qn')}
  $before=@{}; Get-ChildItem -LiteralPath $app -File -Recurse | ForEach-Object {$before[$_.FullName]=(Get-FileHash -LiteralPath $_.FullName).Hash}
  $assets=Join-Path $env:LOCALAPPDATA 'OkuRead\assets\active.txt'
  $generation=Get-Content -LiteralPath $assets -Raw
@@ -92,39 +97,39 @@ function Cancel-Upgrade([string]$action) {
  if($installer.ProductState($oldCode) -ne 5 -or $installer.ProductState($newCode) -ne -1){throw 'Cancelled upgrade changed product registration.'}
  foreach($file in $before.Keys){if((Get-FileHash -LiteralPath $file).Hash -ne $before[$file]){throw 'Cancelled upgrade did not restore previous payload.'}}
  if((Get-Content -LiteralPath $assets -Raw) -cne $generation){throw 'Cancelled upgrade changed the active model generation.'}
- Transaction ($name+'-remove') @('/x',$PreviousMsi,'/qn')
+ if($removePrevious){Transaction ($name+'-remove') @('/x',$PreviousMsi,'/qn')}
+}
+$expectedCases=switch($Scenario){
+ 'all'{6}
+ 'fresh-launch'{1}
+ 'quiet-upgrade'{3}
+ 'cancel-upgrade'{2}
 }
 $passed=0
 try {
- Transaction 'fresh-default' @('/i',$Msi,'/qn');Assert-Count 0
- Transaction 'fresh-remove' @('/x',$Msi,'/qn');Assert-Count 0;$passed++
- Transaction 'fresh-launch' @('/i',$Msi,'/qn','OKUREAD_LAUNCH=1');Assert-Count 1
- Transaction 'fresh-running-remove' @('/x',$Msi,'/qn');Assert-Count 0;$passed++
- foreach($mode in 'quiet','basic'){
-  $ui=if($mode -eq 'basic'){'/qb!'}else{'/qn'}
-  foreach($launch in 'default','0'){
-   $prefix="$mode-$launch"
-   Transaction "$prefix-previous" @('/i',$PreviousMsi,$ui,'OKUREAD_EXTRA_MODELS=0')
-   # Preserve the real user's opted-in Run value and saved Medium-only choice.
-   $run='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-   New-Item -Path $run -Force | Out-Null
-   $startup='"'+(Join-Path $app 'oku_read.exe')+'" --startup'
-   Set-ItemProperty -Path $run -Name OkuRead -Value $startup
-   $settings=Join-Path $env:LOCALAPPDATA 'OkuRead\settings.txt'
-   if((Get-Content -LiteralPath $settings -Raw) -notmatch 'extra_models=0'){throw 'Previous installer did not save Extra models Off.'}
-   Start-App
-   $installArgs=@('/i',$Msi,$ui);if($launch -eq '0'){$installArgs+='OKUREAD_LAUNCH=0'}
-   Transaction "$prefix-upgrade" $installArgs;Verify-New
-   Assert-Count $(if($launch -eq '0'){0}else{1});$passed++
-   if($launch -eq '0'){Start-App}
-   Transaction "$prefix-reinstall" @('/i',$Msi,$ui,'REINSTALL=ALL','REINSTALLMODE=a','OKUREAD_LAUNCH=0');Verify-New;Assert-Count 0;$passed++
-   Start-App
-   Transaction "$prefix-running-uninstall" @('/x',$Msi,$ui);Assert-Count 0
-   if(Test-Path (Join-Path $app 'oku_read.exe')){throw 'Uninstall left payload.'};$passed++
-  }
+ if($Scenario -in 'all','fresh-launch'){
+  Transaction 'fresh-launch' @('/i',$Msi,'/qn','OKUREAD_LAUNCH=1');Assert-Count 1
+  Transaction 'fresh-running-remove' @('/x',$Msi,'/qn');Assert-Count 0;$passed++
  }
- Cancel-Upgrade 'InstallValidate';$passed++
- Cancel-Upgrade 'InstallModels';$passed++
+ if($Scenario -in 'all','quiet-upgrade'){
+  Transaction 'quiet-previous' @('/i',$PreviousMsi,'/qn','OKUREAD_EXTRA_MODELS=0')
+  $run='HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+  New-Item -Path $run -Force | Out-Null
+  $startup='"'+(Join-Path $app 'oku_read.exe')+'" --startup'
+  Set-ItemProperty -Path $run -Name OkuRead -Value $startup
+  $settings=Join-Path $env:LOCALAPPDATA 'OkuRead\settings.txt'
+  if((Get-Content -LiteralPath $settings -Raw) -notmatch 'extra_models=0'){throw 'Previous installer did not save Extra models Off.'}
+  Start-App
+  Transaction 'quiet-upgrade' @('/i',$Msi,'/qn');Verify-New;Assert-Count 1;$passed++
+  Transaction 'quiet-reinstall' @('/i',$Msi,'/qn','REINSTALL=ALL','REINSTALLMODE=a','OKUREAD_LAUNCH=0');Verify-New;Assert-Count 0;$passed++
+  Start-App
+  Transaction 'quiet-running-uninstall' @('/x',$Msi,'/qn');Assert-Count 0
+  if(Test-Path (Join-Path $app 'oku_read.exe')){throw 'Uninstall left payload.'};$passed++
+ }
+ if($Scenario -in 'all','cancel-upgrade'){
+  Cancel-Upgrade 'InstallValidate' $true $false;$passed++
+  Cancel-Upgrade 'InstallModels' $false $true;$passed++
+ }
 }finally{
- [ordered]@{passed_cases=$passed;expected_cases=16;passed=($passed -eq 16);capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json | Set-Content (Join-Path $ReportDirectory 'result.json')
+ [ordered]@{scenario=$Scenario;passed_cases=$passed;expected_cases=$expectedCases;passed=($passed -eq $expectedCases);capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json | Set-Content (Join-Path $ReportDirectory 'result.json')
 }

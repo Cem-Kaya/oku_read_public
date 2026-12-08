@@ -1,7 +1,11 @@
 #pragma once
 #include <windows.h>
 #include <shlobj.h>
+#ifdef small
+#undef small
+#endif
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -60,25 +64,106 @@ inline std::filesystem::path installed_data_root(const std::filesystem::path& ap
         throw std::runtime_error("OkuRead's Medium setup did not finish. Repair OkuRead in Installed apps.");
     return generation;
 }
+inline std::filesystem::path env_path(const wchar_t* name){
+    wchar_t value[32768]{};
+    const auto count=GetEnvironmentVariableW(name,value,32768);
+    if(!count || count>=32768)return {};
+    return std::filesystem::path(value).lexically_normal();
+}
+inline std::filesystem::path work_root(){
+    if(const auto override_root=env_path(L"OKUREAD_WORK_DIR");!override_root.empty())return override_root;
+    // Derive `<work>` from `<work>/build/<preset>/<exe>` so moving or deleting
+    // a repo or worktree needs zero hardcoded paths.
+    auto cursor=module_directory();
+    for(int depth=0;depth<5 && cursor.has_parent_path();++depth){
+        const auto parent=cursor.parent_path();
+        if(cursor.filename()==L"build" && parent!=cursor)return parent;
+        if(std::filesystem::is_directory(cursor/L".work"))return cursor/L".work";
+        if(parent==cursor)break;
+        cursor=parent;
+    }
+    return module_directory().parent_path();
+}
+inline std::filesystem::path worktree_common_work(const std::filesystem::path& local_work){
+    // In a git worktree, `<repo>/.git` is a file containing `gitdir: <main>/.git/worktrees/<name>`.
+    // Share read-only models and compiled TensorRT engines from `<main>/.work` while keeping
+    // build trees and test evidence isolated inside each worktree's own `.work/`.
+    const auto repo=local_work.filename()==L".work"?local_work.parent_path():std::filesystem::path{};
+    if(repo.empty())return {};
+    std::error_code ec;
+    const auto dot_git=repo/L".git";
+    if(!std::filesystem::is_regular_file(dot_git,ec))return {};
+    std::ifstream in(dot_git);
+    std::string line;
+    if(!std::getline(in,line))return {};
+    while(!line.empty() && (line.back()=='\r' || line.back()=='\n' || line.back()==' '))line.pop_back();
+    constexpr std::string_view prefix="gitdir:";
+    if(!line.starts_with(prefix))return {};
+    auto rest=line.substr(prefix.size());
+    while(!rest.empty() && rest.front()==' ')rest.erase(rest.begin());
+    std::filesystem::path gitdir(rest);
+    if(gitdir.is_relative())gitdir=(repo/gitdir).lexically_normal();
+    // `<main>/.git/worktrees/<name>` -> walk up to `<main>`.
+    if(gitdir.has_parent_path() && gitdir.parent_path().filename()==L"worktrees" &&
+       gitdir.parent_path().has_parent_path() && gitdir.parent_path().parent_path().filename()==L".git"){
+        const auto common_work=gitdir.parent_path().parent_path().parent_path()/L".work";
+        if(std::filesystem::is_directory(common_work/L"models",ec))return common_work;
+    }
+    return {};
+}
 inline std::filesystem::path data_root(){
 #ifdef OKUREAD_INSTALLED_LAYOUT
     return installed_data_root(user_root());
 #else
-    return std::filesystem::path(L"Z:\\Projects\\OkuRead\\local-work-data");
+    if(const auto override_assets=env_path(L"OKUREAD_ASSETS_DIR");!override_assets.empty())return override_assets;
+    const auto local=work_root();
+    std::error_code ec;
+    if(std::filesystem::is_directory(local/L"models",ec))return local;
+    if(const auto shared=worktree_common_work(local);!shared.empty())return shared;
+    return local;
 #endif
+}
+inline std::filesystem::path evidence_root(){
+    return work_root()/L"evidence";
+}
+inline bool is_under_evidence(const std::filesystem::path& candidate){
+    if(candidate.empty())return false;
+    auto normalized=candidate.lexically_normal();
+    normalized.make_preferred();
+    const auto text=normalized.wstring();
+    if(text.find(L"..")!=std::wstring::npos)return false;
+    auto base=evidence_root().lexically_normal();
+    base.make_preferred();
+    auto prefix=base.wstring();
+    if(!prefix.empty() && prefix.back()!=L'\\')prefix.push_back(L'\\');
+    return text.size()>prefix.size() && _wcsnicmp(text.c_str(),prefix.c_str(),prefix.size())==0;
 }
 inline std::filesystem::path tensorrt_bin(const std::filesystem::path& development_data){
 #ifdef OKUREAD_INSTALLED_LAYOUT
     (void)development_data;return module_directory()/L"runtime";
 #else
-    return development_data/L"sdks/tensorrt-11.4.0.106/bin";
+    if(const auto root=env_path(L"TENSORRT_ROOT");!root.empty())return root/L"bin";
+    if(const auto root=env_path(L"OKUREAD_TENSORRT_DIR");!root.empty())return root/L"bin";
+    const auto local=development_data/L"sdks/tensorrt/bin";
+    if(std::filesystem::is_directory(local))return local;
+    throw std::runtime_error("TensorRT runtime directory not found. Set TENSORRT_ROOT to your global TensorRT SDK folder.");
 #endif
 }
 inline std::filesystem::path cuda_bin(const std::filesystem::path& development_data){
 #ifdef OKUREAD_INSTALLED_LAYOUT
     (void)development_data;return module_directory()/L"runtime";
 #else
-    return development_data/L"sdks/cuda-12.9/bin";
+    const auto pick=[](const std::filesystem::path& root)->std::filesystem::path{
+        if(root.empty())return {};
+        // CUDA 13.x places runtime/NVRTC DLLs in bin/x64; CUDA 12.x places them in bin.
+        if(std::filesystem::is_directory(root/L"bin/x64"))return root/L"bin/x64";
+        if(std::filesystem::is_directory(root/L"bin"))return root/L"bin";
+        return {};
+    };
+    if(const auto explicit_bin=env_path(L"OKUREAD_CUDA_BIN");!explicit_bin.empty())return explicit_bin;
+    if(const auto from_env=pick(env_path(L"CUDA_PATH"));!from_env.empty())return from_env;
+    if(const auto from_local=pick(development_data/L"sdks/cuda");!from_local.empty())return from_local;
+    throw std::runtime_error("CUDA runtime directory not found. Set CUDA_PATH to your global CUDA Toolkit folder.");
 #endif
 }
 } // namespace okuread::installation

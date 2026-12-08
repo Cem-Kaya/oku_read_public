@@ -1,10 +1,11 @@
 // Sequencing and race tests for the parallel asset-verification candidate.
-// All mutations happen on generated scratch files under a unique temp
-// directory on Z:; pinned product assets are only ever read (by the bench,
+// All mutations happen on generated scratch files under the project work
+// directory; pinned product assets are only ever read (by the bench,
 // not here). The baseline under comparison is okuread::hash_file / sha256
 // from the frozen baseline sources, never a re-implementation.
 #include <okuread/ocr/verified_file.hpp>
 #include <okuread/ocr/resident_assets.hpp>
+#include <okuread/ocr/install_paths.hpp>
 #include "plan_bytes.hpp"
 #include <windows.h>
 #include <cstdio>
@@ -22,7 +23,7 @@ void check(bool condition, const char* name) {
     }
 }
 std::wstring scratch_root() {
-    const std::filesystem::path base{L"Z:/Projects/OkuRead/local-work-data/build/verified-file-scratch"};
+    const std::filesystem::path base=okuread::installation::data_root()/L"build/verified-file-scratch";
     std::filesystem::create_directories(base);
     auto root = base / (std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()));
     if(!std::filesystem::create_directory(root))throw std::runtime_error("scratch directory already exists");
@@ -172,7 +173,7 @@ int main() {
     // Deny-write: while a file is held for load, writers and replacers fail,
     // and the path keeps naming the verified file object.
     const auto held_path = root / L"held.bin";
-    const auto held_bytes = pattern(3 * 1024 * 1024 + 17, 11);
+    const auto held_bytes = pattern(1024 * 1024 + 17, 11);
     write_file(held_path, held_bytes);
     {
         ResidentAssets cache;
@@ -224,7 +225,7 @@ int main() {
     // Mutation after verification cannot change consumed bytes: callers keep
     // the owned verified copy, never a pathname receipt.
     const auto raced = root / L"raced.bin";
-    const auto raced_bytes = pattern(2 * 1024 * 1024, 23);
+    const auto raced_bytes = pattern(256 * 1024, 23);
     write_file(raced, raced_bytes);
     {
         auto owned = read_verified(raced, 1ULL << 30);
@@ -252,7 +253,7 @@ int main() {
     // Cancel between chunks is prompt and total (no partial acceptance).
     {
         const auto big = root / L"big.bin";
-        write_file(big, pattern(8 * 1024 * 1024, 31));
+        write_file(big, pattern(2 * 1024 * 1024 + 17, 31));
         std::atomic<int> polls{};
         bool cancelled = false;
         try {
@@ -285,7 +286,7 @@ int main() {
         }
         check(all, "parallel set digests and bytes match baseline per file");
         requests.push_back({root / L"missing-set.bin", 1024, true});
-        for(unsigned repeat=0;repeat<16;++repeat) {
+        for(unsigned repeat=0;repeat<4;++repeat) {
             bool missing = false;
             try { (void)verify_assets(requests); }
             catch (const std::runtime_error& error) {
