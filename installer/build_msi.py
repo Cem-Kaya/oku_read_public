@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import time
 import uuid
 import xml.etree.ElementTree as ET
 
@@ -117,7 +118,11 @@ def main():
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
     p.add_argument("--version", default="0.2.23")
+    p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v2.json pin file")
+    p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
+    p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
     a = p.parse_args()
+    t_start = time.perf_counter()
     if not re.fullmatch(r"\d+\.\d+\.\d+", a.version): raise ValueError("Use a three-part MSI version.")
     cache = (a.build / "CMakeCache.txt").read_text()
     if "OKUREAD_INSTALLED_LAYOUT:BOOL=ON" not in cache or "OKUREAD_BUILD_INSTALLER:BOOL=ON" not in cache:
@@ -134,13 +139,19 @@ def main():
         if source.resolve().is_relative_to((STORAGE / "sdks").resolve()) or source.resolve().is_relative_to((STORAGE / "models").resolve()):
             os.link(source, target)
         else:
-            shutil.copyfile(source, target)
+            shutil.copy2(source, target)
         if digest(target) != before: raise ValueError("Payload changed while copying.")
         identities.append(dict(path=relative, bytes=target.stat().st_size, sha256=before))
     for name in PROGRAMS: copy(a.build / name, name)
     for name in CRT: copy(a.crt / name, name)
-    pins = json.loads((a.sdk.parent / "local-assets-v2.json").read_text())["files"]
-    for name in TRT: copy(a.sdk / "bin" / name, "runtime/" + name, pins["bin/" + name])
+    pins_path = a.pins
+    if pins_path is None:
+        for candidate in (a.sdk.parent / "local-assets-v2.json", STORAGE / "local-assets-v2.json"):
+            if candidate.is_file():
+                pins_path = candidate
+                break
+    pins = json.loads(pins_path.read_text())["files"] if pins_path else {}
+    for name in TRT: copy(a.sdk / "bin" / name, "runtime/" + name, pins.get("bin/" + name))
     cuda_bin = a.cuda / "bin" / "x64"
     if not cuda_bin.is_dir():
         cuda_bin = a.cuda / "bin"
@@ -155,7 +166,7 @@ def main():
     copy(repo / "third_party/nvapi/LICENSE", "licenses/NVAPI-LICENSE.txt")
     copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
     copy(a.crt_license, "licenses/Visual-Cpp-LICENSE.rtf")
-    copy(a.model_license, "licenses/Medium-model-LICENSE.txt", pins["models/MODEL_LICENSES.txt"])
+    copy(a.model_license, "licenses/Medium-model-LICENSE.txt", pins.get("models/MODEL_LICENSES.txt"))
     copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
     notice = payload / "licenses/NOTICE.txt"
     notice.write_text("OkuRead prototype\nLocal whole-screen OCR using PaddleOCR PP-OCRv6 Medium with optional Tiny/Small accelerators.\n"
@@ -174,6 +185,7 @@ def main():
              "Other included component notices are installed in licenses.\n\n" + vendor)
     license_rtf = out / "SetupLicense.rtf"
     license_rtf.write_text("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22\n" + rtf_text(terms) + "}", encoding="ascii")
+    t_staged = time.perf_counter()
     audit = {}
     for row in identities:
         path = payload / row["path"]
@@ -181,6 +193,24 @@ def main():
             dependencies = imports(path); audit[row["path"]] = dependencies
             if any("qt6" in dep or "onnxruntime" in dep or "python" in dep for dep in dependencies):
                 raise ValueError("Shipping payload acquired an unintended framework dependency.")
+    t_audited = time.perf_counter()
+    def disk_id_for(relative):
+        if relative == "runtime/nvinfer_11.dll":
+            return "2"
+        if relative == "runtime/nvinfer_builder_resource_ptx_11.dll":
+            return "3"
+        if relative == "runtime/nvinfer_builder_resource_sm89_11.dll":
+            return "4"
+        if relative.startswith("runtime/"):
+            return "5"
+        return "1"
+
+    runtime_hasher = hashlib.sha256()
+    for row in sorted(identities, key=lambda r: r["path"]):
+        if disk_id_for(row["path"]) != "1":
+            runtime_hasher.update(f"{row['path']}:{row['sha256']}\n".encode("ascii"))
+    runtime_key = runtime_hasher.hexdigest()[:16]
+
     # One deterministic component per file. HKCU key paths correctly identify
     # per-user installation of files under LocalAppData and the Start menu.
     wix = ET.Element("{" + NS + "}Wix"); fragment = ET.SubElement(wix, "{" + NS + "}Fragment")
@@ -199,7 +229,7 @@ def main():
         key = "F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24]
         ref = ET.SubElement(fragment, "{" + NS + "}DirectoryRef", Id=directories[parent])
         component = ET.SubElement(ref, "{" + NS + "}Component", Id=key, Guid=str(uuid.uuid5(uuid.NAMESPACE_URL, "okuread-msi/" + row["path"])).upper())
-        ET.SubElement(component, "{" + NS + "}File", Id=key + "File", Source=str(payload / row["path"]))
+        ET.SubElement(component, "{" + NS + "}File", Id=key + "File", Source=str(payload / row["path"]), DiskId=disk_id_for(row["path"]))
         ET.SubElement(component, "{" + NS + "}RegistryValue", Root="HKCU", Key=r"Software\OkuRead\Installer\Components", Name=key, Type="string", Value=a.version, KeyPath="yes")
         if parent not in removable:
             ET.SubElement(component, "{" + NS + "}RemoveFolder", Id=key + "Folder", Directory=directories[parent], On="uninstall")
@@ -209,21 +239,35 @@ def main():
         ET.SubElement(group, "{" + NS + "}ComponentRef", Id="F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24])
     files_wxs = out / "Payload.wxs"; ET.ElementTree(wix).write(files_wxs, encoding="utf-8", xml_declaration=True)
     msi = out / ("OkuRead-" + a.version + "-x64.msi")
+    cab_cache = None
+    if not a.no_cab_cache:
+        cab_cache = STORAGE / "cab-cache" / f"{a.compression}-{runtime_key}"
+        cab_cache.mkdir(parents=True, exist_ok=True)
     command = [str(a.wix), "build", "-arch", "x64", "-ext", str(a.ui_extension), "-d", "Version=" + a.version,
+               "-d", "CompressionLevel=" + a.compression,
                "-d", "ActionsDll=" + str(a.build / "oku_read_setup_actions.dll"), "-d", "LicenseRtf=" + str(license_rtf),
                "-d", "AppIcon=" + str(repo / "src/native/resources/okuread.ico"),
-               "-pdbtype", "none", "-intermediatefolder", str(out / "wix-intermediate"),
-               str(repo / "installer/Package.wxs"), str(files_wxs), "-o", str(msi)]
+               "-pdbtype", "none", "-ct", "5", "-intermediatefolder", str(out / "wix-intermediate")]
+    if cab_cache is not None:
+        command.extend(["-cc", str(cab_cache)])
+    command.extend([str(repo / "installer/Package.wxs"), str(files_wxs), "-o", str(msi)])
+    t_wix_start = time.perf_counter()
     with (out / "wix-build.log").open("w", encoding="utf-8") as log:
         completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
-    manifest = dict(schema=1, version=a.version, installed_layout=True, runtime_offline=True,
+    t_wix_end = time.perf_counter()
+    manifest = dict(schema=1, version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
                     bundled_model_weights=False, bundled_device_plans=False, payload=identities, imports=audit,
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)
     if completed.returncode == 0: manifest.update(msi=str(msi), msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)
+    t_done = time.perf_counter()
+    timings = dict(stage_s=round(t_staged - t_start, 2), audit_s=round(t_audited - t_staged, 2),
+                   wix_s=round(t_wix_end - t_wix_start, 2), hash_msi_s=round(t_done - t_wix_end, 2),
+                   total_s=round(t_done - t_start, 2))
+    manifest["timings"] = timings
     (out / "package-manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if completed.returncode: raise RuntimeError("WiX packaging failed; see retained wix-build.log.")
-    print(json.dumps(dict(event="msi_packaged", path=str(msi), bytes=msi.stat().st_size, installed=False)))
+    print(json.dumps(dict(event="msi_packaged", path=str(msi), compression=a.compression, bytes=msi.stat().st_size, timings=timings, installed=False)))
 
 
 if __name__ == "__main__":

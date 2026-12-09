@@ -3,7 +3,11 @@
            UpgradeCode="B59FF586-0C12-470F-9C49-3A16549DDE65" Scope="perUser" InstallerVersion="500">
     <MajorUpgrade DowngradeErrorMessage="A newer version of OkuRead is already installed."
                   AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute" />
-    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="2" Cabinet="trt_nvinfer.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="3" Cabinet="trt_ptx.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="4" Cabinet="trt_sm89.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="5" Cabinet="cuda_nvrtc.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
     <Launch Condition="Installed OR VersionNT64" Message="OkuRead requires 64-bit Windows and a supported NVIDIA RTX GPU." />
     <!-- Keep Restart Manager disabled: setup closes only verified current-user
          processes inside INSTALLFOLDER, without OS-wide restart participation.
