@@ -16,8 +16,8 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Cem Kaya\0"
    VALUE "ProductName", "OkuRead\0"
-   VALUE "FileVersion", "0.2.23.0\0"
-   VALUE "ProductVersion", "0.2.23\0"
+   VALUE "FileVersion", "0.2.24.0\0"
+   VALUE "ProductVersion", "0.2.24\0"
   END
  END
  BLOCK "VarFileInfo"

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(OkuRead VERSION 0.2.23 LANGUAGES CXX)
+project(OkuRead VERSION 0.2.24 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "Use an out-of-source build (for example ${CMAKE_SOURCE_DIR}/.work/build/<preset> or OKUREAD_WORK_DIR).")
