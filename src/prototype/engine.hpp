@@ -26,6 +26,15 @@ struct EngineLoadTiming {
     double runtime_verification_ms{}, runtime_loading_ms{};
     size_t model_bytes{}, plan_bytes{};
 };
+// One-time model preparation. The app keeps these defaults; only development
+// measurement tools override them, before their first build.
+struct EngineBuildTuning {
+    int builder_threads{0}; // 0: the bounded default
+    bool timing_cache{true}; // later builds on a GPU reuse earlier kernel timings
+};
+void set_engine_build_tuning(const EngineBuildTuning& tuning);
+// Serialized size of this process's shared builder timing caches.
+[[nodiscard]] size_t engine_timing_cache_bytes();
 // Pipeline contexts use a single stream. Keep its activation allocation at a
 // fixed address for the lifetime of every context and captured graph.
 class EngineWorkspace {

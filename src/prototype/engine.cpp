@@ -20,7 +20,9 @@
 #include <cstring>
 #include <format>
 #include <future>
+#include <map>
 #include <mutex>
+#include <thread>
 #include <optional>
 #include <string_view>
 
@@ -178,14 +180,47 @@ bool supported_bf16_refusal(std::string error) {
         error.find("unsupported fp16")!=std::string::npos || error.find("fp16 is not supported")!=std::string::npos ||
         error.find("unsupported bf16")!=std::string::npos || error.find("bfloat16 is not supported")!=std::string::npos;
 }
+// TensorRT picks each kernel by timing candidates on the GPU. Two builds on one
+// GPU would perturb each other's timings and bake slower kernels into cached
+// plans, so a process builds one plan at a time.
+std::mutex build_mutex;
+EngineBuildTuning build_tuning; // guarded by build_mutex
+constexpr unsigned default_builder_threads=8;
+// Kernel timings and compiled kernels recorded by one build are reused by the
+// next build on the same GPU; the detectors and the recognizers share most
+// layer shapes. TensorRT requires the logger of the builder that created an
+// object to outlive it, so each cache has its own logger and builder instead
+// of a build's, which ends with its Engine. Kept for the process lifetime,
+// like the vendor modules.
+struct TimingCacheOwner {
+    Logger logger;std::unique_ptr<nvinfer1::IBuilder> builder;std::unique_ptr<nvinfer1::IBuilderConfig> config;
+    nvinfer1::ITimingCache* cache{};
+};
+std::map<int,TimingCacheOwner*>& timing_caches() { static auto* caches=new std::map<int,TimingCacheOwner*>();return *caches; }
+// Requires build_mutex and lib.prepare_builder(device). Null if unavailable.
+nvinfer1::ITimingCache* timing_cache(Libraries& lib,int device) {
+    auto& owner=timing_caches()[device];
+    if(!owner) {
+        auto made=std::make_unique<TimingCacheOwner>();
+        made->builder.reset(static_cast<nvinfer1::IBuilder*>(lib.builder(&made->logger,NV_TENSORRT_VERSION)));
+        if(made->builder)made->config.reset(made->builder->createBuilderConfig());
+        if(made->config)made->cache=made->config->createTimingCache(nullptr,0);
+        owner=made.release();
+    }
+    return owner->cache;
+}
 std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::byte> model,const ModelSpec& spec,bool bf16,
     int device,cudaStream_t stream,const Cancel& stop) {
     using namespace nvinfer1;
+    std::lock_guard serial(build_mutex);
     const bool detection=spec.is_detection();
     lib.prepare_builder(device);logger.clear();
     ProgressMonitor progress(stop);native_precision::Weights weights;
     std::unique_ptr<IBuilder> builder(static_cast<IBuilder*>(lib.builder(&logger,NV_TENSORRT_VERSION)));
     if(!builder)throw std::runtime_error("TensorRT builder could not start.");
+    // CPU-side graph analysis and kernel compilation only; GPU timing is unchanged.
+    (void)builder->setMaxThreads(build_tuning.builder_threads>0?build_tuning.builder_threads:
+        static_cast<int32_t>(std::clamp(std::thread::hardware_concurrency(),1U,default_builder_threads)));
     std::unique_ptr<INetworkDefinition> network(builder->createNetworkV2(0));
     if(!network)throw std::runtime_error("TensorRT graph could not be created.");
     std::unique_ptr<nvonnxparser::IParser> parser(static_cast<nvonnxparser::IParser*>(lib.parse(network.get(),&logger,NV_ONNX_PARSER_VERSION)));
@@ -205,6 +240,8 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!config)throw std::runtime_error("TensorRT preparation configuration is unavailable.");
     config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && spec.is_medium()?1024ULL:256ULL)*1024*1024);
     config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(2);config->setProfileStream(stream);
+    // Strict device verification. A refused cache only loses the reuse.
+    if(build_tuning.timing_cache)if(auto* cache=timing_cache(lib,device))(void)config->setTimingCache(*cache,false);
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
     const auto* name=network->getInput(0)->getName();
     const Dims4 minimum(1,3,detection?32:48,detection?32:(bucket_experiment()?256:1024));
@@ -236,10 +273,11 @@ Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelS
         detection?"N1-C3-HW32..960-opt544x960":(bucket_experiment()?(spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512"):"N1..8-C3-H48-W1024"),
         bf16?"opt2-workspace256MiB-aux0-native-fp16-graph-v1":"opt2-workspace256MiB-aux0-native-bf16-conv-matmul-v1"));
 }
-std::vector<std::byte> envelope(std::span<const std::byte> plan,const Digest& key,const Digest& source,unsigned refusal) {
+// payload: sha256(plan), already computed for the engine's plan digest.
+std::vector<std::byte> envelope(std::span<const std::byte> plan,const Digest& payload,const Digest& key,const Digest& source,unsigned refusal) {
     std::vector<std::byte> result(envelope_size+plan.size());std::memcpy(result.data(),"ORENG001",8);
     std::memcpy(result.data()+8,key.data(),32);std::memcpy(result.data()+40,source.data(),32);
-    const auto digest=sha256(plan);std::memcpy(result.data()+72,digest.data(),32);
+    std::memcpy(result.data()+72,payload.data(),32);
     const auto size=static_cast<std::uint64_t>(plan.size());std::memcpy(result.data()+104,&size,8);
     const auto reason=static_cast<std::uint32_t>(refusal);std::memcpy(result.data()+112,&reason,4);
     std::memcpy(result.data()+envelope_size,plan.data(),plan.size());return result;
@@ -744,12 +782,13 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     // Spare contexts only share the user-managed workspace; they add no activation memory.
     p.device=device;p.spare_limit=p.replay && p.activation?spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
     if(timing)timing->context_ms=elapsed_ms(phase);
-    phase=std::chrono::steady_clock::now();if(p.plan_sha.empty())p.plan_sha=hex_digest(sha256(plan.view()));
+    phase=std::chrono::steady_clock::now();std::optional<Digest> payload;
+    if(p.plan_sha.empty()){payload=sha256(plan.view());p.plan_sha=hex_digest(*payload);}
     if(timing)timing->digest_ms=elapsed_ms(phase);
     if(needsBuild) {
         if(preparation)preparation(spec.is_detection(),PreparationPhase::saving);
         const auto key=recipe(p.lib,properties,spec,p.bf16,p.bf16?0:refusal);
-        const auto bytes=envelope(plan.view(),key,sourceHash,p.bf16?0:refusal);
+        const auto bytes=envelope(plan.view(),payload?*payload:sha256(plan.view()),key,sourceHash,p.bf16?0:refusal);
         const ArtifactIdentity identity{key,sha256(bytes),bytes.size()};
         if(publish_artifact(plan_root(data,spec),identity,bytes,plan_limit)==Publication::refused)
             throw std::runtime_error("Prepared OCR engine could not be published safely.");
@@ -757,6 +796,14 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     if(preparation)preparation(spec.is_detection(),PreparationPhase::ready);
 }
 Engine::~Engine()=default;
+void set_engine_build_tuning(const EngineBuildTuning& tuning) { std::lock_guard serial(build_mutex);build_tuning=tuning; }
+size_t engine_timing_cache_bytes() {
+    std::lock_guard serial(build_mutex);size_t total{};
+    for(const auto& [device,owner]:timing_caches())if(owner->cache) {
+        const std::unique_ptr<nvinfer1::IHostMemory> blob(owner->cache->serialize());if(blob)total+=blob->size();
+    }
+    return total;
+}
 TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
     auto& p=*impl_;if(shape.size()!=4)throw std::invalid_argument("OCR input must have four dimensions.");
     p.adopt_spares(); // No path binds or enqueues while a spare is being created.
