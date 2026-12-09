@@ -37,8 +37,28 @@ set(OKUREAD_TENSORRT_DIR "${_okuread_trt_default}" CACHE PATH "Global TensorRT S
 if(NOT OKUREAD_TENSORRT_DIR OR NOT EXISTS "${OKUREAD_TENSORRT_DIR}/include/NvInfer.h")
   message(FATAL_ERROR "TensorRT SDK headers (include/NvInfer.h) not found. Set TENSORRT_ROOT or -DOKUREAD_TENSORRT_DIR=<path>.")
 endif()
-add_library(oku_read_ocr_kernels STATIC cuda/prototype_ocr.cu cuda/verified_ocr_hash.cu cuda/verified_source_hash.cu cuda/verified_spatial_hash.cu)
+add_library(oku_read_ocr_kernels STATIC
+  cuda/ocr_detect_input.cu
+  cuda/ocr_detect_post.cu
+  cuda/ocr_recognize.cu
+  cuda/ocr_palette.cu
+  cuda/ocr_ink_cover.cu
+  cuda/ocr_ink_fit.cu
+  cuda/verified_ocr_hash.cu
+  cuda/verified_source_hash.cu
+  cuda/verified_spatial_hash.cu)
 set_target_properties(oku_read_ocr_kernels PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+list(LENGTH CMAKE_CUDA_ARCHITECTURES _okuread_cuda_arch_count)
+if(_okuread_cuda_arch_count GREATER 1)
+  target_compile_options(oku_read_ocr_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:SHELL:--threads ${_okuread_cuda_arch_count}>)
+  cmake_host_system_information(RESULT _okuread_logical_cores QUERY NUMBER_OF_LOGICAL_CORES)
+  math(EXPR _okuread_cuda_pool_depth "${_okuread_logical_cores} / ${_okuread_cuda_arch_count}")
+  if(_okuread_cuda_pool_depth LESS 1)
+    set(_okuread_cuda_pool_depth 1)
+  endif()
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS "okuread_cuda=${_okuread_cuda_pool_depth}")
+  set_target_properties(oku_read_ocr_kernels PROPERTIES JOB_POOL_COMPILE okuread_cuda)
+endif()
 target_include_directories(oku_read_ocr_kernels PUBLIC include)
 target_include_directories(oku_read_ocr_kernels PRIVATE src/prototype)
 target_compile_definitions(oku_read_ocr_kernels PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
@@ -83,9 +103,9 @@ else()
   message(STATUS "Qt6 not found (set QT6_DIR or CMAKE_PREFIX_PATH to enable dev-only oku_read_snapshot_check and oku_read_image_diagnostic).")
 endif()
 
-# The Win32 front-end executable (oku_read, defined in cmake/Native.cmake)
-# launches oku_read_worker at runtime; keep it built alongside the prototype.
-add_dependencies(oku_read oku_read_worker)
+# Keep UI compilation decoupled from CUDA; build the shipping closure through
+# the aggregate target instead of chaining oku_read objects behind oku_read_worker.
+add_custom_target(oku_read_shipping DEPENDS oku_read oku_read_document oku_read_worker oku_read_snapshot_decoder)
 
 if(OKUREAD_BUILD_TESTS)
   # Owner-visible probes; run only with the desktop reserved.

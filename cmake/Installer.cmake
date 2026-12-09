@@ -7,3 +7,4 @@ add_executable(oku_read_setup_gpu installer/gpu_setup_main.cpp tools/prototype/r
 okuread_app_resources(oku_read_setup_gpu)
 target_include_directories(oku_read_setup_gpu PRIVATE installer)
 target_link_libraries(oku_read_setup_gpu PRIVATE oku_read_capture_runtime gdi32 shell32 ole32)
+add_dependencies(oku_read_shipping oku_read_setup_gpu oku_read_setup_actions)

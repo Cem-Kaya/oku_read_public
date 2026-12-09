@@ -120,7 +120,7 @@ int wmain(int argc,wchar_t** argv) {
     std::wstring command=L"\""+driver+L"\" ";
     if(methods) {
         const unsigned jobs=std::min(8U,std::max(2U,std::thread::hardware_concurrency()));
-        command+=L"--test-dir \""+directory+L".\" -L \"^(headless|offscreen)$\" --parallel "+std::to_wstring(jobs)+L" --no-tests=error --output-on-failure";
+        command+=L"--test-dir \""+directory+L".\" -L \"^(headless|offscreen)$\" --parallel "+std::to_wstring(jobs)+L" --no-tests=error --output-on-failure --output-junit \""+evidence+L"\\ctest-results.xml\"";
         if(!filter.empty())command+=L" -R \""+filter+L"\"";
         write("{\"event\":\"private_method_batch\",\"method_tests\":true,\"parallel_jobs\":"+std::to_string(jobs)+",\"filtered\":"+std::string(filter.empty()?"false":"true")+",\"windows_settings_changed\":false}");
     } else if(owner_kit){

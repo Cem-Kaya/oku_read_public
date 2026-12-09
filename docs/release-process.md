@@ -1,22 +1,27 @@
 # Installer publication and CI
 
-`CPU validation` runs on pushes, pull requests and manual dispatches. Debug and
-Release build on GitHub-hosted Windows 2022 runners without CUDA, TensorRT,
-models or owner-desktop fixtures. The audited window-free selection covers
-core contracts, toolbar/workflow policy, model retention, installed paths,
-offline installer transactions, asset verification, native snapshot decoding
-and independence guards. Reports are retained on success and failure.
+`CPU validation` runs on pushes, pull requests, tags and manual dispatches on
+GitHub-hosted Windows 2022 runners without CUDA, TensorRT, models or
+owner-desktop fixtures (Debug on pushes/PRs, Release on version tags and when
+called from `Publish qualified installer`). The audited window-free selection
+covers core contracts, workflow policy, asset verification, native snapshot
+decoding, drawing/reading layout, capture exposure, control placement and
+independence guards. Reports are retained on failure.
 
-The source stays in the checkout; ephemeral build and test storage is mapped
-to Z: to preserve the repository's storage rules. Action revisions are pinned
-to complete commit hashes. Test jobs have read-only repository permission.
+The source stays in the checkout; ephemeral build and test storage stays under
+`$RUNNER_TEMP/okuread-work` via `OKUREAD_WORK_DIR` (locally `<repo>/.work/`).
+Action revisions are pinned to complete commit hashes. Test jobs have read-only
+repository permission.
 
 `Publish qualified installer` accepts an existing version tag and draft release.
-It reruns both CPU configurations at that tag, then verifies the draft's MSI,
-SHA256SUMS, package-manifest.json and release-manifest.json. Publication requires
-complete passing local application qualification, clean private-desktop teardown,
-installed-layout checks, exact source-file identity (canonical line endings),
-matching package hashes and the expected MSI transaction structure. Only the
+It runs Release CPU validation at that tag in parallel with verifying the
+draft's MSI, SHA256SUMS, package-manifest.json and release-manifest.json, then
+runs parallel unattended MSI (`quiet` and `skip`, `/qn`) and running-upgrade
+(`fresh-launch`, `quiet-upgrade`, `cancel-upgrade`) shards. Publication requires
+complete passing local application qualification with zero skipped tests, clean
+private-desktop teardown, installed-layout checks, exact source-file identity
+(canonical line endings), matching package hashes, the expected MSI transaction
+structure, and unchanged draft asset identity right before publication. Only the
 publication job receives write permission. Release candidates remain marked as
 prereleases unless explicitly chosen otherwise at dispatch.
 
@@ -40,11 +45,13 @@ To prepare a release, finish local application and installed-layout qualificatio
 build the installed-layout MSI, and bind its hashes and qualified source files
 in the release manifest. Commit that exact source, push its version tag, and
 upload the four assets to a draft release. Dispatch `Publish qualified installer`
-with the tag. The release job also performs real quiet and basic-UI
-installation/uninstallation on its disposable Windows runner, verifies all
-payload/model hashes and retains the MSI logs. No GPU preparation or capture is required for this gate; a separate running-app
-transaction gate launches the idle tray. A failed gate leaves the release in draft. Keep failed local runs;
-do not replace their evidence with a later passing report.
+with the tag. The release workflow also performs real unattended (`/qn`) quiet
+and skip-extra-models installation/uninstallation across parallel shards on
+disposable Windows runners, verifies all payload/model hashes and retains the
+MSI logs. No GPU preparation or capture is required for this gate; parallel
+running-app transaction shards (`fresh-launch`, `quiet-upgrade`, `cancel-upgrade`)
+launch the idle tray. A failed gate leaves the release in draft. Keep failed
+local runs; do not replace their evidence with a later passing report.
 
 Signing is separate from checksums: the current MSI is unsigned. No GitHub
 artifact attestation is claimed for a binary built and GPU-qualified locally.

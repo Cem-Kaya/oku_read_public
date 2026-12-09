@@ -43,7 +43,7 @@ if($Mode -eq 'Launch') {
     if(-not $DesktopReserved) { throw 'Launching visible OkuRead requires current explicit desktop availability.' }
     if(-not $QualifiedEvidence) { throw 'Provide the complete current qualification evidence.' }
     $proof=Get-Content -LiteralPath (Join-Path $QualifiedEvidence 'manifest.json') -Raw | ConvertFrom-Json
-    if($proof.schema -ne 1 -or $proof.exit_code -ne 0 -or -not $proof.private_qualified -or -not $proof.complete -or $proof.build_directory -ne $build) { throw 'Qualification is incomplete, failed, or belongs to another build.' }
+    if($proof.schema -ne 1 -or $proof.exit_code -ne 0 -or -not $proof.private_qualified -or -not $proof.complete -or $proof.failed -ne 0 -or $proof.skipped -ne 0 -or $proof.build_directory -ne $build) { throw 'Qualification is incomplete, failed, skipped tests, or belongs to another build.' }
     Assert-Identity $proof.sources (Source-Identity)
     Assert-Identity $proof.binaries (Binary-Identity)
     $start=New-Object Diagnostics.ProcessStartInfo
@@ -62,8 +62,8 @@ if(-not (Test-Path -LiteralPath $testPython -PathType Leaf) -or $testPython -mat
 if($LASTEXITCODE){throw 'Test Python must be 3.11 or newer with Pillow available.'}
 $run=Join-Path (Join-Path $storage 'evidence') ('native-app-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
-$started=[DateTime]::UtcNow;$code=1;$qualified=$false;$process=$null;$sources=Source-Identity;$binaries=@();$testCount=0
-$fullFilter='^(core|model_residency_process|prototype_native_workflow|native_snapshot_wire|native_capture_exposure|native_process_transport|native_drawing_plan|native_reading_blocks|native_control_placement|independence_guard|independence_negative_fixtures|prototype_recognition_words|prototype_file_image_decode|prototype_native_snapshot_decode|prototype_native_snapshot_decoder_self_test|native_snapshot_decoder_.*|verified_asset_files|prototype_gpu_algorithms|prototype_runtime_offscreen|prototype_binary_independence|native_runtime_.*)$'
+$started=[DateTime]::UtcNow;$code=1;$qualified=$false;$process=$null;$sources=Source-Identity;$binaries=@();$testCount=0;$passedCount=0;$failedCount=0;$skippedCount=0;$executedTests=@();$qtOracleIncluded=$false
+$fullFilter='^(core|model_residency_process|prototype_native_workflow|native_snapshot_wire|native_capture_exposure|native_process_transport|native_drawing_plan|native_reading_blocks|native_control_placement|independence_guard|independence_negative_fixtures|prototype_ocr_codegen|prototype_recognition_words|prototype_file_image_decode|prototype_native_snapshot_decode|prototype_native_snapshot_decoder_self_test|native_snapshot_decoder_.*|verified_asset_files|prototype_gpu_algorithms|prototype_runtime_offscreen|prototype_binary_independence|native_runtime_.*)$'
 $selection=if($TestFilter){$TestFilter}else{$fullFilter}
 try {
     $vswhere='C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
@@ -122,6 +122,9 @@ exit /b %errorlevel%
     if(-not (Test-Path -LiteralPath (Join-Path $compilerBin 'dumpbin.exe'))) { throw 'The binary-import auditor is unavailable.' }
     $start.EnvironmentVariables['PATH']=$compilerBin+';'+$cmakeBin+';'+$cudaBinPath+';'+$env:PATH
     $start.EnvironmentVariables['OKUREAD_WORK_DIR']=$storage
+    $trtRoot=if($env:TENSORRT_ROOT){$env:TENSORRT_ROOT}else{[Environment]::GetEnvironmentVariable('TENSORRT_ROOT','User')}
+    if(-not $trtRoot){$trtRoot=[Environment]::GetEnvironmentVariable('TENSORRT_ROOT','Machine')}
+    if($trtRoot){$start.EnvironmentVariables['TENSORRT_ROOT']=$trtRoot}
     $process=[Diagnostics.Process]::Start($start);$output=$process.StandardOutput.ReadToEndAsync();$errors=$process.StandardError.ReadToEndAsync()
     if(-not $process.WaitForExit($wholeRunTimeoutMs+15000)) { $process.Kill();$process.WaitForExit();throw 'Private host exceeded its independent bound.' }
     if(-not $output.Wait(3000) -or -not $errors.Wait(3000)) { throw 'Test output outlived the host.' }
@@ -132,12 +135,26 @@ exit /b %errorlevel%
     $events=@(Get-Content -LiteralPath (Join-Path $run 'host.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
     $created=$events | Where-Object event -eq 'desktop_created' | Select-Object -First 1
     $ended=$events | Where-Object event -eq 'host_result' | Select-Object -Last 1
-    $qualified=$process.ExitCode -eq 0 -and $created.isolated -and -not $created.private_receives_input -and $ended.passed -and -not $ended.host_desktop_leaks -and -not $ended.residual_processes -and -not $ended.private_windows_after_exit -and $ended.desktop_destroyed
-    if(-not $qualified) { throw 'Native qualification or private-desktop cleanup failed.' }
+    $junitPath=Join-Path $run 'ctest-results.xml'
+    if(-not (Test-Path -LiteralPath $junitPath -PathType Leaf)) { throw 'Structured CTest JUnit report is missing.' }
+    [xml]$junit=Get-Content -LiteralPath $junitPath -Raw
+    $suite=$junit.testsuite
+    if(-not $suite) { throw 'Structured CTest JUnit report has no testsuite node.' }
+    $cases=@($suite.testcase | Where-Object { $_ -ne $null })
+    $executedTests=@($cases | ForEach-Object { $_.name } | Sort-Object)
+    $skippedCount=@($cases | Where-Object { $_.status -eq 'notrun' -or $_.skipped -ne $null }).Count
+    $failedCount=@($cases | Where-Object { $_.status -eq 'fail' -or $_.failure -ne $null -or $_.error -ne $null }).Count
+    $passedCount=$cases.Count - $failedCount - $skippedCount
+    $expectedNames=@($selected.name | Sort-Object)
+    $inventoryMatches=($executedTests.Count -eq $expectedNames.Count) -and (@(Compare-Object $expectedNames $executedTests).Count -eq 0)
+    $qtOracleIncluded=$executedTests -contains 'native_snapshot_decoder_differential'
+    $releaseOracleOk=(-not ($Preset -eq 'msvc-prototype' -and -not $TestFilter)) -or $qtOracleIncluded
+    $qualified=$process.ExitCode -eq 0 -and $created.isolated -and -not $created.private_receives_input -and $ended.passed -and -not $ended.host_desktop_leaks -and -not $ended.residual_processes -and -not $ended.private_windows_after_exit -and $ended.desktop_destroyed -and $failedCount -eq 0 -and $skippedCount -eq 0 -and $inventoryMatches -and $releaseOracleOk
+    if(-not $qualified) { throw "Native qualification failed: exit=$($process.ExitCode) passed=$passedCount failed=$failedCount skipped=$skippedCount inventory_match=$inventoryMatches qt_oracle=$qtOracleIncluded" }
     Assert-Identity $sources (Source-Identity);Assert-Identity $binaries (Binary-Identity)
     $code=0
 } finally {
     if($process) { if(-not $process.HasExited) { $process.Kill();$process.WaitForExit() };$process.Dispose() }
-    [ordered]@{schema=1;started_utc=$started.ToString('o');ended_utc=[DateTime]::UtcNow.ToString('o');exit_code=$code;private_qualified=[bool]($qualified -and $code -eq 0);complete=[bool](-not $TestFilter -and $qualified -and $code -eq 0);build_directory=$build;test_filter=$selection;test_count=$testCount;sources=$sources;binaries=$binaries;generated_only=$true;capture_used=$false;input_desktop_switch_requested=$false;windows_settings_changed=$false;physical_input_sent=$false;images_saved=$false;recognized_text_saved=$false;product_logs_enabled=$false;actual_speech_accepted=$false;visible_scanout_accepted=$false;os=[Environment]::OSVersion.VersionString;gpu=@(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $run 'manifest.json') -Encoding utf8
+    [ordered]@{schema=1;started_utc=$started.ToString('o');ended_utc=[DateTime]::UtcNow.ToString('o');exit_code=$code;private_qualified=[bool]($qualified -and $code -eq 0);complete=[bool](-not $TestFilter -and $qualified -and $code -eq 0 -and $failedCount -eq 0 -and $skippedCount -eq 0);build_directory=$build;preset=$Preset;test_filter=$selection;test_count=$testCount;passed=$passedCount;failed=$failedCount;skipped=$skippedCount;qt_oracle_included=$qtOracleIncluded;executed_tests=$executedTests;sources=$sources;binaries=$binaries;generated_only=$true;capture_used=$false;input_desktop_switch_requested=$false;windows_settings_changed=$false;physical_input_sent=$false;images_saved=$false;recognized_text_saved=$false;product_logs_enabled=$false;actual_speech_accepted=$false;visible_scanout_accepted=$false;os=[Environment]::OSVersion.VersionString;gpu=@(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $run 'manifest.json') -Encoding utf8
     Write-Host "Native app evidence: $run"
 }

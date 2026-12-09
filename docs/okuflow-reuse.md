@@ -26,7 +26,7 @@ snapshots remain unchanged.
 The 2026-11-02 [caption ink recovery](reviews/2026-11-02-caption-ink-recovery.md)
 adds a bounded retry for confident straight words rejected by unrelated scene
 colour at a search edge. `tools/generate_ocr_port.py` applies the local
-`foreground_band_fit` policy to generated `cuda/prototype_ocr.cu`;
+`foreground_band_fit` policy to the generated `cuda/ocr_*.cu` / `cuda/ocr_*.cuh` units;
 `include/okuread/prototype/gpu.hpp` carries the opt-in search flag and
 `src/prototype/pipeline.cpp` retries only complete `UnanchoredInk` refusals.
 Successful original fits and the pinned Medium models/plans are unchanged.
@@ -116,7 +116,7 @@ No pristine source file is modified or compiled wholesale.
 | --- | --- |
 | `include/okuread/prototype/ribbon.hpp` | `include/okuflow/common/uct_ribbon.hpp`: exact scalar 24-bin quadratic Fit/At/Inside/Error/Width/Height, namespace/macros only changed |
 | `include/okuread/prototype/color_policy.hpp` | `src/common/uct_color_policy.hpp`: scalar foreground/background policy retained; local small-core and bounded large-body sampling changes are recorded below |
-| `cuda/prototype_ocr.cu` | `src/cuda/uct_kernels.cu`: fitRibbons plus deterministic detector/CTC; `src/cuda/uct_validation_kernels.cuh`: selected colors and orientedInk with their explicit local helper closure. Canonical surface access replaces pitched pixels; no source image is read back |
+| `cuda/ocr_*.cu`, `cuda/ocr_*.cuh` (generated split of `prototype_ocr.cu`) | `src/cuda/uct_kernels.cu`: fitRibbons plus deterministic detector/CTC; `src/cuda/uct_validation_kernels.cuh`: selected colors and orientedInk with their explicit local helper closure. Canonical surface access replaces pitched pixels; no source image is read back |
 | `src/prototype/render_colors.hpp` | `RelativeLuminance`/`ReadableColors` from overlay and `StableLineColors` from common text code: retained minimal-paper-change algorithm and 64-level grid; deliberate 7:1 floor for saturated paper too |
 | `src/prototype/renderer.cpp` | Selected overlay font-path caching, shared line baselines/font scale, pixel-centre coverage, overlap protection and quad reprojection, adapted to immutable desktop snapshots; no camera/Magnifier/view transform |
 | `src/prototype/pipeline.cpp` | CTC word/span construction and curved-word mapping informed by common text/Paddle processing; valid-prefix steps match the pinned caller. Source ink/color metadata comes from the owned GPU image |

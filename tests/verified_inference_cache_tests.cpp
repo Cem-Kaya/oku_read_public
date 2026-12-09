@@ -42,8 +42,32 @@ int wmain(){
   std::rotate(slots.begin(),slots.begin()+4096,slots.end());check(cudaMemcpyAsync(input.get(),slots.data(),slots.size(),cudaMemcpyHostToDevice,stream.get()),"reordered_batch");auto reordered=hasher.run(input.get(),slots.size(),desc,stream,transfer);require(reordered!=ordered&&reordered==oracle(slots,desc),"reordered_slots_rejected");
   for(unsigned i=0;i<8;i++){auto altered=desc;u64(altered,i);require(hasher.run(input.get(),slots.size(),altered,stream,transfer)!=reordered,"descriptor_width_format_recipe_profile_order_identity");}
   Cache c(2,256,true);Digest a{},b{},d{};b[31]=1;d[30]=2;Bytes payload{1,2,3},out;c.put(a,payload);require(!c.get(b,out)&&c.rejections==1,"forced_fast_collision_rejected");c.put(b,payload);require(c.get(a,out),"lru_touch");c.put(d,payload);require(!c.get(b,out)&&c.get(a,out),"metadata_capacity_lru");c.clear();require(!c.get(a,out)&&c.bytes()==0,"clear_cold");Cache tiny(10,1);tiny.put(a,payload);require(!tiny.get(a,out),"byte_limit_refusal");State refuse;refuse.configure(1536ULL*1024*1024,true);require(!refuse.enabled,"budget_refusal");
-  wchar_t file[32768]{};if(!GetEnvironmentVariableW(L"OKUREAD_TEST_IMAGE",file,32768) || !std::filesystem::is_regular_file(file))return 77;
-  auto pixels=private_file_pixels(file);const auto original=pixels;
+  PrivateFilePixels pixels;
+  wchar_t file[32768]{};const auto file_len=GetEnvironmentVariableW(L"OKUREAD_TEST_IMAGE",file,32768);
+  if(file_len>0){
+   if(file_len>=32768 || !std::filesystem::is_regular_file(file))throw std::runtime_error("OKUREAD_TEST_IMAGE does not name an existing file");
+   pixels=private_file_pixels(file);
+  }else{
+   // Self-contained deterministic BGRA fixture covering tile seams (x=479/480)
+   // and interior halo points (x=100,900) with clear high-contrast words.
+   pixels.width=1024;pixels.height=512;pixels.bytes.resize(size_t(pixels.width)*pixels.height*4);
+   BITMAPINFO info{};info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);info.bmiHeader.biWidth=int(pixels.width);info.bmiHeader.biHeight=-int(pixels.height);info.bmiHeader.biPlanes=1;info.bmiHeader.biBitCount=32;info.bmiHeader.biCompression=BI_RGB;
+   void* data{};HDC dc=CreateCompatibleDC(nullptr);HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&data,nullptr,0);
+   if(!dc||!bitmap||!data){if(bitmap)DeleteObject(bitmap);if(dc)DeleteDC(dc);throw std::runtime_error("Synthetic cache fixture allocation");}
+   auto old=SelectObject(dc,bitmap);RECT bg{0,0,int(pixels.width),int(pixels.height)};FillRect(dc,&bg,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+   HFONT font=CreateFontW(-36,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Arial");
+   auto old_font=SelectObject(dc,font);SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(16,16,16));
+   TextOutW(dc,32,20,L"ALPHA BRAVO CHARLIE DELTA ECHO FOXTROT GOLF HOTEL",49);
+   TextOutW(dc,44,104,L"NORTH SOUTH EAST WEST VERIFIED CACHE SEAM CHECK",47);
+   TextOutW(dc,52,196,L"MERCURY VENUS EARTH MARS JUPITER SATURN URANUS",46);
+   TextOutW(dc,60,310,L"OKUREAD DETERMINISTIC SYNTHETIC PIXEL FIXTURE",45);
+   GdiFlush();
+   auto* bytes=static_cast<unsigned char*>(data);
+   for(size_t i=3;i<pixels.bytes.size();i+=4)bytes[i]=255;
+   std::memcpy(pixels.bytes.data(),data,pixels.bytes.size());
+   SelectObject(dc,old_font);DeleteObject(font);SelectObject(dc,old);DeleteObject(bitmap);DeleteDC(dc);
+  }
+  const auto original=pixels;
   SetEnvironmentVariableW(L"OKUREAD_TEST_VERIFIED_CACHE",L"1");
   Pipeline pipeline(okuread::installation::data_root(),0,[](const std::string&){},nullptr,StreamPriority::normal,{},true);
   cudaArray_t array{};cudaSurfaceObject_t surface{};

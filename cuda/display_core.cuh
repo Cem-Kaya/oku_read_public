@@ -22,7 +22,7 @@ __device__ bool grow_display_core(int width, int height, const Colors& colors,
     int prior = 0, seeds = 0, rgb[3]{};
     for (int base = 0; base < words * 32; base += blockDim.x) {
         const int k = base + t;
-        bool seed = false, near = false;
+        bool seed = false, is_near = false;
         if (k < size) {
             const int x = k % width, y = k / width;
             const bool anchored = retained(x,y);
@@ -38,8 +38,8 @@ __device__ bool grow_display_core(int width, int height, const Colors& colors,
                 }
                 // Compare to the original seed palette on every pass, so a
                 // sequence of small colour steps cannot walk into a gradient.
-                near = df <= 76 && df + 8 < db && (!colors.has_outline || df + 8 < dr);
-                seed = anchored && near && df <= 22;
+                is_near = df <= 76 && df + 8 < db && (!colors.has_outline || df + 8 < dr);
+                seed = anchored && is_near && df <= 22;
                 if (seed) {
                     ++seeds;
                     for (int ch = 0; ch < 3; ++ch) rgb[ch] += px[2-ch];
@@ -47,7 +47,7 @@ __device__ bool grow_display_core(int width, int height, const Colors& colors,
             }
         }
         const unsigned strong = __ballot_sync(0xffffffffu, seed);
-        const unsigned weak = __ballot_sync(0xffffffffu, near);
+        const unsigned weak = __ballot_sync(0xffffffffu, is_near);
         if (!lane && k < size) { seeds_plane[k/32] = active[k/32] = strong; allowed[k/32] = weak; }
     }
     const auto sum = [&](int value, int slot) {

@@ -71,8 +71,9 @@ jobs:
           New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\okuread-work\ci" -Force | Out-Null
       - name: Configure without GPU SDKs or window tests
         run: |
+          if ($env:BUILD_CONFIG -notin @('Debug', 'Release')) { throw "Unexpected BUILD_CONFIG: '$env:BUILD_CONFIG'" }
           $work = ($env:RUNNER_TEMP -replace '\\','/') + '/okuread-work'
-          cmake --preset msvc-cpu -B "$work/build/ci-$env:BUILD_CONFIG" "-DOKUREAD_WORK_DIR=$work" -DCMAKE_BUILD_TYPE=$env:BUILD_CONFIG -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
+          cmake --preset msvc-cpu -B "$work/build/ci-$env:BUILD_CONFIG" "-DOKUREAD_WORK_DIR=$work" "-DCMAKE_BUILD_TYPE=$env:BUILD_CONFIG" -DCMAKE_CXX_COMPILER_LAUNCHER=sccache -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded
           if ($LASTEXITCODE) { throw 'CMake configuration failed.' }
       - name: Build
         run: |
@@ -164,7 +165,9 @@ jobs:
       - name: Verify all 6 candidate transaction cases passed
         run: |
           $results = @(Get-ChildItem "$env:RUNNER_TEMP/preflight-results" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $scenarios = @($results | ForEach-Object { $_.scenario } | Sort-Object -Unique)
+          $expectedScenarios = @('cancel-upgrade', 'fresh-launch', 'quiet-upgrade')
           $total = ($results | Measure-Object -Property passed_cases -Sum).Sum
           $failed = @($results | Where-Object { -not $_.passed })
-          if ($failed.Count -gt 0 -or $results.Count -ne 3 -or $total -ne 6) { throw "Preflight aggregate failed: shards=$($results.Count) passed_cases=$total expected=6 failed_shards=$($failed.Count)" }
-          Write-Output "Preflight verified: $total/6 candidate transaction cases passed across $($results.Count) parallel shards."
+          if ($failed.Count -gt 0 -or $results.Count -ne 3 -or $total -ne 6 -or @(Compare-Object $expectedScenarios $scenarios).Count -gt 0) { throw "Preflight aggregate failed: shards=$($results.Count) scenarios=$($scenarios -join ',') passed_cases=$total expected=6 failed_shards=$($failed.Count)" }
+          Write-Output "Preflight verified: $total/6 candidate transaction cases passed across $($results.Count) parallel shards ($($scenarios -join ', '))."

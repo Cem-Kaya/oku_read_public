@@ -5,7 +5,7 @@ function Assert-WindowFreeCatalog {
     param([Parameter(Mandatory=$true)]$Value,[switch]$AllowWindowTests)
     # Audited console/file-only entry points. Adding a label is not sufficient
     # to put another executable into the owner's background test selection.
-    $allowed=@('core','independence_guard','independence_negative_fixtures','prototype_binary_independence','prototype_native_snapshot_decode','prototype_native_workflow','prototype_file_image_decode')
+    $allowed=@('core','independence_guard','independence_negative_fixtures','prototype_ocr_codegen','prototype_binary_independence','prototype_native_snapshot_decode','prototype_native_workflow','prototype_file_image_decode')
     $allowed+='native_snapshot_wire','native_capture_exposure','native_process_transport'
     $allowed+='prototype_recognition_words','native_drawing_plan','native_reading_blocks','native_control_placement'
     $allowed+='verified_asset_files','prototype_native_snapshot_decoder_self_test','native_snapshot_decoder_unit','native_snapshot_decoder_differential','native_snapshot_decoder_malformed','native_snapshot_decoder_resident'

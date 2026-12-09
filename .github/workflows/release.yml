@@ -42,7 +42,7 @@ jobs:
       - name: Download the draft release and verify structure
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
-          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft | ConvertFrom-Json
+          $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
           if ($LASTEXITCODE -or -not $draft.isDraft) { throw 'Only an existing draft can be published.' }
           $releaseDir = "$env:RUNNER_TEMP\okuread-work\release"
           New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
@@ -51,13 +51,23 @@ jobs:
           $commit = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE) { throw 'Cannot identify the release source.' }
           & installer/verify_release.ps1 -Directory $releaseDir -Tag $env:RELEASE_TAG -Commit $commit
+          $sumsSha = (Get-FileHash -LiteralPath "$releaseDir\SHA256SUMS" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $assetSnapshot = @($draft.assets | Sort-Object name | ForEach-Object { [ordered]@{ name = $_.name; size = $_.size; updatedAt = $_.updatedAt; digest = $_.digest } })
+          [ordered]@{ tag = $env:RELEASE_TAG; commit = $commit; sha256sums_sha256 = $sumsSha; assets = $assetSnapshot } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$releaseDir\verified-draft-assets.json" -Encoding utf8
       - name: Upload verified draft MSI for installer shards
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: verified-draft-msi
+          compression-level: 0
           path: |
             ${{ runner.temp }}/okuread-work/release/*.msi
             ${{ runner.temp }}/okuread-work/release/package-manifest.json
+          retention-days: 1
+      - name: Upload verified draft asset snapshot
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verified-draft-assets
+          path: ${{ runner.temp }}/okuread-work/release/verified-draft-assets.json
           retention-days: 1
 
   unattended-installer:
@@ -167,17 +177,40 @@ jobs:
         with:
           pattern: running-upgrade-*
           path: ${{ runner.temp }}/running
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: verified-draft-assets
+          path: ${{ runner.temp }}/verified-assets
       - name: Verify unattended and running-upgrade shards passed
         run: |
           $unattended = @(Get-ChildItem "$env:RUNNER_TEMP/unattended" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $uModeNames = @($unattended | ForEach-Object { $_.mode } | Sort-Object -Unique)
+          $expectedModes = @('quiet', 'skip')
           $uModes = ($unattended | Measure-Object -Property expected_modes -Sum).Sum
           $uFailed = @($unattended | Where-Object { -not $_.passed })
-          if ($uFailed.Count -gt 0 -or $unattended.Count -ne 2 -or $uModes -ne 2) { throw "Unattended aggregate failed: shards=$($unattended.Count) modes=$uModes failed=$($uFailed.Count)" }
+          if ($uFailed.Count -gt 0 -or $unattended.Count -ne 2 -or $uModes -ne 2 -or @(Compare-Object $expectedModes $uModeNames).Count -gt 0) { throw "Unattended aggregate failed: shards=$($unattended.Count) modes=$($uModeNames -join ',') expected_modes=$uModes failed=$($uFailed.Count)" }
           $running = @(Get-ChildItem "$env:RUNNER_TEMP/running" -Recurse -Filter 'result.json' | ForEach-Object { Get-Content $_.FullName -Raw | ConvertFrom-Json })
+          $rScenarios = @($running | ForEach-Object { $_.scenario } | Sort-Object -Unique)
+          $expectedScenarios = @('cancel-upgrade', 'fresh-launch', 'quiet-upgrade')
           $rCases = ($running | Measure-Object -Property passed_cases -Sum).Sum
           $rFailed = @($running | Where-Object { -not $_.passed })
-          if ($rFailed.Count -gt 0 -or $running.Count -ne 3 -or $rCases -ne 6) { throw "Running-upgrade aggregate failed: shards=$($running.Count) cases=$rCases failed=$($rFailed.Count)" }
-          Write-Output "Verified 2/2 unattended modes and $rCases/6 running-upgrade cases."
+          if ($rFailed.Count -gt 0 -or $running.Count -ne 3 -or $rCases -ne 6 -or @(Compare-Object $expectedScenarios $rScenarios).Count -gt 0) { throw "Running-upgrade aggregate failed: shards=$($running.Count) scenarios=$($rScenarios -join ',') cases=$rCases failed=$($rFailed.Count)" }
+          Write-Output "Verified 2/2 unattended modes ($($uModeNames -join ', ')) and $rCases/6 running-upgrade cases ($($rScenarios -join ', '))."
+      - name: Re-verify draft release assets have not changed before publish
+        run: |
+          $expected = Get-Content -LiteralPath "$env:RUNNER_TEMP/verified-assets/verified-draft-assets.json" -Raw | ConvertFrom-Json
+          $current = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -or -not $current.isDraft) { throw 'Draft release is no longer in draft state.' }
+          $currentAssets = @($current.assets | Sort-Object name | ForEach-Object { "$($_.name)|$($_.size)|$($_.updatedAt)|$($_.digest)" })
+          $expectedAssets = @($expected.assets | Sort-Object name | ForEach-Object { "$($_.name)|$($_.size)|$($_.updatedAt)|$($_.digest)" })
+          if ($currentAssets.Count -ne $expectedAssets.Count -or @(Compare-Object $expectedAssets $currentAssets).Count -gt 0) { throw 'Draft release assets changed after verify-release.' }
+          $checkDir = "$env:RUNNER_TEMP\prepublish-check"
+          New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $checkDir --pattern 'SHA256SUMS'
+          if ($LASTEXITCODE) { throw 'Cannot re-download SHA256SUMS before publish.' }
+          $actualSumsSha = (Get-FileHash -LiteralPath "$checkDir\SHA256SUMS" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSumsSha -ne $expected.sha256sums_sha256) { throw 'SHA256SUMS changed after verify-release.' }
+          Write-Output 'Draft release asset identity unchanged since verify-release.'
       - name: Publish after all validation, structure, unattended, and upgrade checks pass
         run: |
           $arguments = @('release','edit',$env:RELEASE_TAG,'--repo',$env:GITHUB_REPOSITORY,'--draft=false')

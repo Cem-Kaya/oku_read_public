@@ -137,9 +137,13 @@ class Harness:
         return blob
 
     def inspect(self, *args, blob=None, negative=False):
+        started = time.perf_counter()
         command = [str(self.directory / 'oku_read_native_app_probe.exe'), '--pid', str(self.app.pid), *args]
         self.probe = self.job.start(command, stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         output, errors = self.probe.communicate(blob, timeout=10)
+        elapsed_ms = round((time.perf_counter() - started) * 1000.0, 1)
+        flags = [str(a) for a in args if str(a).startswith('--')]
+        ipc.event('native_runtime_probe_timing', case=self.case, flags=flags, negative=negative, elapsed_ms=elapsed_ms)
         if negative:
             assert self.probe.returncode != 0
         else:
