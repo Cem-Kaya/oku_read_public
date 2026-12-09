@@ -104,7 +104,7 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
     __shared__ int known[ink_mask_max_cells][3];
     __shared__ unsigned char present[ink_mask_max_cells],filled[ink_mask_max_cells];
     __shared__ int low[3],high[3];
-    __shared__ unsigned square[ink_mask_max_cells],texturedCells;
+    __shared__ unsigned square[ink_mask_max_cells],lumaSum[ink_mask_max_cells],texturedCells;
     __shared__ float texture;
     // Round 9: the drawn box inside the padded rectangle (no inner box: all of it).
     const bool inner=request.innerWidth>0 && request.innerHeight>0;
@@ -347,7 +347,7 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         for(int b=0;b<8;++b){const int x=x0+b;if(x<w && (s[y*w+x]&regionBit))byte|=static_cast<unsigned char>(1u<<b);}
         out[ink_mask_header+k]=byte;
     }
-    for(int c=t;c<cells;c+=256){sums[c][0]=0;sums[c][1]=0;sums[c][2]=0;sums[c][3]=0;square[c]=0;}
+    for(int c=t;c<cells;c+=256){sums[c][0]=0;sums[c][1]=0;sums[c][2]=0;sums[c][3]=0;square[c]=0;lumaSum[c]=0;}
     if(!t){texture=0.f;texturedCells=0;}
     __syncthreads();
     // The grid measures the paper outside a one-pixel guard ring around the
@@ -367,7 +367,7 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         for(int k=0;k<3;++k)atomicAdd(&sums[c][k],unsigned(px[2-k]));
         atomicAdd(&sums[c][3],1u);
         const unsigned luma=(77u*px[2]+150u*px[1]+29u*px[0])>>8;
-        atomicAdd(&square[c],luma*luma);
+        atomicAdd(&square[c],luma*luma);atomicAdd(&lumaSum[c],luma);
     }
     __syncthreads();
     const unsigned minimum=unsigned(max(1,cell*cell/8));
@@ -376,7 +376,10 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         for(int k=0;k<3;++k)known[c][k]=present[c]?int((sums[c][k]+sums[c][3]/2)/sums[c][3]):paper[k];
         if(present[c] && sums[c][3]>=4){
             const float n=float(sums[c][3]);
-            const float mean=(77.f*sums[c][0]+150.f*sums[c][1]+29.f*sums[c][2])/(256.f*n);
+            // Both moments of the same integer luma. Pairing a mean of the
+            // unrounded luma with squares of the rounded one reads about the
+            // mean luma less variance, so most textured cells looked smooth.
+            const float mean=float(lumaSum[c])/n;
             atomicAdd(&texture,sqrtf(fmaxf(0.f,float(square[c])/n-mean*mean)));
             atomicAdd(&texturedCells,1u);
         }
