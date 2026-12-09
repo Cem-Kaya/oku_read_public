@@ -2,9 +2,10 @@
 OKUREAD_APP_ICON ICON "okuread.ico"
 
 #include <winver.h>
+#include "okuread_version.h"
 1 VERSIONINFO
- FILEVERSION 0,2,23,0
- PRODUCTVERSION 0,2,23,0
+ FILEVERSION OKUREAD_VERSION_NUMBER
+ PRODUCTVERSION OKUREAD_VERSION_NUMBER
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0
  FILEOS VOS_NT_WINDOWS32
@@ -16,8 +17,8 @@ BEGIN
   BEGIN
    VALUE "CompanyName", "Cem Kaya\0"
    VALUE "ProductName", "OkuRead\0"
-   VALUE "FileVersion", "0.2.25.0\0"
-   VALUE "ProductVersion", "0.2.25\0"
+   VALUE "FileVersion", OKUREAD_FILE_VERSION_TEXT
+   VALUE "ProductVersion", OKUREAD_PRODUCT_VERSION_TEXT
   END
  END
  BLOCK "VarFileInfo"

@@ -52,11 +52,15 @@ if(OKUREAD_BUILD_TESTS)
 endif()
 if(WIN32)
   enable_language(RC)
+  # The numeric VERSIONINFO decides whether an upgrade replaces each binary.
+  configure_file("${CMAKE_SOURCE_DIR}/src/native/resources/version.h.in"
+    "${CMAKE_BINARY_DIR}/generated/resources/okuread_version.h" @ONLY)
   set_source_files_properties("${CMAKE_SOURCE_DIR}/src/native/resources/app.rc" PROPERTIES
-    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/native/resources/okuread.ico;${CMAKE_SOURCE_DIR}/src/native/resources/resource.h")
+    OBJECT_DEPENDS "${CMAKE_SOURCE_DIR}/src/native/resources/okuread.ico;${CMAKE_SOURCE_DIR}/src/native/resources/resource.h;${CMAKE_BINARY_DIR}/generated/resources/okuread_version.h")
   function(okuread_app_resources target)
     target_sources(${target} PRIVATE "${CMAKE_SOURCE_DIR}/src/native/resources/app.rc")
-    target_include_directories(${target} PRIVATE "${CMAKE_SOURCE_DIR}/src/native/resources")
+    target_include_directories(${target} PRIVATE "${CMAKE_SOURCE_DIR}/src/native/resources"
+      "${CMAKE_BINARY_DIR}/generated/resources")
   endfunction()
   include(cmake/Native.cmake)
 endif()

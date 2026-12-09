@@ -38,6 +38,13 @@ Check (-not @($files | Where-Object {$_[0] -match '\.(onnx|plan|png|bmp|jpg)$'})
 Check (@($files | Where-Object {$_[0] -match 'oku_read_setup_gpu\.exe$'}).Count -eq 1) 'GPU preparation helper missing'
 Check (@($files | Where-Object {$_[0] -match 'nvinfer_builder_resource_ptx_11\.dll$'}).Count -eq 1) 'Portable builder resource missing'
 Check (@($files | Where-Object {$_[0] -match 'dictionary\.bin$'}).Count -eq 1) 'Pinned dictionary missing'
+# Windows Installer keeps an installed file whose version is equal or newer, so
+# a stale numeric VERSIONINFO silently leaves old binaries after an upgrade.
+$fileVersions=@(Read-Rows 'SELECT `FileName`,`Version` FROM `File`' 2)
+foreach($name in 'oku_read.exe','oku_read_worker.exe','oku_read_document.exe','oku_read_snapshot_decoder.exe','oku_read_setup_gpu.exe'){
+    $match=@($fileVersions | Where-Object {$_[0] -match ('(^|\|)'+[regex]::Escape($name)+'$')})
+    Check ($match.Count -eq 1 -and $match[0][1] -eq ($Version+'.0')) ('Binary version differs from the release, so upgrades would keep the old file: '+$name)
+}
 $properties=@{};foreach($row in (Read-Rows 'SELECT `Property`,`Value` FROM `Property`' 2)){$properties[$row[0]]=$row[1]}
 Check (-not $properties.ContainsKey('ALLUSERS') -or $properties.ALLUSERS -eq '') 'Package is not strictly per-user'
 Check ($properties.ProductName -eq 'OkuRead') 'Product name changed'
