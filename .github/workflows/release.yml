@@ -142,10 +142,17 @@ jobs:
           New-Item -ItemType Directory -Path "$root\previous", "$root\build\launch-probe" -Force | Out-Null
           cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"$rootCmake/build/launch-probe/" /Fe"$rootCmake/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
           if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
-          gh release download v0.2.12 --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern 'OkuRead-0.2.12-x64.msi'
-          if ($LASTEXITCODE) { throw 'Previous published installer is required.' }
+          $prevTag = 'v0.2.12'
+          $prevMsiName = 'OkuRead-0.2.12-x64.msi'
+          gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName 2>$null
+          if ($LASTEXITCODE) {
+            $prevTag = 'v0.2.15'
+            $prevMsiName = 'OkuRead-0.2.15-x64.msi'
+            gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName
+            if ($LASTEXITCODE) { throw 'Previous published installer (v0.2.12 or v0.2.15) is required.' }
+          }
           $version = $env:RELEASE_TAG.Substring(1)
-          & installer/test_running_upgrade.ps1 -Msi "$root\release\OkuRead-$version-x64.msi" -PreviousMsi "$root\previous\OkuRead-0.2.12-x64.msi" -PackageManifest "$root\release\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\running-upgrade\${{ matrix.scenario }}" -LaunchProbe "$rootCmake/build/launch-probe/probe.exe" -Scenario '${{ matrix.scenario }}'
+          & installer/test_running_upgrade.ps1 -Msi "$root\release\OkuRead-$version-x64.msi" -PreviousMsi "$root\previous\$prevMsiName" -PackageManifest "$root\release\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\running-upgrade\${{ matrix.scenario }}" -LaunchProbe "$rootCmake/build/launch-probe/probe.exe" -Scenario '${{ matrix.scenario }}'
       - name: Retain upgrade shard results
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
