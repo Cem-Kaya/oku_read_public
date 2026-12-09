@@ -317,29 +317,75 @@ __global__ void colors(Image image,const Quad* words,Colors* out)
         }
         const int dark_luma=(77*dark_ref[0]+150*dark_ref[1]+29*dark_ref[2])/256;
         const int rim_luma_cap=min(55,dark_luma+28);
+        // A dark measured paper is a caption's outline only when bright surface
+        // surrounds the box: an unresolved touching ring, then at least three
+        // expanded sides mostly of the bright class, more bright than dark ring
+        // pixels and a bright endpoint that is the box's bright class. Plain
+        // light-on-dark text (dark mode) has dark paper all around and keeps
+        // the measured palette. The state is shared, so the branch is uniform.
+        bool caption_surround=true;
+        if(dark_is_bg){
+            caption_surround=false;
+            if(adjacentBackground<0){
+                int bright_sides=0;unsigned bright_ring=0,dark_ring=0;
+                for(int s=0;s<4;++s){
+                    bright_ring+=sideCounts[s][1];dark_ring+=sideCounts[s][0];
+                    if(sideTotals[s]>=4 && 4u*sideCounts[s][1]>=3u*sideTotals[s])++bright_sides;
+                }
+                caption_surround=bright_sides>=3 && bright_ring>dark_ring && CompatibleRgb(bright_ref,body[1]);
+            }
+        }
+        __shared__ unsigned hueBins[12],winHits;
+        __shared__ int winner;
         for(int k=t;k<1536;k+=256)reinterpret_cast<unsigned*>(hist)[k]=0;
         if(t<2)ringCounts[t]=0;
-        if(!t){outlineWidthSum=0;outlineWidthCount=0;rimPixelCount=0;}
+        if(t<12)hueBins[t]=0;
+        if(!t){outlineWidthSum=0;outlineWidthCount=0;rimPixelCount=0;winHits=0;winner=-1;}
         __syncthreads();
         const auto is_chroma_rim=[&](const unsigned char* edge){
             if(!edge || luma(edge)>rim_luma_cap)return false;
             const int er[3]{int(edge[2]),int(edge[1]),int(edge[0])};
             return off_segment(er,dark_ref,bright_ref)<45.0;
         };
-        for(int k=t;k<nx*ny;k+=256){
-            const int x=(k%nx)*bodyStep,y=(k/nx)*bodyStep;
-            const auto core=pixel(x,y);
-            if(is_chroma_rim(core)){
-                atomicAdd(&rimPixelCount,1u);
-                for(int channel=0;channel<3;++channel)atomicAdd(&hist[1][channel][core[2-channel]],1u);
-            }
-            if(!core || px_chroma(core)<70 || luma(core)<dark_luma+15)continue;
+        // A sampled colour far off the dark-to-bright line: a third colour.
+        const auto candidate=[&](const PixelRef& core){
+            if(!core || px_chroma(core)<70 || luma(core)<dark_luma+15)return false;
             const int cr[3]{int(core[2]),int(core[1]),int(core[0])};
-            if(off_segment(cr,dark_ref,bright_ref)<55.0)continue;
-            atomicAdd(ringCounts+1,1u);
+            return off_segment(cr,dark_ref,bright_ref)>=55.0;
+        };
+        // Residual of a colour from the dark-to-bright segment, and its position u.
+        const auto residual=[&](const unsigned char* p,double r[3]){
+            double s[3],d[3],dot=0,len2=0;
+            for(int c=0;c<3;++c){s[c]=double(bright_ref[c]-dark_ref[c]);d[c]=double(int(p[2-c])-dark_ref[c]);dot+=d[c]*s[c];len2+=s[c]*s[c];}
+            const double u=fmax(0.0,fmin(1.0,dot/len2));
+            for(int c=0;c<3;++c)r[c]=d[c]-u*s[c];
+            return u;
+        };
+        // ClearType: a sub-pixel fringe touches, in screen pixels, the opaque
+        // stroke or the bright end (on the segment past its midpoint), or a
+        // fringe of the complementary colour (opposite residual). A caption's
+        // core touches its own colour and its dark outline instead.
+        const auto fringe=[&](int x,int y,const unsigned char* core){
+            int sx,sy;
+            if(!orientedPoint(image,frame,double(x),double(y),sx,sy))return false;
+            double rc[3];residual(core,rc);
+            const int ox[4]{-1,1,0,0},oy[4]{0,0,-1,1};
+            for(int k=0;k<4;++k){
+                const auto q=color_pixel(image,sx+ox[k],sy+oy[k]);
+                if(!q)continue;
+                double rq[3];const double u=residual(q,rq);
+                const double off=fmax(fabs(rq[0]),fmax(fabs(rq[1]),fabs(rq[2])));
+                if((off<45.0 && u>=0.5) || (off>=20.0 && rq[0]*rc[0]+rq[1]*rc[1]+rq[2]*rc[2]<0.0))return true;
+            }
+            return false;
+        };
+        // Dark rim along the four sample directions; widths of runs that end
+        // within five more pixels.
+        const auto rim_sides=[&](int x,int y,unsigned widths[4]){
             unsigned rim{};
             const int dx[4]{-1,1,0,0},dy[4]{0,0,-1,1};
             for(unsigned side=0;side<4;++side){
+                widths[side]=0;
                 for(int distance=1;distance<=radius;++distance){
                     const int ex=x+dx[side]*distance,ey=y+dy[side]*distance;
                     if(ex<0 || ex>=b.w || ey<0 || ey>=b.h)break;
@@ -350,40 +396,84 @@ __global__ void colors(Image image,const Quad* words,Colors* out)
                             const int nx2=ex+dx[side]*extra,ny2=ey+dy[side]*extra;
                             if(nx2<0 || nx2>=b.w || ny2<0 || ny2>=b.h)break;
                             if(is_chroma_rim(pixel(nx2,ny2)))++w_rim;
-                            else{atomicAdd(&outlineWidthSum,w_rim);atomicAdd(&outlineWidthCount,1u);break;}
+                            else{widths[side]=w_rim;break;}
                         }
                         break;
                     }
                 }
             }
-            if((rim&3u)!=3u && (rim&12u)!=12u)continue;
-            atomicAdd(ringCounts,1u);
-            for(int channel=0;channel<3;++channel)atomicAdd(&hist[0][channel][core[2-channel]],1u);
-        }
-        __syncthreads();
-        const unsigned min_hits=max(24u,static_cast<unsigned>(nx*ny)/16u);
-        if(!t && ringCounts[0]>=min_hits && ringCounts[0]*10>=ringCounts[1]*6){
-            // Use the upper quartile of the dominant channel (reducing dark AA border bias)
-            // while taking the median on minor channels, and use the measured dark rim histogram.
-            int med_core[3]{Median(hist[0][0],ringCounts[0]),Median(hist[0][1],ringCounts[0]),Median(hist[0][2],ringCounts[0])};
-            int dom_ch=0;
-            if(med_core[1]>med_core[dom_ch])dom_ch=1;
-            if(med_core[2]>med_core[dom_ch])dom_ch=2;
-            const unsigned q75_target=(ringCounts[0]*3u)/4u;
-            unsigned acc=0;int q75_val=med_core[dom_ch];
-            for(int v=0;v<256;++v){acc+=hist[0][dom_ch][v];if(acc>q75_target){q75_val=v;break;}}
-            int core[3]{med_core[0],med_core[1],med_core[2]};
-            core[dom_ch]=q75_val;
-            const int core_chroma=max(core[0],max(core[1],core[2]))-min(core[0],min(core[1],core[2]));
-            if(core_chroma>=70 && off_segment(core,dark_ref,bright_ref)>=55.0){
-                for(int channel=0;channel<3;++channel){
-                    measured.outline[channel]=rimPixelCount>=8?Median(hist[1][channel],rimPixelCount):dark_ref[channel];
-                    measured.foreground[channel]=core[channel];
-                    measured.background[channel]=bright_ref[channel];
+            return rim;
+        };
+        if(caption_surround){
+            // Scan 1: rim colour, candidates and the hue sectors of rim-supported cores.
+            for(int k=t;k<nx*ny;k+=256){
+                const int x=(k%nx)*bodyStep,y=(k/nx)*bodyStep;
+                const auto core=pixel(x,y);
+                if(is_chroma_rim(core)){
+                    atomicAdd(&rimPixelCount,1u);
+                    for(int channel=0;channel<3;++channel)atomicAdd(&hist[1][channel][core[2-channel]],1u);
                 }
-                measured.has_outline=1;
-                measured.outline_width=outlineWidthCount?min(4,max(1,int((outlineWidthSum+outlineWidthCount/2)/outlineWidthCount))):2;
-                out[index]=measured;
+                if(!candidate(core))continue;
+                atomicAdd(ringCounts+1,1u);
+                if(fringe(x,y,core))continue;
+                unsigned widths[4];
+                const unsigned rim=rim_sides(x,y,widths);
+                if((rim&3u)!=3u && (rim&12u)!=12u)continue;
+                atomicAdd(ringCounts,1u);
+                const int bin=HueBin12(core[2],core[1],core[0]);
+                if(bin>=0)atomicAdd(hueBins+bin,1u);
+            }
+            __syncthreads();
+            // One colour: 80% of the supported cores within one 60-degree arc.
+            const unsigned min_hits=max(24u,static_cast<unsigned>(nx*ny)/16u);
+            if(!t && ringCounts[0]>=min_hits && ringCounts[0]*10>=ringCounts[1]*6){
+                unsigned pair_hits=0;
+                const int best=BestHuePair(hueBins,pair_hits);
+                if(best>=0 && 5u*pair_hits>=4u*ringCounts[0])winner=best;
+            }
+            __syncthreads();
+        }
+        if(winner>=0){
+            // Scan 2: the same tests, the winning arc first; its cores' colour
+            // and the widths of the opposite rim pairs that support them.
+            for(int k=t;k<nx*ny;k+=256){
+                const int x=(k%nx)*bodyStep,y=(k/nx)*bodyStep;
+                const auto core=pixel(x,y);
+                if(!candidate(core) || !InHuePair(HueBin12(core[2],core[1],core[0]),winner) || fringe(x,y,core))continue;
+                unsigned widths[4];
+                const unsigned rim=rim_sides(x,y,widths);
+                const bool across=(rim&3u)==3u,along=(rim&12u)==12u;
+                if(!across && !along)continue;
+                atomicAdd(&winHits,1u);
+                for(int channel=0;channel<3;++channel)atomicAdd(&hist[0][channel][core[2-channel]],1u);
+                for(int side=0;side<4;++side)
+                    if(widths[side] && (side<2?across:along)){atomicAdd(&outlineWidthSum,widths[side]);atomicAdd(&outlineWidthCount,1u);}
+            }
+            __syncthreads();
+            if(!t && winHits){
+                // Median per channel; every channel within 16 of the largest
+                // median takes its upper quartile (dark anti-aliasing at the
+                // outline pulls the bright channels down; ties keep all).
+                const unsigned n=winHits;
+                int core[3]{Median(hist[0][0],n),Median(hist[0][1],n),Median(hist[0][2],n)};
+                const int top=max(core[0],max(core[1],core[2]));
+                const unsigned q75_target=(n*3u)/4u;
+                for(int channel=0;channel<3;++channel){
+                    if(core[channel]<top-16)continue;
+                    unsigned acc=0;
+                    for(int v=0;v<256;++v){acc+=hist[0][channel][v];if(acc>q75_target){core[channel]=v;break;}}
+                }
+                const int core_chroma=max(core[0],max(core[1],core[2]))-min(core[0],min(core[1],core[2]));
+                if(core_chroma>=70 && off_segment(core,dark_ref,bright_ref)>=55.0 && InHuePair(HueBin12(core[0],core[1],core[2]),winner)){
+                    for(int channel=0;channel<3;++channel){
+                        measured.outline[channel]=rimPixelCount>=8?Median(hist[1][channel],rimPixelCount):dark_ref[channel];
+                        measured.foreground[channel]=core[channel];
+                        measured.background[channel]=bright_ref[channel];
+                    }
+                    measured.has_outline=1;
+                    measured.outline_width=outlineWidthCount?min(4,max(1,int((outlineWidthSum+outlineWidthCount/2)/outlineWidthCount))):2;
+                    out[index]=measured;
+                }
             }
         }
         __syncthreads();

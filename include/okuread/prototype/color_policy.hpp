@@ -50,6 +50,50 @@ OKUREAD_UCT_COLOR_HD inline bool Compatible(const unsigned char* bgra, const Rgb
     return true;
 }
 
+OKUREAD_UCT_COLOR_HD inline bool CompatibleRgb(const int rgb[3], const Rgb& color)
+{
+    for (int channel = 0; channel < 3; ++channel) {
+        const int delta = rgb[channel] - color.channel[channel];
+        if (delta < -24 || delta > 24) return false;
+    }
+    return true;
+}
+
+// Twelve 30-degree hue sectors from integer RGB, by comparison only, so host
+// and device agree exactly on every boundary. The angle is that of
+// (2R-G-B, sqrt(3)(G-B)): red 0, yellow 60 (bin 2), green 120, cyan 180,
+// blue 240, magenta 300. Each sector includes its lower boundary. Grey has
+// no hue (-1).
+OKUREAD_UCT_COLOR_HD inline int HueBin12(int red, int green, int blue)
+{
+    int x = 2 * red - green - blue, y = green - blue;
+    if (!x && !y) return -1;
+    int half = 0;
+    if (y < 0 || (y == 0 && x < 0)) { x = -x; y = -y; half = 6; }
+    // Now 0 <= angle < 180. Boundaries: 30 deg at 3y == x, 60 at y == x,
+    // 90 at x == 0, 120 at y == -x, 150 at 3y == -x.
+    if (x > 0) return half + (3 * y < x ? 0 : y < x ? 1 : 2);
+    return half + (y > -x ? 3 : 3 * y > -x ? 4 : 5);
+}
+
+OKUREAD_UCT_COLOR_HD inline bool InHuePair(int bin, int first)
+{
+    return first >= 0 && bin >= 0 && (bin == first || bin == (first + 1) % 12);
+}
+
+// The adjacent pair of hue sectors holding the most hits; the lowest first
+// sector wins a tie. Returns -1 when no sector has a hit.
+OKUREAD_UCT_COLOR_HD inline int BestHuePair(const unsigned* bins, unsigned& pairHits)
+{
+    int best = -1;
+    pairHits = 0;
+    for (int bin = 0; bin < 12; ++bin) {
+        const unsigned hits = bins[bin] + bins[(bin + 1) % 12];
+        if (hits > pairHits) { pairHits = hits; best = bin; }
+    }
+    return best;
+}
+
 OKUREAD_UCT_COLOR_HD inline int Endpoint(const unsigned* lumaHistogram, unsigned count, int side)
 {
     // Opaque ink occupies the darker/lighter tail; AA blends cannot drag an

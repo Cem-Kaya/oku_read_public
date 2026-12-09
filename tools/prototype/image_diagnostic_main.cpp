@@ -167,6 +167,95 @@ bool self_test(IWICImagingFactory* factory) {
            compact("\xC3\xA7")!="c" && compact("2,500")!="250" && compact("2,500")=="2500" &&
            compact("\xE0\xA4\x95\xE0\xA4\xBF")!=compact("\xE0\xA4\x95");
 }
+// Window-free cover check: each word's measured palette and its ink cover laid
+// over the input exactly where the drawing anchors it (the native export's
+// pixel box plus the cover's offset), without drawing any letters. Counts the
+// palettes that read a third colour or an outline and the cover pixels far
+// from the word's paper. OKUREAD_DIAGNOSTIC_COVER_IMAGE=<path> also writes the
+// covered image and an approximate redraw as local PPMs for inspection (opt-in,
+// announced below). The redraw reuses the source's own letter shapes (masked
+// pixels at least 64 levels from the cover colour) in the measured foreground,
+// with a one-pixel ring in the measured outline colour when there is one; it
+// shows the colours the overlay would use, not its font.
+void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool curved) {
+    FilePixels covered=input,redrawn=input;
+    unsigned outlined{},chromatic{},covers{},filled{};unsigned long long masked{},distant{};
+    for(size_t index=0;index<result.words.size();++index) {
+        const auto& word=result.words[index];
+        const auto& c=word.colors;
+        if(c.valid!=1)continue;
+        const int fg_chroma=std::max({c.foreground[0],c.foreground[1],c.foreground[2]})-std::min({c.foreground[0],c.foreground[1],c.foreground[2]});
+        outlined+=c.has_outline==1;chromatic+=fg_chroma>=48;
+        unsigned word_masked{},word_far{};
+        const auto& cover=word.ink_cover;
+        const auto geometry=bounded_reading_geometry(word.quad,input.width,input.height);
+        if(cover && geometry) {
+            const auto& q=geometry->quad;float left=q[0],top=q[1];
+            for(int k=1;k<4;++k){left=std::min(left,q[2*k]);top=std::min(top,q[2*k+1]);}
+            const int rx=static_cast<int>(std::ceil(double(left)-.5))+cover->dx,ry=static_cast<int>(std::ceil(double(top)-.5))+cover->dy;
+            ++covers;filled+=!cover->fill.empty();
+            unsigned order{};
+            std::vector<std::uint8_t> glyph(static_cast<size_t>(cover->width)*cover->height);
+            for(unsigned y=0;y<cover->height;++y)for(unsigned x=0;x<cover->width;++x) {
+                if(!cover->masked(x,y))continue;
+                const std::uint8_t* rgb=nullptr;
+                if(!cover->fill.empty())rgb=cover->fill.data()+3ULL*order;
+                else if(cover->cell)rgb=cover->grid.data()+3ULL*((y/cover->cell)*cover->columns()+x/cover->cell);
+                else rgb=cover->grid.data();
+                ++order;++word_masked;
+                int distance=0;for(int k=0;k<3;++k)distance=std::max(distance,std::abs(int(rgb[k])-c.background[k]));
+                word_far+=distance>24;
+                const int px=rx+static_cast<int>(x),py=ry+static_cast<int>(y);
+                if(px<0 || py<0 || px>=covered.width || py>=covered.height)continue;
+                auto* out=covered.bytes.data()+(static_cast<size_t>(py)*covered.width+px)*4;
+                const auto* source=input.bytes.data()+(static_cast<size_t>(py)*input.width+px)*4;
+                int ink=0;for(int k=0;k<3;++k)ink=std::max(ink,std::abs(int(source[2-k])-int(rgb[k])));
+                glyph[static_cast<size_t>(y)*cover->width+x]=ink>=64;
+                out[0]=rgb[2];out[1]=rgb[1];out[2]=rgb[0];
+                auto* drawn=redrawn.bytes.data()+(static_cast<size_t>(py)*redrawn.width+px)*4;
+                drawn[0]=rgb[2];drawn[1]=rgb[1];drawn[2]=rgb[0];
+            }
+            for(unsigned y=0;y<cover->height;++y)for(unsigned x=0;x<cover->width;++x) {
+                const int px=rx+static_cast<int>(x),py=ry+static_cast<int>(y);
+                if(!cover->masked(x,y) || px<0 || py<0 || px>=redrawn.width || py>=redrawn.height)continue;
+                const int* colour=nullptr;
+                if(glyph[static_cast<size_t>(y)*cover->width+x])colour=c.foreground;
+                else if(c.has_outline==1) {
+                    bool ring=false;
+                    for(int dy=-1;dy<=1 && !ring;++dy)for(int dx=-1;dx<=1;++dx){
+                        const int nx=static_cast<int>(x)+dx,ny=static_cast<int>(y)+dy;
+                        if(nx>=0 && ny>=0 && nx<cover->width && ny<cover->height && glyph[static_cast<size_t>(ny)*cover->width+nx]){ring=true;break;}
+                    }
+                    if(ring)colour=c.outline;
+                }
+                if(!colour)continue;
+                auto* drawn=redrawn.bytes.data()+(static_cast<size_t>(py)*redrawn.width+px)*4;
+                drawn[0]=static_cast<BYTE>(colour[2]);drawn[1]=static_cast<BYTE>(colour[1]);drawn[2]=static_cast<BYTE>(colour[0]);
+            }
+        }
+        masked+=word_masked;distant+=word_far;
+        if(index<512)
+            std::printf("{\"event\":\"offline_word_appearance\",\"curved_enabled\":%s,\"index\":%zu,\"foreground\":[%d,%d,%d],\"background\":[%d,%d,%d],\"has_outline\":%d,\"outline\":[%d,%d,%d],\"paper_spread\":%u,\"cover_kind\":%u,\"cover_fill\":%s,\"masked\":%u,\"far_from_paper\":%u}\n",
+                curved?"true":"false",index,c.foreground[0],c.foreground[1],c.foreground[2],c.background[0],c.background[1],c.background[2],c.has_outline,
+                c.outline[0],c.outline[1],c.outline[2],unsigned(word.paper_spread),cover?unsigned(cover->kind):0U,cover && !cover->fill.empty()?"true":"false",word_masked,word_far);
+    }
+    wchar_t path[MAX_PATH]{};
+    const auto length=GetEnvironmentVariableW(L"OKUREAD_DIAGNOSTIC_COVER_IMAGE",path,MAX_PATH);
+    bool saved=false;
+    if(length>0 && length<MAX_PATH-16) {
+        saved=true;
+        for(const auto* image:{&covered,&redrawn}) {
+            std::wstring target(path);target+=curved?L".curved":L".flat";target+=image==&covered?L".cover.ppm":L".text.ppm";
+            FILE* file=nullptr;
+            if(_wfopen_s(&file,target.c_str(),L"wb") || !file){saved=false;continue;}
+            std::fprintf(file,"P6\n%d %d\n255\n",image->width,image->height);
+            for(size_t i=0;i<image->bytes.size();i+=4){const unsigned char rgb[3]{image->bytes[i+2],image->bytes[i+1],image->bytes[i]};std::fwrite(rgb,1,3,file);}
+            saved=std::fclose(file)==0 && saved;
+        }
+    }
+    std::printf("{\"event\":\"offline_cover_oracle\",\"curved_enabled\":%s,\"words\":%zu,\"outlined_palettes\":%u,\"chromatic_foregrounds\":%u,\"covers\":%u,\"filled_covers\":%u,\"masked_pixels\":%llu,\"far_from_paper_pixels\":%llu,\"windows_created\":false,\"images_saved\":%s}\n",
+        curved?"true":"false",result.words.size(),outlined,chromatic,covers,filled,masked,distant,saved?"true":"false");
+}
 Snapshot file_snapshot(const FilePixels& input,const OcrResult& result) {
     Snapshot snapshot;SnapshotPage page;page.desktop={0,0,input.width,input.height};
     for(const auto& word:result.words) {
@@ -907,6 +996,7 @@ int wmain(int argc,wchar_t** argv) {
                     std::printf("{\"event\":\"offline_expected_instance\",\"curved_enabled\":%s,\"index\":%zu,\"raw_index\":%u,\"readable\":%s,\"precise_fit\":%s}\n",curved?"true":"false",i,final_geometry_count-1,readable?"true":"false",draw?"true":"false");
                 }
             }
+            report_cover_oracle(input,result,curved);
             const auto native=native_reading(input,result,expected);
             if(private_render)report_reading_groups(input,result,expected,curved);
             wchar_t overlap_trace[4]{};

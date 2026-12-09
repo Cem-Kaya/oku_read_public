@@ -27,7 +27,8 @@ __device__ OrientedInk color_frame(const Quad& q) {
         double(q.xy[4])-q.xy[2]-q.xy[6]+q.xy[0],double(q.xy[5])-q.xy[3]-q.xy[7]+q.xy[1]};
 }
 // Preserve the pinned floor grid and explicit non-fused double operations.
-__device__ PixelRef orientedPixel(Image image,const OrientedInk& a,double du,double dv) {
+// The screen pixel an oriented sample reads, for checks of its neighbours.
+__device__ bool orientedPoint(Image image,const OrientedInk& a,double du,double dv,int& x,int& y) {
     double px=__dadd_rn(__dadd_rn(a.ox,__dmul_rn(du,a.ux)),__dmul_rn(dv,a.vx));
     double py=__dadd_rn(__dadd_rn(a.oy,__dmul_rn(du,a.uy)),__dmul_rn(dv,a.vy));
     if(a.warpX!=0.0 || a.warpY!=0.0){
@@ -35,8 +36,14 @@ __device__ PixelRef orientedPixel(Image image,const OrientedInk& a,double du,dou
         px=__dadd_rn(px,__dmul_rn(a.warpX,f));
         py=__dadd_rn(py,__dmul_rn(a.warpY,f));
     }
-    if(!(px>=0 && py>=0 && px<image.width && py<image.height))return {};
-    return color_pixel(image,int(floor(px)),int(floor(py)));
+    if(!(px>=0 && py>=0 && px<image.width && py<image.height))return false;
+    x=int(floor(px));y=int(floor(py));
+    return true;
+}
+__device__ PixelRef orientedPixel(Image image,const OrientedInk& a,double du,double dv) {
+    int x,y;
+    if(!orientedPoint(image,a,du,dv,x,y))return {};
+    return color_pixel(image,x,y);
 }
 
 __device__ int luma(const unsigned char *p)

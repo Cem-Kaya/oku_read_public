@@ -1283,7 +1283,91 @@ void ink_cover_picture_edge_kernel(Stream& stream) {
     check(cudaDestroySurfaceObject(surface),"release_picture_edge_surface");check(cudaFreeArray(array),"release_picture_edge_array");
     std::cout << "{\"event\":\"prototype_cover_picture_edge\",\"passed\":true,\"top_fill_pixels\":" << top << ",\"darkest_top_luma\":" << darkest << ",\"windows_created\":false,\"capture_used\":false}\n";
 }
+// Pass 2 of the source palette (saturated third colour inside a dark outline):
+// ClearType sub-pixel fringes of plain text in dark and light mode are not a
+// caption's colour; a real outlined caption over a sky still is, whether the
+// dark outline measures as the ink or as the paper. Hue sectors are exact.
+void outlined_palette_passes(Stream& stream) {
+    using color_policy::HueBin12;
+    require(HueBin12(255,0,0)==0 && HueBin12(200,100,0)==1 && HueBin12(255,128,0)==1 && HueBin12(255,255,0)==2 &&
+            HueBin12(100,255,0)==3 && HueBin12(0,255,0)==4 && HueBin12(0,255,255)==6 && HueBin12(0,0,255)==8 &&
+            HueBin12(255,0,255)==10 && HueBin12(255,0,128)==10 && HueBin12(255,0,60)==11 && HueBin12(90,90,90)==-1,"Hue sectors moved.");
+    for(int r=0;r<256;r+=15)for(int g=0;g<256;g+=15)for(int b=0;b<256;b+=15){
+        if(r==g && g==b)continue;
+        const double angle=std::fmod(std::atan2(std::sqrt(3.0)*(g-b),double(2*r-g-b))*180.0/3.14159265358979323846+360.0,360.0);
+        const int bin=HueBin12(r,g,b),expected=static_cast<int>(angle/30.0)%12;
+        // Away from a boundary the comparison sectors equal the angle's.
+        if(std::fabs(angle/30.0-std::round(angle/30.0))>1e-6)require(bin==expected,"Hue sector differs from its angle.");
+    }
+    {unsigned bins[12]{};bins[11]=5;bins[0]=5;bins[4]=6;unsigned hits{};require(color_policy::BestHuePair(bins,hits)==11 && hits==10,"Hue pairs do not wrap.");}
+    constexpr int w=640,h=40;
+    std::vector<unsigned char> pixels(static_cast<size_t>(w)*h*4,0);
+    const auto put=[&](int x,int y,std::array<int,3> rgb){const auto i=(static_cast<size_t>(y)*w+x)*4;pixels[i]=static_cast<unsigned char>(rgb[2]);pixels[i+1]=static_cast<unsigned char>(rgb[1]);pixels[i+2]=static_cast<unsigned char>(rgb[0]);pixels[i+3]=255;};
+    // Word 0 (x 0..160): white ClearType letters on black. Word 1 (160..320):
+    // the same letters inverted (black on white). Dense 1 px stems every 4 px
+    // carry a saturated fringe on one side only and a dim grey one on the
+    // other, so every saturated fringe has dark on both sides, like a core
+    // inside an outline.
+    const std::array<int,3> orange{179,95,0};
+    for(int word=0;word<2;++word)for(int y=0;y<h;++y)for(int x=0;x<160;++x){
+        std::array<int,3> v{0,0,0};
+        const int lx=x-16,ly=y-10;
+        if(lx>=0 && lx<128 && ly>=0 && ly<20){
+            const int m=lx%4;
+            if(m==0)v=orange;else if(m==1)v={255,255,255};else if(m==2)v={70,70,70};
+            if((ly==0 || ly==19) && m<3)v={255,255,255};
+        }
+        if(word==1)for(auto& c:v)c=255-c;
+        put(word*160+x,y,v);
+    }
+    // Word 2 (320..480): red letters (3 px cores) in a 2 px near-black outline
+    // over a sky. Word 3 (480..640): the same caption, box cut into the outline.
+    const std::array<int,3> sky{76,176,208},red{200,30,36},rim{16,16,16};
+    for(int word=2;word<4;++word)for(int y=0;y<h;++y)for(int x=0;x<160;++x){
+        std::array<int,3> v=sky;
+        const int lx=x-16,ly=y-10;
+        if(lx>=-2 && lx<130 && ly>=-2 && ly<22){
+            const int m=(lx+2)%12;
+            if(m<7)v=rim;
+            if(m>=2 && m<5 && ly>=0 && ly<20)v=red;
+            if(m>=7)v=sky;
+        }
+        put(word*160+x,y,v);
+    }
+    cudaArray_t array{};const cudaChannelFormatDesc format{8,8,8,8,cudaChannelFormatKindUnsigned};
+    check(cudaMallocArray(&array,&format,w,h,cudaArraySurfaceLoadStore),"outlined_palette_array");
+    check(cudaMemcpy2DToArrayAsync(array,0,0,pixels.data(),w*4,w*4,h,cudaMemcpyHostToDevice,stream.get()),"outlined_palette_upload");
+    cudaResourceDesc resource{};resource.resType=cudaResourceTypeArray;resource.res.array.array=array;
+    cudaSurfaceObject_t surface{};check(cudaCreateSurfaceObject(&surface,&resource),"outlined_palette_surface");
+    const gpu::Image image{surface,w,h,0,80,nullptr,0};
+    std::array<gpu::Quad,4> quads{};
+    const std::array<std::array<float,4>,4> boxes{{{16,10,144,30},{176,10,304,30},{334,8,466,32},{336,10,464,30}}};
+    for(size_t i=0;i<4;++i){
+        auto b=boxes[i];if(i==3){b[0]+=160;b[2]+=160;}
+        const std::array<float,8> q{b[0],b[1],b[2],b[1],b[2],b[3],b[0],b[3]};std::copy(q.begin(),q.end(),quads[i].xy);
+    }
+    DeviceBuffer<gpu::Quad> device_quads;DeviceBuffer<gpu::Colors> colors;HostBuffer<gpu::Colors> measured;
+    check(cudaMemcpyAsync(device_quads.reserve(4),quads.data(),sizeof(quads),cudaMemcpyHostToDevice,stream.get()),"outlined_palette_quads");
+    gpu::LineColors(image,device_quads.get(),4,colors.reserve(4),stream.get());
+    check(cudaMemcpyAsync(measured.reserve(4),colors.get(),4*sizeof(gpu::Colors),cudaMemcpyDeviceToHost,stream.get()),"outlined_palette_colors");stream.wait();
+    const auto describe=[&](int i){const auto& c=measured.get()[i];std::string s="word "+std::to_string(i)+": fg";
+        for(int k=0;k<3;++k)s+=" "+std::to_string(c.foreground[k]);s+=" bg";for(int k=0;k<3;++k)s+=" "+std::to_string(c.background[k]);
+        s+=" outline "+std::to_string(c.has_outline);return s;};
+    for(int i=0;i<2;++i){
+        const auto& c=measured.get()[i];
+        const int chroma=std::max({c.foreground[0],c.foreground[1],c.foreground[2]})-std::min({c.foreground[0],c.foreground[1],c.foreground[2]});
+        require(c.valid==1 && c.has_outline==0 && chroma<48,("ClearType fringes read as a caption colour: "+describe(i)).c_str());
+    }
+    for(int i=2;i<4;++i){
+        const auto& c=measured.get()[i];
+        require(c.valid==1 && c.has_outline==1 && std::abs(c.foreground[0]-red[0])<=24 && std::abs(c.foreground[1]-red[1])<=24 && std::abs(c.foreground[2]-red[2])<=24 &&
+                std::abs(c.background[0]-sky[0])<=24 && std::abs(c.background[1]-sky[1])<=24 && std::abs(c.background[2]-sky[2])<=24,
+                ("An outlined caption lost its colour: "+describe(i)).c_str());
+    }
+    check(cudaDestroySurfaceObject(surface),"release_outlined_palette_surface");check(cudaFreeArray(array),"release_outlined_palette_array");
+    std::cout << "{\"event\":\"prototype_outlined_palette\",\"passed\":true,\"cleartype_words\":2,\"captions\":2,\"windows_created\":false,\"capture_used\":false}\n";
+}
 int main() {
-    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
+    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);outlined_palette_passes(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
     catch(const std::exception& error) { std::cerr << error.what() << '\n';return 1; }
 }
