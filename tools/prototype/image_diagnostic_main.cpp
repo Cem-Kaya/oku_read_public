@@ -179,7 +179,11 @@ bool self_test(IWICImagingFactory* factory) {
 // shows the colours the overlay would use, not its font.
 void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool curved) {
     FilePixels covered=input,redrawn=input;
-    unsigned outlined{},chromatic{},covers{},filled{};unsigned long long masked{},distant{};
+    unsigned outlined{},chromatic{},covers{},filled{};unsigned long long masked{},distant{},residual{};
+    // Every pixel some cover masks, then each drawn box's unmasked pixels far
+    // from its paper: letter parts the overlay would leave visible.
+    std::vector<std::uint8_t> any_mask(static_cast<size_t>(input.width)*input.height);
+    struct DrawnBox{int x,y,w,h;const int* paper;};std::vector<DrawnBox> drawn_boxes;
     for(size_t index=0;index<result.words.size();++index) {
         const auto& word=result.words[index];
         const auto& c=word.colors;
@@ -194,6 +198,7 @@ void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool cu
             for(int k=1;k<4;++k){left=std::min(left,q[2*k]);top=std::min(top,q[2*k+1]);}
             const int rx=static_cast<int>(std::ceil(double(left)-.5))+cover->dx,ry=static_cast<int>(std::ceil(double(top)-.5))+cover->dy;
             ++covers;filled+=!cover->fill.empty();
+            drawn_boxes.push_back({rx-cover->dx,ry-cover->dy,int(cover->box_width),int(cover->box_height),c.background});
             unsigned order{};
             std::vector<std::uint8_t> glyph(static_cast<size_t>(cover->width)*cover->height);
             for(unsigned y=0;y<cover->height;++y)for(unsigned x=0;x<cover->width;++x) {
@@ -207,6 +212,7 @@ void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool cu
                 word_far+=distance>24;
                 const int px=rx+static_cast<int>(x),py=ry+static_cast<int>(y);
                 if(px<0 || py<0 || px>=covered.width || py>=covered.height)continue;
+                any_mask[static_cast<size_t>(py)*input.width+px]=1;
                 auto* out=covered.bytes.data()+(static_cast<size_t>(py)*covered.width+px)*4;
                 const auto* source=input.bytes.data()+(static_cast<size_t>(py)*input.width+px)*4;
                 int ink=0;for(int k=0;k<3;++k)ink=std::max(ink,std::abs(int(source[2-k])-int(rgb[k])));
@@ -239,6 +245,15 @@ void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool cu
                 curved?"true":"false",index,c.foreground[0],c.foreground[1],c.foreground[2],c.background[0],c.background[1],c.background[2],c.has_outline,
                 c.outline[0],c.outline[1],c.outline[2],unsigned(word.paper_spread),cover?unsigned(cover->kind):0U,cover && !cover->fill.empty()?"true":"false",word_masked,word_far);
     }
+    std::vector<std::uint8_t> counted(any_mask.size());
+    for(const auto& box:drawn_boxes)
+        for(int y=std::max(0,box.y);y<std::min(input.height,box.y+box.h);++y)for(int x=std::max(0,box.x);x<std::min(input.width,box.x+box.w);++x) {
+            const size_t at=static_cast<size_t>(y)*input.width+x;
+            if(any_mask[at] || counted[at])continue;
+            const auto* source=input.bytes.data()+at*4;
+            int distance=0;for(int k=0;k<3;++k)distance=std::max(distance,std::abs(int(source[2-k])-box.paper[k]));
+            if(distance>=64){counted[at]=1;++residual;}
+        }
     wchar_t path[MAX_PATH]{};
     const auto length=GetEnvironmentVariableW(L"OKUREAD_DIAGNOSTIC_COVER_IMAGE",path,MAX_PATH);
     bool saved=false;
@@ -253,8 +268,8 @@ void report_cover_oracle(const FilePixels& input,const OcrResult& result,bool cu
             saved=std::fclose(file)==0 && saved;
         }
     }
-    std::printf("{\"event\":\"offline_cover_oracle\",\"curved_enabled\":%s,\"words\":%zu,\"outlined_palettes\":%u,\"chromatic_foregrounds\":%u,\"covers\":%u,\"filled_covers\":%u,\"masked_pixels\":%llu,\"far_from_paper_pixels\":%llu,\"windows_created\":false,\"images_saved\":%s}\n",
-        curved?"true":"false",result.words.size(),outlined,chromatic,covers,filled,masked,distant,saved?"true":"false");
+    std::printf("{\"event\":\"offline_cover_oracle\",\"curved_enabled\":%s,\"words\":%zu,\"outlined_palettes\":%u,\"chromatic_foregrounds\":%u,\"covers\":%u,\"filled_covers\":%u,\"masked_pixels\":%llu,\"far_from_paper_pixels\":%llu,\"residual_ink_pixels\":%llu,\"windows_created\":false,\"images_saved\":%s}\n",
+        curved?"true":"false",result.words.size(),outlined,chromatic,covers,filled,masked,distant,residual,saved?"true":"false");
 }
 Snapshot file_snapshot(const FilePixels& input,const OcrResult& result) {
     Snapshot snapshot;SnapshotPage page;page.desktop={0,0,input.width,input.height};

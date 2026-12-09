@@ -1026,7 +1026,7 @@ __global__ void projectInkMasks(const InkMaskRequest* requests,const unsigned* p
 // Pixels never leave resident storage; only this bounded record is read back.
 __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors* colors,unsigned char* state,unsigned char* output,const unsigned* pool)
 {
-    constexpr unsigned char regionBit=1,growBit=2,rimBit=4,nextBit=8,splitBit=16,keepBit=32,inkBit=64,doneBit=128;
+    constexpr unsigned char regionBit=1,growBit=2,rimBit=4,nextBit=8,splitBit=16,keepBit=32,inkBit=64,ctBit=128;
     const int t=threadIdx.x;
     const auto request=requests[blockIdx.x];
     const int w=request.width,h=request.height,area=w*h,cell=request.cell;
@@ -1040,7 +1040,8 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
     __shared__ int known[ink_mask_max_cells][3];
     __shared__ unsigned char present[ink_mask_max_cells],filled[ink_mask_max_cells];
     __shared__ int low[3],high[3];
-    __shared__ unsigned square[ink_mask_max_cells],lumaSum[ink_mask_max_cells],texturedCells;
+    __shared__ unsigned square[ink_mask_max_cells],lumaSum[ink_mask_max_cells],texturedCells,roughCells;
+    __shared__ unsigned bandCount[4],bandExceed[4],bandForeign[4],innerCount,innerExceed;
     __shared__ float texture;
     // Round 9: the drawn box inside the padded rectangle (no inner box: all of it).
     const bool inner=request.innerWidth>0 && request.innerHeight>0;
@@ -1234,6 +1235,27 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
     // ink of a neighbouring word in the padding does not.
     const int inkLimit=max(24,contrast/2);
     const int padding=max(max(ix0,iy0),max(w-ix1,h-iy1));
+    // Round 11: a ClearType fringe of plain text on neutral paper is closer to
+    // the paper than to the ink, so the split misses it. Its channels sit at
+    // different coverages, each between paper and ink (a tenth of slack), at
+    // least a quarter apart, and the pixel lies at least a quarter of the way
+    // to the ink. ctBit marks it for the fringe spread below, which takes it only
+    // beside retained letter ink.
+    const int paperChroma=max(paper[0],max(paper[1],paper[2]))-min(paper[0],min(paper[1],paper[2]));
+    const bool fringes=!outlined && inner && contrast>=96 && paperChroma<=16;
+    const auto subpixelFringe=[&](const unsigned char* px){
+        int lo=1<<20,hi=-(1<<20),dot=0,norm=0;
+        for(int k=0;k<3;++k){
+            const int d=ink[k]-paper[k],v=int(px[2-k])-paper[k];
+            dot+=v*d;norm+=d*d;
+            if(d>=32 || d<=-32){
+                const int coverage=v*256/d;
+                if(coverage<-26 || coverage>282)return false;
+                lo=min(lo,coverage);hi=max(hi,coverage);
+            } else if(v<-24 || v>24)return false;
+        }
+        return hi-lo>=64 && 4*dot>=norm;
+    };
     for(int i=t;i<area;i+=256){
         const int x=i%w,y=i/w;
         const auto px=color_pixel(image,request.x+x,request.y+y);
@@ -1242,6 +1264,7 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
             int toInk=0,toPaper=0;
             for(int k=0;k<3;++k){const int v=px[2-k];toInk=max(toInk,abs(v-ink[k]));toPaper=max(toPaper,abs(v-paper[k]));}
             if(toInk<toPaper){bits|=splitBit;if(toInk<=inkLimit)bits|=inkBit;}
+            else if(fringes && subpixelFringe(px))bits|=ctBit;
         }
         if((bits&regionBit) && x>=ix0 && x<ix1 && y>=iy0 && y<iy1)bits|=keepBit;
         s[i]=bits;
@@ -1260,19 +1283,34 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         __syncthreads();
         const bool cored=region>0;
         __syncthreads();
-        if(cored){
-            spread(keepBit,regionBit,rimWidth+1);
-            for(int i=t;i<area;i+=256)s[i]=static_cast<unsigned char>((s[i]&keepBit)?(s[i]&~keepBit):(s[i]&~(regionBit|keepBit)));
-            __syncthreads();
-        } else {
-            for(int i=t;i<area;i+=256)s[i]=static_cast<unsigned char>(s[i]&~keepBit);
-            __syncthreads();
-        }
+        // Round 11: outline colour with no letter core in reach is the picture
+        // or a neighbour's outline, not this word's lettering: no mask.
+        if(!cored){if(!t)out[5]=0;return;}
+        spread(keepBit,regionBit,rimWidth+1);
+        for(int i=t;i<area;i+=256)s[i]=static_cast<unsigned char>((s[i]&keepBit)?(s[i]&~keepBit):(s[i]&~(regionBit|keepBit)));
+        __syncthreads();
     }
     // Then the fringe, and one more pixel where it is still closer to the ink
-    // than to the paper (a soft or compressed edge).
+    // than to the paper (a soft or compressed edge) or is a ClearType fringe
+    // with a 4-neighbour of retained letter ink. inkBit alone is a colour test
+    // that a neighbouring word's ink in the padding also passes; regionBit too
+    // keeps the fringe from bridging into it. Neighbours' region and ink bits
+    // do not change in this pass, so each thread clears only its own ctBit.
     spread(regionBit,0,(iy1-iy0)>=40?2:1);
-    spread(regionBit,splitBit,1);
+    if(fringes){
+        constexpr int ox[4]{-1,1,0,0},oy[4]{0,0,-1,1};
+        for(int i=t;i<area;i+=256){
+            if(!(s[i]&ctBit) || (s[i]&regionBit))continue;
+            const int x=i%w,y=i/w;bool beside=false;
+            for(int k=0;k<4 && !beside;++k){
+                const int nx=x+ox[k],ny=y+oy[k];
+                beside=nx>=0 && ny>=0 && nx<w && ny<h && (s[ny*w+nx]&(regionBit|inkBit))==(regionBit|inkBit);
+            }
+            if(!beside)s[i]=static_cast<unsigned char>(s[i]&~ctBit);
+        }
+        __syncthreads();
+    }
+    spread(regionBit,fringes?static_cast<unsigned char>(splitBit|ctBit):splitBit,1);
     if(!t)region=0;
     __syncthreads();
     for(int i=t;i<area;i+=256)if(s[i]&regionBit)atomicAdd(&region,1u);
@@ -1284,17 +1322,28 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         out[ink_mask_header+k]=byte;
     }
     for(int c=t;c<cells;c+=256){sums[c][0]=0;sums[c][1]=0;sums[c][2]=0;sums[c][3]=0;square[c]=0;lumaSum[c]=0;}
-    if(!t){texture=0.f;texturedCells=0;}
+    if(!t){texture=0.f;texturedCells=0;roughCells=0;innerCount=0;innerExceed=0;}
+    if(t<4){bandCount[t]=0;bandExceed[t]=0;bandForeign[t]=0;}
     __syncthreads();
     // The grid measures the paper outside a one-pixel guard ring around the
     // mask, so a residual anti-aliased pixel does not tint it. Round 9: also
     // how much the paper varies inside each cell (luma), its texture.
+    // Round 11: with a flat-paper limit, the same pixels vote on whether the
+    // paper is flat. Each pixel of the padding counts for one side band
+    // (corners go to the top and bottom); one within a pixel of ink-like or
+    // fringe colour is a neighbouring word's ink, foreign and not counted. A
+    // pixel past the limit from the paper exceeds it. The box's own unmasked
+    // pixels vote apart, so a picture inside the box is never flattened.
+    const bool voting=request.flatLimit>=0;
     for(int i=t;i<area;i+=256){
         if(s[i]&regionBit)continue;
-        const int x=i%w,y=i/w;bool guard=false;
+        const int x=i%w,y=i/w;bool guard=false,foreign=false;
         for(int dy=-1;dy<=1 && !guard;++dy)for(int dx=-1;dx<=1;++dx){
             const int nx=x+dx,ny=y+dy;
-            if(nx>=0 && ny>=0 && nx<w && ny<h && (s[ny*w+nx]&regionBit)){guard=true;break;}
+            if(nx<0 || ny<0 || nx>=w || ny>=h)continue;
+            const auto v=s[ny*w+nx];
+            if(v&regionBit){guard=true;break;}
+            foreign=foreign || (v&(splitBit|ctBit));
         }
         if(guard)continue;
         const auto px=color_pixel(image,request.x+x,request.y+y);
@@ -1304,6 +1353,14 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
         atomicAdd(&sums[c][3],1u);
         const unsigned luma=(77u*px[2]+150u*px[1]+29u*px[0])>>8;
         atomicAdd(&square[c],luma*luma);atomicAdd(&lumaSum[c],luma);
+        if(!voting)continue;
+        int off=0;for(int k=0;k<3;++k)off=max(off,abs(int(px[2-k])-paper[k]));
+        const bool exceed=off>request.flatLimit;
+        if(x>=ix0 && x<ix1 && y>=iy0 && y<iy1){atomicAdd(&innerCount,1u);if(exceed)atomicAdd(&innerExceed,1u);continue;}
+        const int side=y<iy0?0:y>=iy1?1:x<ix0?2:3;
+        if(foreign){atomicAdd(&bandForeign[side],1u);continue;}
+        atomicAdd(&bandCount[side],1u);
+        if(exceed)atomicAdd(&bandExceed[side],1u);
     }
     __syncthreads();
     const unsigned minimum=unsigned(max(1,cell*cell/8));
@@ -1316,10 +1373,28 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
             // unrounded luma with squares of the rounded one reads about the
             // mean luma less variance, so most textured cells looked smooth.
             const float mean=float(lumaSum[c])/n;
-            atomicAdd(&texture,sqrtf(fmaxf(0.f,float(square[c])/n-mean*mean)));
+            const float deviation=sqrtf(fmaxf(0.f,float(square[c])/n-mean*mean));
+            atomicAdd(&texture,deviation);
             atomicAdd(&texturedCells,1u);
+            if(deviation>5.f)atomicAdd(&roughCells,1u);
         }
     }
+    __syncthreads();
+    // Round 11: flat paper around the box. At least three side bands with four
+    // or more own pixels, no more foreign than own, and at most 15% past the
+    // limit; the box's own pixels within the same share (or fewer than four).
+    // A dense table's neighbouring rows then do not tint the grid or ask for a
+    // per-pixel fill: the cover is the measured paper. Block-uniform.
+    bool coverFlat=false;
+    if(voting){
+        int flatSides=0;
+        for(int side=0;side<4;++side){
+            const unsigned n=bandCount[side];
+            flatSides+=n>=4 && bandForeign[side]<=n && 100u*bandExceed[side]<=15u*n;
+        }
+        coverFlat=flatSides>=3 && (innerCount<4 || 100u*innerExceed<=15u*innerCount);
+    }
+    if(coverFlat)for(int c=t;c<cells;c+=256){present[c]=1;for(int k=0;k<3;++k)known[c][k]=paper[k];}
     __syncthreads();
     // Cells under the letters take the mean of their measured neighbours,
     // ring by ring; whatever no pass reaches keeps the measured paper colour.
@@ -1359,7 +1434,9 @@ __global__ void inkMask(Image image,const InkMaskRequest* requests,const Colors*
     const bool uniform=high[0]-low[0]<=4 && high[1]-low[1]<=4 && high[2]-low[2]<=4;
     const int spreadMeasured=colors[request.colors].valid;
     const bool flat=request.flatLimit>=0 && spreadMeasured>=0 && spreadMeasured<=request.flatLimit;
-    const bool textured=texturedCells && texture>5.f*float(texturedCells);
+    // Round 11: and a third of the measured cells rough themselves, so a few
+    // cells crossed by a gridline or a neighbour's letters are not a photo.
+    const bool textured=texturedCells && texture>5.f*float(texturedCells) && 3u*roughCells>=texturedCells;
     out[6]=static_cast<unsigned char>(!uniform && !flat && textured);
     out[16]=static_cast<unsigned char>(region&255);out[17]=static_cast<unsigned char>((region>>8)&255);
     out[18]=static_cast<unsigned char>((region>>16)&255);out[19]=static_cast<unsigned char>(region>>24);
@@ -1410,9 +1487,16 @@ __global__ void inkFillPlan(const InkMaskRequest* requests,int count,const unsig
 // paper) is not paper: that direction looks further, and the mean leaves it
 // out while another direction found paper. Pixels outside the box, and words
 // whose every sample is ink-like, keep the round 9 mean.
+// Round 11: in dense tables the rows above and below are a word's height away.
+// The reach is the box height (8 to 24 steps). For a compact word (box at most
+// 24 px tall), a ray that starts within a quarter of its height (2 to 4 px) of
+// the box stops where it leaves that margin. For a masked pixel outside the box,
+// a plain unoutlined ink pixel outside the box (within 24 of the ink and at
+// least 96 from the paper) is a neighbouring word: that direction looks
+// further. A pixel whose every direction is refused takes its grid cell.
 __global__ void inkFill(Image image,const InkMaskRequest* requests,const Colors* colors,const unsigned char* output,const int* offsets,unsigned char* packed)
 {
-    constexpr int band=4,reach=24;
+    constexpr int band=4;
     const int t=threadIdx.x;
     if(offsets[blockIdx.x]<0)return;
     const auto request=requests[blockIdx.x];
@@ -1450,6 +1534,16 @@ __global__ void inkFill(Image image,const InkMaskRequest* requests,const Colors*
         }
         return paper>=64 && 4*(palette.has_outline==1?min(ink,outline):ink)<3*paper;
     };
+    const auto plainInk=[&](const unsigned char* px){
+        if(palette.has_outline==1)return false;
+        int paper=0,ink=0;
+        for(int c=0;c<3;++c){const int v=int(px[2-c]);paper=max(paper,abs(v-palette.background[c]));ink=max(ink,abs(v-palette.foreground[c]));}
+        return ink<=24 && paper>=96;
+    };
+    const int boxHeight=iy1-iy0,reach=min(24,max(8,boxHeight));
+    const bool compact=request.innerWidth>0 && boxHeight<=24;
+    const int margin=min(4,max(2,boxHeight/4));
+    const auto nearBox=[&](int x,int y){return x>=ix0-margin && y>=iy0-margin && x<ix1+margin && y<iy1+margin;};
     unsigned char* out=packed+offsets[blockIdx.x];
     for(int i=t;i<rows*w;i+=256){
         const int r=i/w,x=i%w,y=y0+r;
@@ -1457,19 +1551,25 @@ __global__ void inkFill(Image image,const InkMaskRequest* requests,const Colors*
         if(!((byte>>(x&7))&1u))continue;
         const unsigned index=rowStart[r]+prefix[r][x>>3]+__popc(byte&((1u<<(x&7))-1u));
         float total[3]{},weight=0.f,paper[3]{},paperWeight=0.f;
-        const bool within=inside(x,y);
+        const bool within=inside(x,y),clamped=compact && nearBox(x,y);
         constexpr int steps[8][2]{{-1,-1},{0,-1},{1,-1},{-1,0},{1,0},{-1,1},{0,1},{1,1}};
         for(int dir=0;dir<8;++dir){
             const int ex=steps[dir][0],ey=steps[dir][1];
             bool first=true;
             for(int k=1;k<=reach;++k){
                 const int nx=x+k*ex,ny=y+k*ey;
+                if(clamped && !nearBox(nx,ny))break;
                 if(masked(nx,ny))continue;
                 const auto px=color_pixel(image,request.x+nx,request.y+ny);
                 if(!px)break;
                 const float wt=1.f/(static_cast<float>(k*k)*((ex && ey)?2.f:1.f));
+                if(!within){
+                    if(!inside(nx,ny) && plainInk(px))continue;
+                    for(int c=0;c<3;++c)total[c]+=wt*float(px[2-c]);
+                    weight+=wt;
+                    break;
+                }
                 if(first){for(int c=0;c<3;++c)total[c]+=wt*float(px[2-c]);weight+=wt;first=false;}
-                if(!within)break;
                 if(!inside(nx,ny) && inkLike(px))continue;
                 for(int c=0;c<3;++c)paper[c]+=wt*float(px[2-c]);
                 paperWeight+=wt;

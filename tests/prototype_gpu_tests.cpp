@@ -1283,6 +1283,157 @@ void ink_cover_picture_edge_kernel(Stream& stream) {
     check(cudaDestroySurfaceObject(surface),"release_picture_edge_surface");check(cudaFreeArray(array),"release_picture_edge_array");
     std::cout << "{\"event\":\"prototype_cover_picture_edge\",\"passed\":true,\"top_fill_pixels\":" << top << ",\"darkest_top_luma\":" << darkest << ",\"windows_created\":false,\"capture_used\":false}\n";
 }
+// Round 11: dense dark-mode rows. Word 0's padding holds the row above's
+// descenders (foreign ink) on top and a table gridline at the bottom; its three
+// flat sides vote the paper flat, so the grid is the measured paper and no
+// per-pixel fill is asked for. Word 1 is the same row with a picture inside
+// its box, which vetoes the vote. Word 2 is a compact word over striped paper
+// with the next row's white ink just past its rectangle: a masked pixel above
+// the box skips that plain ink when it fills.
+void ink_cover_flat_vote(Stream& stream) {
+    constexpr int w=320,h=60,paper=30,white=235;
+    std::vector<unsigned char> pixels(static_cast<size_t>(w)*h*4,0);
+    const auto put=[&](int x,int y,int v){const auto i=(static_cast<size_t>(y)*w+x)*4;pixels[i]=pixels[i+1]=pixels[i+2]=static_cast<unsigned char>(v);pixels[i+3]=255;};
+    const auto stem=[](int x,int x0,int x1){return x>=x0 && x<x1 && (x-x0)%8==0;};
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        int v=paper;
+        if(x<240){
+            const int base=x<120?0:120,lx=x-base;
+            if(y>=26 && y<38 && stem(lx,14,106))v=white;
+            else if(y>=22 && y<26 && lx>=18 && lx<106 && (lx-18)%16==0)v=white; // descenders of the row above
+            else if(y==39)v=70;                                                  // gridline
+            else if(base && y>=26 && y<38 && lx>=14 && lx<106 && (lx-14)%8>=3 && (lx-14)%8<=5)v=40+((lx*37+y*91)%61);
+        } else {
+            v=y%2?40:80;
+            if(y>=30 && y<42 && stem(x,254,306))v=white;
+            else if(y==28 && stem(x,254,306))v=150;                              // soft top above each stem
+            else if(y>=18 && y<28 && stem(x,254,306))v=white;                    // next row's ink
+        }
+        put(x,y,v);
+    }
+    cudaArray_t array{};const cudaChannelFormatDesc format{8,8,8,8,cudaChannelFormatKindUnsigned};
+    check(cudaMallocArray(&array,&format,w,h,cudaArraySurfaceLoadStore),"flat_vote_array");
+    check(cudaMemcpy2DToArrayAsync(array,0,0,pixels.data(),w*4,w*4,h,cudaMemcpyHostToDevice,stream.get()),"flat_vote_upload");
+    cudaResourceDesc resource{};resource.resType=cudaResourceTypeArray;resource.res.array.array=array;
+    cudaSurfaceObject_t surface{};check(cudaCreateSurfaceObject(&surface,&resource),"flat_vote_surface");
+    const gpu::Image image{surface,w,h,0,80,nullptr,0};
+    std::array<gpu::Colors,3> palettes{};
+    for(int i=0;i<3;++i)for(int c=0;c<3;++c){palettes[i].foreground[c]=white;palettes[i].background[c]=i<2?paper:60;palettes[i].valid=1;}
+    // Boxes: x 10..110 / 130..230, y 26..38 padded by 2; x 250..310, y 30..42 padded by 2.
+    struct Box { int x,y,ix,iy,iw,ih,flat; };
+    const std::array<Box,3> boxes{{{8,24,2,2,100,12,6},{128,24,2,2,100,12,6},{248,28,2,2,60,12,-1}}};
+    std::vector<gpu::InkMaskRequest> requests;int state{},output{};
+    for(int i=0;i<3;++i){const auto& b=boxes[static_cast<size_t>(i)];const int rw=b.iw+4,rh=b.ih+4,cell=std::clamp((b.ih+2)/4,3,12);
+        requests.push_back({b.x,b.y,rw,rh,cell,state,output,i,-1,b.ix,b.iy,b.iw,b.ih,b.flat});state+=rw*rh;
+        output+=static_cast<int>((gpu::ink_mask_header+((rw+7)/8)*rh+((rw+cell-1)/cell)*((rh+cell-1)/cell)*3+3)&~3);}
+    DeviceBuffer<gpu::InkMaskRequest> device_requests;DeviceBuffer<gpu::Colors> colors;DeviceBuffer<unsigned char> scratch,records,packed;
+    DeviceBuffer<int> offsets;HostBuffer<int> host_offsets;HostBuffer<unsigned char> host,host_packed;
+    check(cudaMemcpyAsync(device_requests.reserve(requests.size()),requests.data(),requests.size()*sizeof(gpu::InkMaskRequest),cudaMemcpyHostToDevice,stream.get()),"flat_vote_requests");
+    check(cudaMemcpyAsync(colors.reserve(palettes.size()),palettes.data(),sizeof(palettes),cudaMemcpyHostToDevice,stream.get()),"flat_vote_colors");
+    gpu::InkMasks(image,device_requests.get(),3,colors.get(),scratch.reserve(static_cast<size_t>(state)),records.reserve(static_cast<size_t>(output)),stream.get());
+    int capacity{};for(const auto& r:requests)capacity+=3*r.width*r.height;
+    gpu::InkFills(image,device_requests.get(),3,(16+3)/4,colors.get(),records.get(),offsets.reserve(3),packed.reserve(static_cast<size_t>(capacity)),capacity,stream.get());
+    check(cudaMemcpyAsync(host.reserve(static_cast<size_t>(output)),records.get(),static_cast<size_t>(output),cudaMemcpyDeviceToHost,stream.get()),"flat_vote_records");
+    check(cudaMemcpyAsync(host_offsets.reserve(3),offsets.get(),3*sizeof(int),cudaMemcpyDeviceToHost,stream.get()),"flat_vote_offsets");
+    check(cudaMemcpyAsync(host_packed.reserve(static_cast<size_t>(capacity)),packed.get(),static_cast<size_t>(capacity),cudaMemcpyDeviceToHost,stream.get()),"flat_vote_packed");
+    stream.wait();
+    constexpr int header=gpu::ink_mask_header;
+    const auto record=[&](int i){return host.get()+requests[static_cast<size_t>(i)].output;};
+    const auto masked=[&](int i,int lx,int ly){const auto& q=requests[static_cast<size_t>(i)];
+        return lx>=0 && ly>=0 && lx<q.width && ly<q.height && ((record(i)[header+ly*((q.width+7)/8)+(lx>>3)]>>(lx&7))&1)!=0;};
+    // Worst distance of a grid cell from the paper.
+    const auto grid_off=[&](int i){const auto& q=requests[static_cast<size_t>(i)];
+        const int cells=((q.width+q.cell-1)/q.cell)*((q.height+q.cell-1)/q.cell);const auto* g=record(i)+header+((q.width+7)/8)*q.height;int worst{};
+        for(int k=0;k<3*cells;++k)worst=std::max(worst,std::abs(int(g[k])-palettes[static_cast<size_t>(i)].background[k%3]));return worst;};
+    require(record(0)[5]==1 && record(1)[5]==1 && record(2)[5]==1,"A dense row lost its mask.");
+    require(grid_off(0)<=1 && record(0)[6]==0,("A dense row's neighbours and gridline tinted its flat cover (grid off by "+std::to_string(grid_off(0))+").").c_str());
+    require(grid_off(1)>6,"A picture inside the box was flattened to the paper.");
+    // Word 2: the masked pixel just above the first stem's top fills from the
+    // stripes around it. The row above (white, two steps up) is skipped.
+    require(record(2)[6]==1 && host_offsets.get()[2]>=0,"Striped paper did not ask for the per-pixel fill.");
+    unsigned order{};int above=-1;const int sx=254-boxes[2].x,sy=29-boxes[2].y;
+    for(int ly=0;ly<requests[2].height;++ly)for(int lx=0;lx<requests[2].width;++lx){
+        if(!masked(2,lx,ly))continue;
+        if(lx==sx && ly==sy)above=int(order);
+        ++order;
+    }
+    require(above>=0,"The pixel above the stem was not masked.");
+    const int fill=host_packed.get()[host_offsets.get()[2]+3*above];
+    require(fill<=72,("A fill above a compact word took the next row's ink ("+std::to_string(fill)+").").c_str());
+    check(cudaDestroySurfaceObject(surface),"release_flat_vote_surface");check(cudaFreeArray(array),"release_flat_vote_array");
+    std::cout << "{\"event\":\"prototype_cover_flat_vote\",\"passed\":true,\"flat_grid_worst\":" << grid_off(0) << ",\"picture_grid_worst\":" << grid_off(1) << ",\"compact_fill\":" << fill << ",\"windows_created\":false,\"capture_used\":false}\n";
+}
+// Round 11: measured masks that under-cover a stroke. Word 0, black on white:
+// a stroke three pixels wide whose mask is its left column, then a ClearType
+// fringe; the fringe beside the stroke's last ink column joins the cover. A
+// fringe two pixels from the mask beside a neutral anti-aliased pixel does not.
+// Word 1: an outlined palette whose mask holds only outline-coloured bars and
+// no letter core gives no mask.
+void ink_cover_fringe_and_core(Stream& stream) {
+    constexpr int w=200,h=40;
+    std::vector<unsigned char> pixels(static_cast<size_t>(w)*h*4,0);
+    std::vector<std::uint8_t> mask(static_cast<size_t>(w)*h);
+    const auto put=[&](int x,int y,std::array<int,3> rgb){const auto i=(static_cast<size_t>(y)*w+x)*4;pixels[i]=static_cast<unsigned char>(rgb[2]);pixels[i+1]=static_cast<unsigned char>(rgb[1]);pixels[i+2]=static_cast<unsigned char>(rgb[0]);pixels[i+3]=255;};
+    const std::array<int,3> fringe{110,200,222};
+    for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+        std::array<int,3> v=x<100?std::array<int,3>{245,245,245}:std::array<int,3>{128,128,128};
+        const bool rows=y>=12 && y<28;
+        if(x<100 && rows && x>=14 && x<86){
+            const int m=(x-14)%12;const bool covered=(x-14)/12%2==0;
+            if(covered){if(m<3)v={20,20,20};else if(m==3)v=fringe;}       // stroke, fringe past its last ink column
+            else {if(m==0)v={20,20,20};else if(m==1)v={200,200,200};else if(m==2)v=fringe;}
+            if(m==0)mask[static_cast<size_t>(y)*w+x]=1;
+        }
+        if(x>=100 && rows && x>=114 && x<186 && (x-114)%8<2){v={10,10,10};mask[static_cast<size_t>(y)*w+x]=1;}
+        put(x,y,v);
+    }
+    cudaArray_t array{};const cudaChannelFormatDesc format{8,8,8,8,cudaChannelFormatKindUnsigned};
+    check(cudaMallocArray(&array,&format,w,h,cudaArraySurfaceLoadStore),"fringe_core_array");
+    check(cudaMemcpy2DToArrayAsync(array,0,0,pixels.data(),w*4,w*4,h,cudaMemcpyHostToDevice,stream.get()),"fringe_core_upload");
+    cudaResourceDesc resource{};resource.resType=cudaResourceTypeArray;resource.res.array.array=array;
+    cudaSurfaceObject_t surface{};check(cudaCreateSurfaceObject(&surface,&resource),"fringe_core_surface");
+    const gpu::Image image{surface,w,h,0,80,nullptr,0};
+    // One measured tile over the whole image: identity frame, one pixel per sample.
+    static_assert(sizeof(gpu::SavedInkTile)%sizeof(unsigned)==0);
+    std::vector<unsigned> pool(sizeof(gpu::SavedInkTile)/sizeof(unsigned)+(static_cast<size_t>(w)*h+31)/32);
+    gpu::SavedInkTile tile{};tile.frame.ux=1;tile.frame.vy=1;tile.frame.width=w;tile.frame.height=h;tile.frame.detectedWidth=w;
+    tile.width=w;tile.height=h;tile.columns=w;tile.step=1;
+    std::memcpy(pool.data(),&tile,sizeof(tile));
+    auto* bits=pool.data()+sizeof(tile)/sizeof(unsigned);
+    for(size_t k=0;k<mask.size();++k)if(mask[k])bits[k/32]|=1u<<(k%32);
+    std::array<gpu::Colors,2> palettes{};
+    for(int c=0;c<3;++c){palettes[0].foreground[c]=20;palettes[0].background[c]=245;palettes[1].foreground[c]=250;palettes[1].background[c]=128;palettes[1].outline[c]=10;}
+    palettes[0].valid=palettes[1].valid=1;palettes[1].has_outline=1;palettes[1].outline_width=2;
+    // Boxes x 10..90, y 10..30 padded by 3; x 110..190, y 10..30 padded by 2 + the outline.
+    const std::array<gpu::InkMaskRequest,2> requests{{{7,7,86,26,5,0,0,0,0,3,3,80,20,-1},{106,6,88,28,5,86*26,0,1,0,4,4,80,20,-1}}};
+    std::array<gpu::InkMaskRequest,2> placed=requests;
+    const auto record_bytes=[](const gpu::InkMaskRequest& q){return static_cast<int>((gpu::ink_mask_header+((q.width+7)/8)*q.height+((q.width+q.cell-1)/q.cell)*((q.height+q.cell-1)/q.cell)*3+3)&~3);};
+    placed[1].output=record_bytes(placed[0]);
+    DeviceBuffer<gpu::InkMaskRequest> device_requests;DeviceBuffer<gpu::Colors> colors;DeviceBuffer<unsigned char> scratch,records;DeviceBuffer<unsigned> device_pool;HostBuffer<unsigned char> host;
+    const int output=placed[1].output+record_bytes(placed[1]);
+    check(cudaMemcpyAsync(device_requests.reserve(2),placed.data(),sizeof(placed),cudaMemcpyHostToDevice,stream.get()),"fringe_core_requests");
+    check(cudaMemcpyAsync(colors.reserve(2),palettes.data(),sizeof(palettes),cudaMemcpyHostToDevice,stream.get()),"fringe_core_colors");
+    check(cudaMemcpyAsync(device_pool.reserve(pool.size()),pool.data(),pool.size()*sizeof(unsigned),cudaMemcpyHostToDevice,stream.get()),"fringe_core_pool");
+    gpu::InkMasks(image,device_requests.get(),2,colors.get(),scratch.reserve(static_cast<size_t>(86*26+88*28)),records.reserve(static_cast<size_t>(output)),stream.get(),device_pool.get());
+    check(cudaMemcpyAsync(host.reserve(static_cast<size_t>(output)),records.get(),static_cast<size_t>(output),cudaMemcpyDeviceToHost,stream.get()),"fringe_core_records");
+    stream.wait();
+    const auto* r0=host.get();
+    const auto masked=[&](int x,int y){const auto& q=placed[0];const int lx=x-q.x,ly=y-q.y;
+        return lx>=0 && ly>=0 && lx<q.width && ly<q.height && ((r0[gpu::ink_mask_header+ly*((q.width+7)/8)+(lx>>3)]>>(lx&7))&1)!=0;};
+    require(r0[5]==1,"Under-covered strokes lost their mask.");
+    unsigned joined{},beside_ink{},kept_out{},beside_grey{};
+    for(int y=12;y<28;++y)for(int x=14;x<86;++x){
+        const int m=(x-14)%12;const bool covered=(x-14)/12%2==0;
+        if(covered && m<3)require(masked(x,y),"An under-covered stroke's ink stayed unmasked.");
+        if(covered && m==3){++beside_ink;joined+=masked(x,y);}
+        if(!covered && m==2){++beside_grey;kept_out+=!masked(x,y);}
+    }
+    require(joined==beside_ink && beside_ink>0,("A ClearType fringe beside the stroke's ink stayed unmasked ("+std::to_string(joined)+" of "+std::to_string(beside_ink)+").").c_str());
+    require(kept_out==beside_grey && beside_grey>0,"A fringe that only touches an anti-aliased pixel joined the cover.");
+    require(host.get()[placed[1].output+5]==0,"An outline with no letter core kept a mask.");
+    check(cudaDestroySurfaceObject(surface),"release_fringe_core_surface");check(cudaFreeArray(array),"release_fringe_core_array");
+    std::cout << "{\"event\":\"prototype_cover_fringe_and_core\",\"passed\":true,\"fringe_pixels\":" << joined << ",\"windows_created\":false,\"capture_used\":false}\n";
+}
 // Pass 2 of the source palette (saturated third colour inside a dark outline):
 // ClearType sub-pixel fringes of plain text in dark and light mode are not a
 // caption's colour; a real outlined caption over a sky still is, whether the
@@ -1368,6 +1519,6 @@ void outlined_palette_passes(Stream& stream) {
     std::cout << "{\"event\":\"prototype_outlined_palette\",\"passed\":true,\"cleartype_words\":2,\"captions\":2,\"windows_created\":false,\"capture_used\":false}\n";
 }
 int main() {
-    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);outlined_palette_passes(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
+    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);ink_cover_flat_vote(stream);ink_cover_fringe_and_core(stream);outlined_palette_passes(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
     catch(const std::exception& error) { std::cerr << error.what() << '\n';return 1; }
 }
