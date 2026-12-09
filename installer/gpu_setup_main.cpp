@@ -70,8 +70,19 @@ int wmain(int argc,wchar_t** argv) {
             }
             if(mode==L"prepare"){
                 send(pipe.get(),Stage::optional_models,static_cast<unsigned>(device),static_cast<unsigned>(devices.size()));
-                Pipeline pipeline(data,device,[](const std::string&){},nullptr,StreamPriority::normal,cancel,true,true);
-                pipeline.wait();cancelled(cancel);
+                // Prepare the optional Tiny detector and Small recognizer one at
+                // a time, without reloading both Medium engines into a reading
+                // pipeline. As in that pipeline, an optional model that is not
+                // installed or does not fit never fails setup.
+                for(const bool detector:{true,false}){
+                    cancelled(cancel);
+                    try {
+                        struct OptionalAllocation {bool old=optional_model_allocation;OptionalAllocation(){optional_model_allocation=true;}~OptionalAllocation(){optional_model_allocation=old;}} allocation_scope;
+                        Engine engine(data,detector,device,stream.get(),true,cancel,[](const std::string&){},EnginePrecision::preferred,nullptr,false,{},detector,!detector);
+                        stream.wait();
+                    } catch(const std::exception&) { stream.wait(); }
+                }
+                cancelled(cancel);
             }
             if(mode==L"inspect"){
                 // A pair of individually loadable plans is insufficient: use
