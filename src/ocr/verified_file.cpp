@@ -1,52 +1,13 @@
 // Adoption target: src/ocr/verified_file.cpp (oku_read_core).
 #include <okuread/ocr/verified_file.hpp>
-#include <windows.h>
-#include <bcrypt.h>
+#include "bcrypt_sha256.hpp"
 #include <algorithm>
 #include <atomic>
 #include <thread>
 
 namespace okuread {
 namespace {
-void checked(NTSTATUS status) {
-    if (status < 0) throw std::runtime_error("Local cryptographic operation failed.");
-}
-struct StreamHash {
-    BCRYPT_ALG_HANDLE algorithm{};
-    BCRYPT_HASH_HANDLE hash{};
-    std::vector<UCHAR> state;
-    StreamHash() {
-        checked(BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0));
-        try {
-            DWORD length = 0, returned = 0;
-            checked(BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH, reinterpret_cast<PUCHAR>(&length),
-                                      sizeof(length), &returned, 0));
-            state.resize(length);
-            checked(BCryptCreateHash(algorithm, &hash, state.data(), length, nullptr, 0, 0));
-        } catch (...) {
-            BCryptCloseAlgorithmProvider(algorithm, 0);
-            throw;
-        }
-    }
-    ~StreamHash() {
-        if (hash) BCryptDestroyHash(hash);
-        if (algorithm) BCryptCloseAlgorithmProvider(algorithm, 0);
-    }
-    StreamHash(const StreamHash&) = delete;
-    StreamHash& operator=(const StreamHash&) = delete;
-    void add(std::span<const std::byte> bytes) {
-        while (!bytes.empty()) {
-            const auto count = static_cast<ULONG>(std::min<size_t>(bytes.size(), 1024U * 1024U));
-            checked(BCryptHashData(hash, reinterpret_cast<PUCHAR>(const_cast<std::byte*>(bytes.data())), count, 0));
-            bytes = bytes.subspan(count);
-        }
-    }
-    Digest finish() {
-        Digest digest{};
-        checked(BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0));
-        return digest;
-    }
-};
+using StreamHash = detail::Sha256Stream;
 
 FileIdentity identity_of(HANDLE file) {
     BY_HANDLE_FILE_INFORMATION info{};

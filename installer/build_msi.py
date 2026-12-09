@@ -43,33 +43,48 @@ def local_output(path):
 
 
 def imports(path):
-    """Inspect PE imports without loading any executable or vendor DLL."""
-    data = path.read_bytes()
-    pe = struct.unpack_from("<I", data, 0x3c)[0]
-    if data[pe:pe + 4] != b"PE\0\0" or struct.unpack_from("<H", data, pe + 4)[0] != 0x8664:
-        raise ValueError(f"Not an x64 PE: {path.name}")
-    sections, optsize = struct.unpack_from("<H", data, pe + 6)[0], struct.unpack_from("<H", data, pe + 20)[0]
-    optional = pe + 24
-    if struct.unpack_from("<H", data, optional)[0] != 0x20b:
-        raise ValueError("Only PE32+ payloads are supported.")
-    table = optional + optsize
-    mappings = [struct.unpack_from("<IIII", data, table + 40 * i + 8) for i in range(sections)]
-    def offset(rva):
-        for virtual, address, rawsize, raw in mappings:
-            if address <= rva < address + max(virtual, rawsize):
-                return raw + rva - address
-        raise ValueError("Invalid PE import mapping.")
-    rva = struct.unpack_from("<I", data, optional + 112 + 8)[0]
-    if not rva:
-        return []
-    start, result = offset(rva), []
-    for index in range(512):
-        descriptor = struct.unpack_from("<5I", data, start + 20 * index)
-        if not any(descriptor):
-            return result
-        name = offset(descriptor[3]); end = data.index(b"\0", name, name + 256)
-        result.append(data[name:end].decode("ascii").lower())
-    raise ValueError("PE import count exceeds the package audit bound.")
+    """Inspect PE imports via bounded reads without loading any executable or vendor DLL."""
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        file_size = stream.tell()
+        def read_at(pos, count):
+            if pos < 0 or pos + count > file_size:
+                raise ValueError(f"PE offset out of range: {path.name}")
+            stream.seek(pos)
+            chunk = stream.read(count)
+            if len(chunk) != count:
+                raise ValueError(f"Truncated PE read: {path.name}")
+            return chunk
+        pe = struct.unpack("<I", read_at(0x3c, 4))[0]
+        header = read_at(pe, 24)
+        if header[:4] != b"PE\0\0" or struct.unpack_from("<H", header, 4)[0] != 0x8664:
+            raise ValueError(f"Not an x64 PE: {path.name}")
+        sections, optsize = struct.unpack_from("<H", header, 6)[0], struct.unpack_from("<H", header, 20)[0]
+        optional = pe + 24
+        opt = read_at(optional, optsize)
+        if struct.unpack_from("<H", opt, 0)[0] != 0x20b:
+            raise ValueError("Only PE32+ payloads are supported.")
+        sec_bytes = read_at(optional + optsize, 40 * sections)
+        mappings = [struct.unpack_from("<IIII", sec_bytes, 40 * i + 8) for i in range(sections)]
+        def offset(rva):
+            for virtual, address, rawsize, raw in mappings:
+                if address <= rva < address + max(virtual, rawsize):
+                    return raw + rva - address
+            raise ValueError("Invalid PE import mapping.")
+        rva = struct.unpack_from("<I", opt, 112 + 8)[0]
+        if not rva:
+            return []
+        start, result = offset(rva), []
+        for index in range(512):
+            descriptor = struct.unpack("<5I", read_at(start + 20 * index, 20))
+            if not any(descriptor):
+                return result
+            name_off = offset(descriptor[3])
+            stream.seek(name_off)
+            raw_name = stream.read(256)
+            end = raw_name.index(b"\0")
+            result.append(raw_name[:end].decode("ascii").lower())
+        raise ValueError("PE import count exceeds the package audit bound.")
 
 
 class ArticleText(HTMLParser):

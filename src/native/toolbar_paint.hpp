@@ -68,8 +68,6 @@ struct ToggleParts
     int state_width{}, track_width{}, track_height{}, padding{}, gap{};
 };
 [[nodiscard]] ToggleParts toggle_parts(HDC dc, const ToolbarStyle &style);
-[[nodiscard]] int toggle_width(HDC dc, const ToolbarStyle &style, const std::wstring &label);
-[[nodiscard]] int toggle_height(HDC dc, const ToolbarStyle &style, const std::wstring &label, int width);
 [[nodiscard]] int button_width(HDC dc, const ToolbarStyle &style, const std::wstring &label, bool icon);
 [[nodiscard]] int button_height(HDC dc, const ToolbarStyle &style, const std::wstring &label, int width, bool icon);
 

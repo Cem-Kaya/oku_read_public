@@ -146,7 +146,6 @@ public:
     [[nodiscard]] bool recognizer_bf16() const noexcept;
     [[nodiscard]] size_t replay_reservation_bytes() const noexcept;
     void disable_replay_before_inference();
-    unsigned accelerator_count() const noexcept;
     std::array<size_t,4> model_memory_bytes() const noexcept;
     // The request-scoped clock request (decision 0023) belongs to a CUDA device
     // and lasts for the process, so it survives the release of the models.
@@ -165,7 +164,6 @@ public:
     // including request_wake, first waits for that creation to finish.
     void create_spare_contexts() noexcept;
     [[nodiscard]] ClockRequestState test_clock_request() const noexcept;
-    [[nodiscard]] static ClockRequestState test_device_clock_request(int device) noexcept;
     void test_request_warmup(const Cancel& stop={});
     double test_request_warmup_ms() const;
     void test_coarse_evidence(gpu::Image image,const OcrResult& baseline,std::span<const unsigned> accepted);

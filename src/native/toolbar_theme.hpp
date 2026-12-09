@@ -56,9 +56,4 @@ struct ContrastColors
     };
     return 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
 }
-[[nodiscard]] inline double contrast_ratio(Rgb a, Rgb b)
-{
-    const auto x = luminance(a), y = luminance(b);
-    return (std::max(x, y) + 0.05) / (std::min(x, y) + 0.05);
-}
 } // namespace okuread::native_ui

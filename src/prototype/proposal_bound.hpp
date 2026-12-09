@@ -45,9 +45,6 @@ inline ScaleRoute route_scale_group(ProposalBoundRect core,int lowest,unsigned s
 inline constexpr float atlas_to_source(float atlas_coordinate,int atlas_origin,int source_origin,int scale) {
     return (atlas_coordinate-atlas_origin)/scale+source_origin;
 }
-inline constexpr float source_to_atlas(float source_coordinate,int atlas_origin,int source_origin,int scale) {
-    return (source_coordinate-source_origin)*scale+atlas_origin;
-}
 struct ProposalBoundTile { ProposalBoundRect scaled; int padded_w,padded_h; };
 // A lower bound only: adding proposals can merge/expand these components,
 // but cannot shrink an oversized component or unselect a tile it covers.

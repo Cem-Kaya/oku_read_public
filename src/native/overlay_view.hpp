@@ -20,7 +20,6 @@
 #include "refresh_stream.hpp"
 #include "native_workflow.hpp"
 #include "isolated_desktop.hpp"
-#include "private_window_checks.hpp"
 #include <dwmapi.h>
 #include <windows.h>
 #include <commctrl.h>
@@ -198,7 +197,6 @@ struct Application
             SetPropW(root, L"OkuRead.Latency.Generation", GetPropW(root, L"OkuReadLines.Generation"));
         }
     }
-    bool own_process(DWORD process) const { return process == GetCurrentProcessId() || (hooks.owns && hooks.owns(process)); }
     static AutoRefreshPolicy::Time steady_now() { return AutoRefreshPolicy::Clock::now(); }
 
     // Toolbar, status, hints, theme, settings, preparation (overlay_toolbar.cpp)

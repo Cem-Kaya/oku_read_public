@@ -144,9 +144,10 @@ if(OKUREAD_BUILD_TESTS)
   endif()
 
   # Core private-desktop end-to-end app scenarios (pruned from 131 to 14 high-signal journeys).
+  # Scheduled across CTest-allocated private desktops (1 per active journey).
   foreach(scenario snapshot document close_paths hotkey_toggle pause_ready auto_retained auto_stops settings_persist settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225)
     add_test(NAME native_runtime_${scenario} COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/prototype/native_runtime_test.py" --directory "$<TARGET_FILE_DIR:oku_read>" --case ${scenario})
-    set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS headless SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_LOCK okuread_desktop_app)
+    set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS headless SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_GROUPS "desktops:1")
   endforeach()
 
   # Core GPU / worker / offscreen contracts.

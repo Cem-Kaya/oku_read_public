@@ -69,7 +69,6 @@ RoutePolicy detector_route_policy() {
 unsigned retry_batch_policy() {
     if(verified::flag(L"OKUREAD_TEST_RETRY_BATCH1"))return 1;
     if(verified::flag(L"OKUREAD_TEST_RETRY_BATCH4"))return 4;
-    if(verified::flag(L"OKUREAD_TEST_RETRY_BATCH8"))return 8;
     return 8;
 }
 
@@ -564,8 +563,5 @@ void okuread::prototype::Pipeline::request_wake_without_models() noexcept {
     }catch(...){}
 }
 okuread::prototype::ClockRequestState okuread::prototype::Pipeline::test_clock_request() const noexcept {return impl_->clock.state();}
-okuread::prototype::ClockRequestState okuread::prototype::Pipeline::test_device_clock_request(int device) noexcept {try{return device_clocks().of(device).state();}catch(...){return {};}}
-
-unsigned okuread::prototype::Pipeline::accelerator_count() const noexcept{return unsigned(bool(impl_->proposal))+unsigned(bool(impl_->small_recognizer));}
 
 std::array<size_t,4> okuread::prototype::Pipeline::model_memory_bytes() const noexcept {const auto& p=*impl_;return {p.detector.memory_bytes(),p.recognizer.memory_bytes(),p.proposal?p.proposal->memory_bytes():0,p.small_recognizer?p.small_recognizer->memory_bytes():0};}

@@ -7,6 +7,7 @@ param(
     [string]$TestFilter,
     [string]$PythonExecutable,
     [string]$QualifiedEvidence,
+    [ValidateRange(1,8)][int]$Desktops=4,
     [switch]$DesktopReserved,
     [switch]$AllowScreenshots,
     [switch]$Diagnostics
@@ -115,7 +116,7 @@ exit /b %errorlevel%
     # Whole-selection hang guard; measured/projected runtime is recorded in
     # docs/reviews/2026-11-12-release-phase4.md. Per-case CTest bounds are unchanged.
     $wholeRunTimeoutMs=3600000
-    $start.FileName=Join-Path $build 'oku_read_desktop_host.exe';$start.Arguments=('"{0}" {1} methods "{2}"' -f $run,$wholeRunTimeoutMs,$selection)
+    $start.FileName=Join-Path $build 'oku_read_desktop_host.exe';$start.Arguments=('"{0}" {1} methods "{2}" {3}' -f $run,$wholeRunTimeoutMs,$selection,$Desktops)
     $start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.RedirectStandardOutput=$true;$start.RedirectStandardError=$true
     $toolsVersion=(Get-Content -LiteralPath (Join-Path $vs 'VC\Auxiliary\Build\Microsoft.VCToolsVersion.default.txt') -Raw).Trim()
     $compilerBin=Join-Path $vs ('VC\Tools\MSVC\'+$toolsVersion+'\bin\Hostx64\x64')
@@ -133,7 +134,8 @@ exit /b %errorlevel%
     if(Test-Path -LiteralPath (Join-Path $build 'Testing\Temporary\LastTest.log')){Copy-Item -LiteralPath (Join-Path $build 'Testing\Temporary\LastTest.log') -Destination (Join-Path $run 'test-details.log')}
     $output.Result.TrimEnd() | Write-Host
     $events=@(Get-Content -LiteralPath (Join-Path $run 'host.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
-    $created=$events | Where-Object event -eq 'desktop_created' | Select-Object -First 1
+    $created=@($events | Where-Object event -eq 'desktop_created')
+    $allCreatedIsolated=($created.Count -eq $Desktops) -and (@($created | Where-Object { -not $_.isolated -or $_.private_receives_input }).Count -eq 0)
     $ended=$events | Where-Object event -eq 'host_result' | Select-Object -Last 1
     $junitPath=Join-Path $run 'ctest-results.xml'
     if(-not (Test-Path -LiteralPath $junitPath -PathType Leaf)) { throw 'Structured CTest JUnit report is missing.' }
@@ -149,7 +151,7 @@ exit /b %errorlevel%
     $inventoryMatches=($executedTests.Count -eq $expectedNames.Count) -and (@(Compare-Object $expectedNames $executedTests).Count -eq 0)
     $qtOracleIncluded=$executedTests -contains 'native_snapshot_decoder_differential'
     $releaseOracleOk=(-not ($Preset -eq 'msvc-prototype' -and -not $TestFilter)) -or $qtOracleIncluded
-    $qualified=$process.ExitCode -eq 0 -and $created.isolated -and -not $created.private_receives_input -and $ended.passed -and -not $ended.host_desktop_leaks -and -not $ended.residual_processes -and -not $ended.private_windows_after_exit -and $ended.desktop_destroyed -and $failedCount -eq 0 -and $skippedCount -eq 0 -and $inventoryMatches -and $releaseOracleOk
+    $qualified=$process.ExitCode -eq 0 -and $allCreatedIsolated -and $ended.passed -and -not $ended.host_desktop_leaks -and -not $ended.residual_processes -and -not $ended.private_windows_after_exit -and $ended.desktop_closed -and $ended.desktop_destroyed -and $failedCount -eq 0 -and $skippedCount -eq 0 -and $inventoryMatches -and $releaseOracleOk
     if(-not $qualified) { throw "Native qualification failed: exit=$($process.ExitCode) passed=$passedCount failed=$failedCount skipped=$skippedCount inventory_match=$inventoryMatches qt_oracle=$qtOracleIncluded" }
     Assert-Identity $sources (Source-Identity);Assert-Identity $binaries (Binary-Identity)
     $code=0

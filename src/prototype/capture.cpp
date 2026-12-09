@@ -274,7 +274,6 @@ void Capture::prepare_targets(const std::vector<Monitor>& monitors) {
     for(const auto& monitor:monitors)(void)impl_->target(monitor,impl_->device(monitor));
 }
 void Capture::release_targets() noexcept { impl_->targets.clear(); }
-std::size_t Capture::target_count() const noexcept { return impl_->targets.size(); }
 void Capture::release_owned_buffers() {
     for(const auto& [id,device]:impl_->devices) {
         (void)id;if(device.owned && !device.owned->available())throw std::logic_error("Cannot release an owned buffer with an unread copy or active reader.");

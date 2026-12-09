@@ -36,7 +36,6 @@ public:
     // closure or capture failure, and by release_targets().
     void prepare_targets(const std::vector<Monitor>& monitors);
     void release_targets() noexcept;
-    [[nodiscard]] std::size_t target_count() const noexcept;
     [[nodiscard]] std::uint64_t retained_image_bytes(int cuda_device) const noexcept;
 private:struct Impl;std::unique_ptr<Impl> impl_;
 };

@@ -13,8 +13,10 @@ add_library(oku_read_raster STATIC
 target_include_directories(oku_read_raster PUBLIC src/raster src/reading)
 target_link_libraries(oku_read_raster PUBLIC oku_read_core gdi32 user32)
 
-add_library(oku_read_overlay_surface STATIC src/native/overlay_surface.cpp)
-target_include_directories(oku_read_overlay_surface PUBLIC src/native)
+add_library(oku_read_overlay_surface STATIC
+  src/native/overlay_surface.cpp
+  src/native/block_visual.cpp)
+target_include_directories(oku_read_overlay_surface PUBLIC src/native src/reading)
 target_link_libraries(oku_read_overlay_surface PUBLIC oku_read_raster comctl32)
 
 add_library(oku_read_ui_paint STATIC src/native/toolbar_paint.cpp)
@@ -41,6 +43,15 @@ add_executable(oku_read WIN32
 okuread_app_resources(oku_read)
 target_include_directories(oku_read PRIVATE src/native src/prototype src/reading)
 target_link_libraries(oku_read PRIVATE oku_read_core oku_read_overlay_surface oku_read_ui_paint ole32 oleaut32 oleacc uiautomationcore windowsapp gdi32 comctl32 dwmapi shell32 wtsapi32 advapi32)
+if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  # native_app_main.cpp defines COM GUIDs via <initguid.h>; keep it outside the PCH.
+  set_source_files_properties(tools/prototype/native_app_main.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  target_precompile_headers(oku_read PRIVATE
+    <windows.h> <commctrl.h> <dwmapi.h> <ole2.h> <oleacc.h> <UIAutomation.h> <winrt/base.h>
+    <algorithm> <array> <atomic> <chrono> <cmath> <cstdint> <cstdio>
+    <filesystem> <functional> <memory> <mutex> <optional> <source_location>
+    <span> <stdexcept> <string> <string_view> <thread> <vector>)
+endif()
 
 add_executable(oku_read_document WIN32 tools/prototype/native_document_main.cpp tools/prototype/runtime.manifest)
 okuread_app_resources(oku_read_document)

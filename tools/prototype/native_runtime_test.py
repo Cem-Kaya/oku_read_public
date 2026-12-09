@@ -978,7 +978,10 @@ def run(directory: Path, case: str) -> int:
     try:
         h.source = h.user.CreateWindowExW(0, 'STATIC', '', 0, 0, 0, 1, 1, None, None, None, None)
         assert h.source
-        fixture = 'retained' if case == 'auto_retained' else 'preparation' if case.startswith('preparation_') else 'protocol'
+        fixture = ('retained' if case == 'auto_retained'
+                   else 'preparation_stall' if case == 'preparation_cancel'
+                   else 'preparation' if case.startswith('preparation_')
+                   else 'protocol')
         h.oracle = h.expected(fixture) if fixture in ('protocol', 'retained') else None
         h.command = [str(directory / 'oku_read.exe'), '--private-app', '--private-worker', fixture]
         if case == 'reflow_225':
@@ -1052,6 +1055,9 @@ def run(directory: Path, case: str) -> int:
 
 
 if __name__ == '__main__':
+    relaunch_code = ipc.ensure_assigned_desktop([sys.executable, '-B', *sys.argv])
+    if relaunch_code is not None:
+        raise SystemExit(relaunch_code)
     p = argparse.ArgumentParser()
     p.add_argument('--directory', type=Path, required=True)
     p.add_argument('--case', required=True, choices=tuple(CASES))

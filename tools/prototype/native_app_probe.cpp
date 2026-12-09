@@ -561,9 +561,11 @@ int wmain(int argc,wchar_t** argv){
             for(unsigned step=0;step<32 && !reached;++step){walk=GetNextDlgTabItem(popup,walk,FALSE);reached=walk==control;}
             require(reached,"Tab does not reach the Settings option.");
             winrt::check_hresult(option->SetFocus());
-            // UI Automation sets focus through the owner's thread: wait for it to land.
+            // UI Automation sets focus through the owner's thread: wait for it to land,
+            // retrying SetFocus if a concurrent desktop burst dropped the initial async request.
             GUITHREADINFO info{sizeof(info)};bool focused{};
             for(unsigned attempt=0;attempt<200 && !focused;++attempt){
+                if(attempt && attempt%50==0)winrt::check_hresult(option->SetFocus());
                 info={sizeof(info)};
                 focused=GetGUIThreadInfo(GetWindowThreadProcessId(popup,nullptr),&info)!=FALSE && info.hwndFocus==control;
                 if(!focused)Sleep(10);

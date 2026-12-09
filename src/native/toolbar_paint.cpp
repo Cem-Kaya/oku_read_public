@@ -85,17 +85,6 @@ ToggleParts toggle_parts(HDC dc, const ToolbarStyle &style)
     parts.gap = style.scale(8);
     return parts;
 }
-int toggle_width(HDC dc, const ToolbarStyle &style, const std::wstring &label)
-{
-    const auto parts = toggle_parts(dc, style);
-    return text_extent(dc, label).cx + parts.state_width + parts.track_width + 2 * parts.padding + 2 * parts.gap;
-}
-int toggle_height(HDC dc, const ToolbarStyle &style, const std::wstring &label, int width)
-{
-    const auto parts = toggle_parts(dc, style);
-    const auto text = width - parts.state_width - parts.track_width - 2 * parts.padding - 2 * parts.gap;
-    return std::max<int>(style.scale(44), text_extent(dc, label, std::max(text, 1)).cy + style.scale(12));
-}
 int button_width(HDC dc, const ToolbarStyle &style, const std::wstring &label, bool icon)
 {
     auto width = text_extent(dc, label).cx + 2 * style.scale(14);
