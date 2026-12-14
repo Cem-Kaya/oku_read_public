@@ -7,6 +7,7 @@
 #include "engine.hpp"
 #include "isolated_desktop.hpp"
 #include "native_precision.hpp"
+#include "compact_medium.hpp"
 #include "plan_bytes.hpp"
 #include "read_failure.hpp"
 #include <okuread/ocr/artifacts.hpp>
@@ -45,6 +46,7 @@ struct ModelSpec {
     std::string_view config_hash;
     std::string_view dict_hash;
     unsigned classes;
+    bool compact{};
     bool is_detection() const noexcept { return kind==ModelKind::detector; }
     bool is_medium() const noexcept { return std::string_view(tier)=="medium"; }
     bool is_tiny() const noexcept { return std::string_view(tier)=="tiny"; }
@@ -55,6 +57,12 @@ constexpr ModelSpec kDetTiny{ModelKind::detector,"tiny","193bab7a04fca699a6c82e6
 constexpr ModelSpec kRecMedium{ModelKind::recognizer,"medium","9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba","991b700facf5b50a7de193468207d5f4255b538dde0d312ae3b7c7a9b6873129",dictionary_hash,18710};
 constexpr ModelSpec kRecSmall{ModelKind::recognizer,"small","5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634","ab078671bb49f06228eadccd34f1bb501e157f7a047095ffb943ba81512c77d1",dictionary_hash,18710};
 constexpr ModelSpec kRecTiny{ModelKind::recognizer,"tiny","9ef676d6ed3c88256a2d92c640c44f25b0c40947e111b14b8be8f594091563e6","66170210bad538e83fff3c4a3867e547d6bf20b50d64b20347c4b913f3034ea1",tiny_dictionary_hash,6906};
+
+constexpr ModelSpec kCompactMedium=[] {
+    auto spec=kRecMedium;
+    spec.compact=true;
+    return spec;
+}();
 
 const ModelSpec& default_detector_spec() {
     static const ModelSpec* selected=[] {
@@ -82,10 +90,26 @@ const ModelSpec& default_recognizer_spec() {
     }();
     return *selected;
 }
-const ModelSpec& resolve_model_spec(bool detection,bool proposal_tiny,bool recognizer_small) {
+const ModelSpec& resolve_model_spec(bool detection,bool proposal_tiny,bool recognizer_small,EngineProfile profile) {
+    if(profile==EngineProfile::compact_retry) {
+        if(detection || proposal_tiny || recognizer_small || &default_recognizer_spec()!=&kRecMedium || bucket_experiment())
+            throw std::invalid_argument("Compact retries require the pinned Medium recognizer.");
+        return kCompactMedium;
+    }
     if(detection)return proposal_tiny?kDetTiny:default_detector_spec();
     return recognizer_small?kRecSmall:default_recognizer_spec();
 }
+// The builder and the cached-plan validator use the same shape contract.
+nvinfer1::Dims4 input_profile(const ModelSpec& spec,nvinfer1::OptProfileSelector selector) {
+    using nvinfer1::OptProfileSelector;
+    const bool minimum=selector==OptProfileSelector::kMIN;
+    const bool optimum=selector==OptProfileSelector::kOPT;
+    if(spec.is_detection())return {1,3,minimum?32:optimum?544:960,minimum?32:960};
+    if(spec.compact)return {compact_retries::batch,3,48,compact_retries::input_width};
+    if(bucket_experiment())return {minimum?1:32,3,48,minimum?256:optimum?512:1024};
+    return {minimum?1:8,3,48,1024};
+}
+
 ResidentAssets& model_bytes(){static ResidentAssets cache;return cache;}
 
 std::vector<std::byte> pinned_snapshot(const std::filesystem::path& path,std::string_view digest,std::uint64_t limit) {
@@ -210,12 +234,13 @@ nvinfer1::ITimingCache* timing_cache(Libraries& lib,int device) {
     return owner->cache;
 }
 std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::byte> model,const ModelSpec& spec,bool bf16,
-    int device,cudaStream_t stream,const Cancel& stop) {
+    int device,cudaStream_t stream,const Cancel& stop,EnginePrecision precision=EnginePrecision::preferred) {
     using namespace nvinfer1;
     std::lock_guard serial(build_mutex);
     const bool detection=spec.is_detection();
     lib.prepare_builder(device);logger.clear();
     ProgressMonitor progress(stop);native_precision::Weights weights;
+    compact_retries::PaddingWeights padding;
     std::unique_ptr<IBuilder> builder(static_cast<IBuilder*>(lib.builder(&logger,NV_TENSORRT_VERSION)));
     if(!builder)throw std::runtime_error("TensorRT builder could not start.");
     // CPU-side graph analysis and kernel compilation only; GPU timing is unchanged.
@@ -225,6 +250,7 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!network)throw std::runtime_error("TensorRT graph could not be created.");
     std::unique_ptr<nvonnxparser::IParser> parser(static_cast<nvonnxparser::IParser*>(lib.parse(network.get(),&logger,NV_ONNX_PARSER_VERSION)));
     if(!parser || !parser->parse(model.data(),model.size()))throw std::runtime_error("The pinned OCR graph could not be parsed.");
+    if(spec.compact)padding.apply(*network);
     if(bf16) {
         try { (void)native_precision::Apply(*network,weights,stop); }
         catch(const std::runtime_error& error) {
@@ -238,15 +264,22 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(network->getNbInputs()!=1 || network->getNbOutputs()!=1)throw std::runtime_error("Pinned OCR graph I/O count changed.");
     std::unique_ptr<IBuilderConfig> config(builder->createBuilderConfig());
     if(!config)throw std::runtime_error("TensorRT preparation configuration is unavailable.");
+    // FLOAT I/O alone does not distinguish the two diagnostic recipes.
+    if(precision!=EnginePrecision::preferred) {
+        const bool tf32=precision==EnginePrecision::diagnostic_tf32;
+        if(tf32)config->setFlag(BuilderFlag::kTF32);
+        else config->clearFlag(BuilderFlag::kTF32);
+        if(config->getFlag(BuilderFlag::kTF32)!=tf32)throw std::runtime_error("Diagnostic TF32 flag mismatch.");
+    }
     config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && spec.is_medium()?1024ULL:256ULL)*1024*1024);
     config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(2);config->setProfileStream(stream);
     // Strict device verification. A refused cache only loses the reuse.
     if(build_tuning.timing_cache)if(auto* cache=timing_cache(lib,device))(void)config->setTimingCache(*cache,false);
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
     const auto* name=network->getInput(0)->getName();
-    const Dims4 minimum(1,3,detection?32:48,detection?32:(bucket_experiment()?256:1024));
-    const Dims4 optimum(detection?1:(bucket_experiment()?32:8),3,detection?544:48,detection?960:(bucket_experiment()?512:1024));
-    const Dims4 maximum(detection?1:(bucket_experiment()?32:8),3,detection?960:48,detection?960:1024);
+    const auto minimum=input_profile(spec,OptProfileSelector::kMIN);
+    const auto optimum=input_profile(spec,OptProfileSelector::kOPT);
+    const auto maximum=input_profile(spec,OptProfileSelector::kMAX);
     if(!profile->setDimensions(name,OptProfileSelector::kMIN,minimum) || !profile->setDimensions(name,OptProfileSelector::kOPT,optimum) ||
         !profile->setDimensions(name,OptProfileSelector::kMAX,maximum) || config->addOptimizationProfile(profile)<0)
         throw std::runtime_error("Pinned OCR input profile is unsupported.");
@@ -261,17 +294,35 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!plan->size() || plan->size()>plan_limit-envelope_size)throw std::runtime_error("Prepared OCR plan exceeds its bound.");
     const auto* bytes=static_cast<const std::byte*>(plan->data());return {bytes,bytes+plan->size()};
 }
+constexpr unsigned strict_fp32_receipt=3,tf32_receipt=4;
+unsigned float_receipt(EnginePrecision precision,int major) {
+    if(precision==EnginePrecision::diagnostic_fp32)return strict_fp32_receipt;
+    if(precision==EnginePrecision::diagnostic_tf32)return tf32_receipt;
+    return major>=8?1U:2U;
+}
 Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelSpec& spec,bool bf16,unsigned refusal) {
     const auto* uuid=reinterpret_cast<const unsigned char*>(&properties.uuid);
     std::string identity;constexpr char hex[]="0123456789abcdef";
     for(size_t i=0;i<sizeof(properties.uuid);++i) { identity+=hex[uuid[i]>>4];identity+=hex[uuid[i]&15]; }
     int runtime{};check(cudaRuntimeGetVersion(&runtime),"recipe_cuda_version");
     const bool detection=spec.is_detection();
+    const std::string profile=spec.compact
+        ?std::format("compact-medium-v2-N{}-C3-H48-W{}-valid{}-readout{}-gates{}-attention{}",
+                     compact_retries::batch,compact_retries::input_width,
+                     compact_retries::valid_limit,compact_retries::readout_width,
+                     hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::ChannelGate::indices()}))),
+                     hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::Attention::indices()}))))
+        :detection?"N1-C3-HW32..960-opt544x960"
+        :!bucket_experiment()?"N1..8-C3-H48-W1024"
+        :spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512";
     return digest_text(std::format("okuread-prototype-engine-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}.{}\n{}\n{}\n{}\n{}",
         spec.model_hash,spec.config_hash,spec.dict_hash,
         lib.version,lib.inference_digest,identity,runtime,properties.major,properties.minor,bf16?"FP16":"FP32",refusal,
-        detection?"N1-C3-HW32..960-opt544x960":(bucket_experiment()?(spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512"):"N1..8-C3-H48-W1024"),
-        bf16?"opt2-workspace256MiB-aux0-native-fp16-graph-v1":"opt2-workspace256MiB-aux0-native-bf16-conv-matmul-v1"));
+        profile,
+        bf16?"opt2-workspace256MiB-aux0-native-fp16-graph-v1":
+        refusal==strict_fp32_receipt?"opt2-workspace256MiB-aux0-diagnostic-fp32-no-tf32-v1":
+        refusal==tf32_receipt?"opt2-workspace256MiB-aux0-diagnostic-fp32-allow-tf32-v1":
+        "opt2-workspace256MiB-aux0-native-bf16-conv-matmul-v1"));
 }
 // payload: sha256(plan), already computed for the engine's plan digest.
 std::vector<std::byte> envelope(std::span<const std::byte> plan,const Digest& payload,const Digest& key,const Digest& source,unsigned refusal) {
@@ -351,9 +402,9 @@ VerifiedModel verify_model(const std::filesystem::path& modelRoot,const Cancel& 
 }
 // The cached FP16 plan, else the cached FP32 plan with its refusal receipt.
 PlanBytes lookup_plan(const std::filesystem::path& data,const Libraries& lib,const cudaDeviceProp& properties,const ModelSpec& spec,
-    bool diagnostic,bool repair,const Digest& source,std::string& sha,bool& bf16) {
-    const unsigned refusal=diagnostic?3U:properties.major>=8?1U:2U;PlanBytes plan;
-    if(!diagnostic && properties.major>=8) {
+    EnginePrecision precision,bool repair,const Digest& source,std::string& sha,bool& bf16) {
+    const unsigned refusal=float_receipt(precision,properties.major);PlanBytes plan;
+    if(precision==EnginePrecision::preferred && properties.major>=8) {
         const auto key=recipe(lib,properties,spec,true,0);
         if(auto bytes=cached(plan_root(data,spec),key,source,0,repair,&sha)) { plan=std::move(*bytes);bf16=true; }
     }
@@ -494,6 +545,7 @@ struct Engine::Impl {
     std::string input_name,output_name,plan_sha;
     const ModelSpec* spec{};
     bool detection{},bf16{};
+    PlanPrecision plan_precision{PlanPrecision::absent};
     static constexpr size_t replay_charge=64ULL*1024*1024;
     bool replay{},blocked{},warmed{},bound{},fail_bind{};
     cudaStream_t stream{};cudaGraph_t graph{};cudaGraphExec_t executable{};size_t graph_bytes{};
@@ -664,10 +716,8 @@ struct Engine::Impl {
         if(input_name.empty() || output_name.empty())throw std::runtime_error("OCR engine directions are invalid.");
         for(const auto selector:{OptProfileSelector::kMIN,OptProfileSelector::kOPT,OptProfileSelector::kMAX}) {
             const auto shape=engine->getProfileShape(input_name.c_str(),0,selector);
-            const int n=detection || selector==OptProfileSelector::kMIN?1:(bucket_experiment()?32:8);
-            const int h=detection?(selector==OptProfileSelector::kMIN?32:selector==OptProfileSelector::kOPT?544:960):48;
-            const int w=detection?(selector==OptProfileSelector::kMIN?32:960):(bucket_experiment()?(selector==OptProfileSelector::kMIN?256:selector==OptProfileSelector::kOPT?512:1024):1024);
-            if(shape.nbDims!=4 || shape.d[0]!=n || shape.d[1]!=3 || shape.d[2]!=h || shape.d[3]!=w)
+            const auto expected=input_profile(*spec,selector);
+            if(shape.nbDims!=4 || !std::equal(expected.d,expected.d+4,shape.d))
                 throw std::runtime_error("Prepared OCR engine profile mismatch.");
         }
         const auto required=engine->getDeviceMemorySizeV2();
@@ -683,7 +733,7 @@ struct Engine::Impl {
     }
 };
 struct EngineFiles::State {
-    struct Plan {PlanBytes bytes;std::string sha;bool bf16{};};
+    struct Plan {PlanBytes bytes;std::string sha;bool bf16{};EnginePrecision precision{};};
     std::filesystem::path data;const ModelSpec* spec{};int device{-1};
     std::future<VerifiedModel> assets;
     // nullopt: no usable cached plan was found; the Engine repeats the lookup.
@@ -698,24 +748,25 @@ static std::future<VerifiedModel> start_model_verification(const std::filesystem
         return {};
     }
 }
-EngineFiles::EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny,bool recognizer_small):
+EngineFiles::EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny,bool recognizer_small,EngineProfile profile):
     state_(std::make_unique<State>()) {
-    auto& s=*state_;s.data=data;s.spec=&resolve_model_spec(detection,proposal_tiny,recognizer_small);
+    auto& s=*state_;s.data=data;s.spec=&resolve_model_spec(detection,proposal_tiny,recognizer_small,profile);
     s.assets=start_model_verification(model_root(data,*s.spec),cancel);
 }
 EngineFiles::~EngineFiles()=default;
-void EngineFiles::prefetch_plan(int device) {
+void EngineFiles::prefetch_plan(int device,EnginePrecision precision) {
     auto& s=*state_;if(!s.assets.valid() || s.plan.valid())return;
     // Runtime loading stays on the constructing thread, as in Engine. Any
     // failure leaves the plan to the Engine, which reports it as before.
     try {
         cudaDeviceProp properties{};if(cudaGetDeviceProperties(&properties,device)!=cudaSuccess)return;
         const auto& lib=libraries(s.data);s.device=device;
-        s.plan=std::async(std::launch::async,[&lib,properties,data=s.data,spec=s.spec]()->std::optional<State::Plan> {
+        s.plan=std::async(std::launch::async,[&lib,properties,data=s.data,spec=s.spec,precision]()->std::optional<State::Plan> {
             try {
                 State::Plan result;
                 const auto source=parse_digest(std::string(spec->model_hash));
-                result.bytes=lookup_plan(data,lib,properties,*spec,false,false,source,result.sha,result.bf16);
+                result.precision=precision;
+                result.bytes=lookup_plan(data,lib,properties,*spec,precision,false,source,result.sha,result.bf16);
                 if(result.bytes.empty())return std::nullopt;
                 return result;
             } catch(...) { return std::nullopt; }
@@ -723,9 +774,9 @@ void EngineFiles::prefetch_plan(int device) {
     } catch(...) { }
 }
 Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaStream_t stream,
-    bool allowPreparation,const Cancel& cancel,const Progress& progress,EnginePrecision precision,EngineLoadTiming* timing,bool prepare_missing,const EnginePreparation& preparation,bool proposal_tiny,bool recognizer_small,EngineWorkspace* workspace,EngineOutputScratch* shared_output,EngineFiles* files) {
+    bool allowPreparation,const Cancel& cancel,const Progress& progress,EnginePrecision precision,EngineLoadTiming* timing,bool prepare_missing,const EnginePreparation& preparation,bool proposal_tiny,bool recognizer_small,EngineWorkspace* workspace,EngineOutputScratch* shared_output,EngineFiles* files,EngineProfile profile) {
 
-    const auto& spec=resolve_model_spec(detection,proposal_tiny,recognizer_small);
+    const auto& spec=resolve_model_spec(detection,proposal_tiny,recognizer_small,profile);
     if(files && (files->state_->data!=data || files->state_->spec!=&spec))
         throw std::logic_error("Prefetched OCR files belong to another engine.");
     const auto modelRoot=model_root(data,spec);
@@ -747,14 +798,16 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"engine_device_properties");
     p.runtime.reset(static_cast<nvinfer1::IRuntime*>(p.lib.runtime(&p.logger,NV_TENSORRT_VERSION)));
     if(!p.runtime)throw std::runtime_error("TensorRT runtime creation failed.");
-    const bool diagnostic=precision==EnginePrecision::diagnostic_fp32;
-    PlanBytes plan;bool needsBuild=false;unsigned refusal=diagnostic?3U:properties.major>=8?1U:2U;
+    const bool diagnostic=precision!=EnginePrecision::preferred;
+    if(precision==EnginePrecision::diagnostic_tf32 && properties.major<8)
+        throw std::runtime_error("TF32 diagnostics require a TF32-capable GPU.");
+    PlanBytes plan;bool needsBuild=false;unsigned refusal=float_receipt(precision,properties.major);
     // A prefetched plan was looked up exactly as below for ordinary inference
     // on this device. Anything else repeats the lookup here.
     auto prefetched=files && files->state_->plan.valid()?files->state_->plan.get():std::nullopt;
-    if(prefetched && !diagnostic && !allowPreparation && files->state_->device==device) {
+    if(prefetched && prefetched->precision==precision && !allowPreparation && files->state_->device==device) {
         plan=std::move(prefetched->bytes);p.plan_sha=std::move(prefetched->sha);p.bf16=prefetched->bf16;
-    } else plan=lookup_plan(data,p.lib,properties,spec,diagnostic,allowPreparation,sourceHash,p.plan_sha,p.bf16);
+    } else plan=lookup_plan(data,p.lib,properties,spec,precision,allowPreparation,sourceHash,p.plan_sha,p.bf16);
     prefetched.reset();
     if(plan.empty()) {
         if(!allowPreparation && !prepare_missing)throw std::runtime_error("OCR models need preparation. Choose Prepare models, then read the screen again.");
@@ -768,7 +821,7 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
             try { plan={build(p.lib,p.logger,model,spec,true,device,stream,cancel)};p.bf16=true;refusal=0; }
             catch(const PrecisionRefused&) { progress("FP16 is unsupported here; preparing the same Medium model in FP32"); }
         }
-        if(plan.empty())plan={build(p.lib,p.logger,model,spec,false,device,stream,cancel)};
+        if(plan.empty())plan={build(p.lib,p.logger,model,spec,false,device,stream,cancel,precision)};
     }
     if(cancel())throw std::runtime_error("Model preparation cancelled.");
     if(needsBuild && preparation)preparation(spec.is_detection(),PreparationPhase::validating);
@@ -778,6 +831,10 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     if(!p.engine)throw std::runtime_error("The prepared OCR engine was refused by this runtime.");
     if(timing)timing->deserialize_ms=elapsed_ms(phase);
     phase=std::chrono::steady_clock::now();p.validate(workspace,properties.textureAlignment);
+    // The historical bf16 field now identifies native_precision's kHALF graph.
+    p.plan_precision=p.bf16?PlanPrecision::native_fp16:
+        refusal==strict_fp32_receipt?PlanPrecision::strict_fp32:
+        refusal==tf32_receipt?PlanPrecision::tf32_allowed:PlanPrecision::fallback_float;
     p.replay=!allowPreparation && !diagnostic && p.bf16 && !replay_test(L"OKUREAD_TEST_GRAPH_DISABLED");
     // Spare contexts only share the user-managed workspace; they add no activation memory.
     p.device=device;p.spare_limit=p.replay && p.activation?spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
@@ -840,7 +897,8 @@ TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
     if(p.detection) {
         if(result.nbDims!=4 || result.d[0]!=1 || result.d[1]!=1 || result.d[2]>960 || result.d[3]>960)
             throw std::runtime_error("Unexpected detector output shape.");
-    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 || result.d[2]!=p.spec->classes)
+    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 || result.d[2]!=p.spec->classes ||
+              (p.spec->compact && result.d[1]!=compact_retries::readout_width/8))
         throw std::runtime_error("Recognizer dictionary or output shape mismatch.");
     auto* input=p.input.reserve(volume(dimensions));
     const auto output_elements=volume(result);
@@ -884,6 +942,9 @@ std::string Engine::test_layer_information() const {
 }
 bool Engine::bf16() const noexcept { return impl_->bf16; }
 const std::string& Engine::plan_digest() const noexcept { return impl_->plan_sha; }
+ModelPlan Engine::model_plan() const {
+    return {impl_->plan_sha,impl_->plan_precision,impl_->stats.plain,impl_->stats.replays};
+}
 size_t Engine::memory_bytes() const noexcept {
     return impl_->activation_charge+impl_->input.bytes()+impl_->output.bytes()+impl_->output_charge;
 }

@@ -1,5 +1,6 @@
 #pragma once
 #include "read_failure.hpp"
+#include "shortcut_keys.hpp"
 #include <okuread/app/session.hpp>
 #include <array>
 #include <optional>
@@ -39,40 +40,14 @@ enum class WorkflowInvalidation
     session_unavailable
 };
 
-struct ShortcutBinding
-{
-    WorkflowCommand command;
-    wchar_t key;
-    const wchar_t *chord;
-};
-// Owner decision 2026-10-31: Ctrl+Alt+G opens a fresh snapshot when closed,
-// or closes/cancels the open overlay. Refresh remains a separate control.
-// Ctrl+Alt+R stays free for Magnifier's lens shortcut.
-inline constexpr std::array<ShortcutBinding, 3> workflow_shortcuts{{
-    {WorkflowCommand::toggle_overlay, L'G', L"Ctrl+Alt+G"},
-    {WorkflowCommand::show_controls, L'O', L"Ctrl+Alt+O"},
-    {WorkflowCommand::show_document, L'T', L"Ctrl+Alt+T"},
-}};
-
-// Extra Shift avoids the Ctrl+Alt shortcuts used by Magnifier, including
-// its lens resize (R) and optional viewport lock (P). Existing G/O/T stay put.
+// Remapping changes the chord, never the command. In particular the overlay
+// toggle still cancels an open read and Refresh is always a separate command.
+inline constexpr std::array workflow_shortcuts{WorkflowCommand::toggle_overlay, WorkflowCommand::show_controls,
+                                               WorkflowCommand::show_document};
 enum class ToolbarCommand { pause, refresh, auto_refresh, click_through, show_text, settings };
-struct ToolbarShortcutBinding
-{
-    ToolbarCommand command;
-    wchar_t key;
-    const wchar_t *chord;
-};
-inline constexpr std::array<ToolbarShortcutBinding, 6> toolbar_shortcuts{{
-    {ToolbarCommand::pause, L'P', L"Ctrl+Alt+Shift+P"},
-    {ToolbarCommand::refresh, L'R', L"Ctrl+Alt+Shift+R"},
-    {ToolbarCommand::auto_refresh, L'A', L"Ctrl+Alt+Shift+A"},
-    {ToolbarCommand::click_through, L'C', L"Ctrl+Alt+Shift+C"},
-    {ToolbarCommand::show_text, L'T', L"Ctrl+Alt+Shift+T"},
-    {ToolbarCommand::settings, L'S', L"Ctrl+Alt+Shift+S"},
-}};
-inline constexpr unsigned shortcut_count = static_cast<unsigned>(workflow_shortcuts.size()+toolbar_shortcuts.size());
-inline constexpr unsigned all_shortcuts_mask = (1U << shortcut_count)-1;
+inline constexpr std::array toolbar_shortcuts{ToolbarCommand::pause, ToolbarCommand::refresh, ToolbarCommand::auto_refresh,
+                                              ToolbarCommand::click_through, ToolbarCommand::show_text, ToolbarCommand::settings};
+static_assert(workflow_shortcuts.size() + toolbar_shortcuts.size() == shortcut_count);
 
 // Stays false until Continuous is implemented. The switch is shown unchecked
 // and disabled, so there is deliberately no command for it.
@@ -136,7 +111,7 @@ enum class HelpFor
     description, // MSAA accDescription.
     help_text    // UI Automation HelpText, beside AcceleratorKey.
 };
-[[nodiscard]] inline std::wstring control_help(const WorkflowLabel &label, const wchar_t *chord, bool registered,
+[[nodiscard]] inline std::wstring control_help(const WorkflowLabel &label, std::wstring_view chord, bool registered,
                                                HelpFor target)
 {
     std::wstring text;
@@ -172,20 +147,15 @@ inline constexpr std::array<ShortcutRow, shortcut_count> shortcut_rows{{
     {workflow_labels::settings.name, 8},
     {workflow_labels::read_document.name, 2},
 }};
-[[nodiscard]] inline const wchar_t *shortcut_chord(unsigned bit)
-{
-    const auto first = static_cast<unsigned>(workflow_shortcuts.size());
-    return bit < first ? workflow_shortcuts.at(bit).chord : toolbar_shortcuts.at(bit - first).chord;
-}
 // One line per shortcut: "Refresh: Ctrl+Alt+Shift+R". A shortcut that Windows
 // refused keeps its line and says so, instead of silently having no key. A
 // comma, not brackets: it is heard as a pause, not as "left paren".
-[[nodiscard]] inline std::wstring shortcut_line(unsigned row, unsigned registered)
+[[nodiscard]] inline std::wstring shortcut_line(unsigned row, unsigned registered, const ShortcutSet &keys = default_shortcuts)
 {
     const auto &item = shortcut_rows.at(row);
     std::wstring text = item.action;
     text += L": ";
-    text += shortcut_chord(item.bit);
+    text += keys.at(item.bit).chord();
     if (!(registered & (1U << item.bit)))
         text += L", unavailable";
     return text;
@@ -201,20 +171,20 @@ inline constexpr std::array<ShortcutRow, shortcut_count> shortcut_rows{{
 // does not claim to know why Windows refused the key.
 [[nodiscard]] inline std::wstring shortcut_note(unsigned registered)
 {
-    return !refused_shortcuts(registered)
-               ? L"These work from any app."
-               : L"These work from any app. Unavailable means OkuRead could not get that key, usually because "
-                 L"another app uses it. The buttons and the tray menu still work.";
+    std::wstring note = L"These work from any app. Choose an action and a key combination, then select Apply shortcut.";
+    if (refused_shortcuts(registered))
+        note += L" Unavailable means OkuRead could not get that key. Choose another key or apply it again to retry.";
+    return note;
 }
 // Help text of the "Keyboard shortcuts" button: a person hears that some are
 // unavailable before opening the list. No count when all of them work.
 [[nodiscard]] inline std::wstring shortcuts_help(unsigned registered)
 {
-    std::wstring text = L"Show or hide the list of keyboard shortcuts.";
+    std::wstring text = L"View, change or reset keyboard shortcuts.";
     if (const auto refused = refused_shortcuts(registered); refused == 1)
-        text += L" 1 of them is unavailable; the list says which.";
+        text += L" One is unavailable. The list says which.";
     else if (refused)
-        text += L" " + std::to_wstring(refused) + L" of them are unavailable; the list says which.";
+        text += L" " + std::to_wstring(refused) + L" are unavailable. The list says which.";
     return text;
 }
 // Read document's own keys, under the list (round 10). They are not registered
@@ -238,16 +208,16 @@ inline constexpr wchar_t document_keys_note[] = L"These work only inside Read do
     return std::wstring(item.action) + L": " + item.key;
 }
 // Minimize hides the strip, so it names only a way back that works now.
-[[nodiscard]] inline std::wstring minimized_line(bool shortcut, bool tray)
+[[nodiscard]] inline std::wstring minimized_line(bool shortcut, bool tray, const ShortcutSet &keys = default_shortcuts)
 {
-    return shortcut ? L"Controls minimized · Ctrl+Alt+O to restore"
+    return shortcut ? L"Controls minimized · " + keys[1].chord() + L" to restore"
            : tray   ? L"Controls minimized · OkuRead tray icon to restore"
                     : L"Controls minimized · start OkuRead again to restore";
 }
-[[nodiscard]] inline std::wstring minimize_help(bool shortcut, bool tray)
+[[nodiscard]] inline std::wstring minimize_help(bool shortcut, bool tray, const ShortcutSet &keys = default_shortcuts)
 {
     return std::wstring(workflow_labels::minimize.help) +
-           (shortcut ? L" Ctrl+Alt+O restores the controls."
+           (shortcut ? L" " + keys[1].chord() + L" restores the controls."
             : tray   ? L" The OkuRead tray icon restores the controls."
                      : L" Starting OkuRead again restores the controls.");
 }
@@ -490,11 +460,10 @@ class NativeWorkflow
         case Closed::user:
             return std::wstring(L"Overlay closed. OkuRead remains in the tray. ") + std::wstring(tail);
         case Closed::display_changed:
-            return std::wstring(L"The display changed, so the snapshot was cleared. Press Refresh or Ctrl+Alt+G to "
-                                L"read again. ") +
+            return std::wstring(L"The display changed, so the snapshot was cleared. Press Refresh to read again. ") +
                    std::wstring(tail);
         default:
-            return std::wstring(L"Ready. Press Refresh or Ctrl+Alt+G. ") + std::wstring(tail);
+            return std::wstring(L"Ready. Press Refresh to read the screen. ") + std::wstring(tail);
         }
     }
     // One short line for the strip; status() keeps the full explanation.
@@ -528,17 +497,18 @@ class NativeWorkflow
     // The notification-area tooltip, which is also the tray icon's accessible
     // name. State first, then the one way back that works right now. Windows
     // keeps at most 127 characters.
-    [[nodiscard]] std::wstring tray_tip(bool toggle_shortcut, bool pause_shortcut, bool auto_on) const
+    [[nodiscard]] std::wstring tray_tip(bool toggle_shortcut, bool pause_shortcut, bool auto_on,
+                                        const ShortcutSet &keys = default_shortcuts) const
     {
         std::wstring tip = L"OkuRead: ";
         const auto now = state();
         if (now == WorkflowState::closed)
         {
             tip += closed_ == Closed::display_changed ? L"Overlay off, the display changed" : L"Overlay off";
-            tip += toggle_shortcut ? L"\nCtrl+Alt+G reads the screen" : L"\nSelect to show the controls";
+            tip += toggle_shortcut ? L"\n" + keys[0].chord() + L" reads the screen" : L"\nSelect to show the controls";
         }
         else if (now == WorkflowState::paused)
-            tip += pause_shortcut ? L"Paused\nCtrl+Alt+Shift+P resumes" : L"Paused\nSelect to show the controls";
+            tip += pause_shortcut ? L"Paused\n" + keys[3].chord() + L" resumes" : L"Paused\nSelect to show the controls";
         else
         {
             tip += brief();
@@ -583,7 +553,11 @@ class NativeWorkflow
         case WorkflowFailure::nvidia_gpu:
             return L" Install or update the NVIDIA driver, then press Refresh.";
         case WorkflowFailure::monitor_gpu:
-            return L" Connect every enabled monitor to the NVIDIA GPU, then press Refresh.";
+            return L" Check the graphics drivers, then press Refresh.";
+        case WorkflowFailure::hybrid_capture:
+            return L" Check both graphics drivers, then press Refresh.";
+        case WorkflowFailure::incomplete_capture:
+            return L" Check Windows capture access. Press Refresh to try again.";
         case WorkflowFailure::gpu_memory:
             return L" Close a GPU-heavy app, then press Refresh.";
         case WorkflowFailure::files:

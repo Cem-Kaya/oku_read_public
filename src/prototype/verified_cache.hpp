@@ -102,7 +102,8 @@ public:
   // No raw pixels travel to the host. Bind dimensions, byte layout, selected
   // leaf indices and original geometry/authority; never bind the whole-image
   // root here, since unrelated changed leaves may safely keep this region.
-  Bytes root;append(root,"OKUREGION1",10);u64(root,width_);u64(root,height_);u64(root,bpp_);
+  Bytes root;root.reserve(58+32*rectangles.size()+40*leaves.size());
+  append(root,"OKUREGION1",10);u64(root,width_);u64(root,height_);u64(root,bpp_);
   u64(root,size_t(width_)*height_*bpp_);u64(root,rectangles.size());
   for(const auto& r:rectangles){u64(root,r.x);u64(root,r.y);u64(root,r.width);u64(root,r.height);}
   u64(root,leaves.size());
@@ -120,6 +121,10 @@ public:
  explicit Cache(size_t count=1024,size_t bytes=16*1024*1024,bool force=false):cap(bytes),count_cap(count),collisions(force){}
  void clear()noexcept{entries.clear();used=0;}
  size_t bytes()const{return used;}size_t size()const{return entries.size();}
+ bool contains(const Digest& key)const{
+  const auto h=hint(key);
+  return std::any_of(entries.begin(),entries.end(),[&](const Entry& e){return e.hint==h && e.key==key;});
+ }
  bool get(const Digest& key,Bytes& out){for(auto it=entries.begin();it!=entries.end();++it)if(it->hint==hint(key)){
   if(it->key!=key){++rejections;continue;}out.assign(it->payload.get(),it->payload.get()+it->bytes);entries.splice(entries.begin(),entries,it);++hits;return true;
  }++misses;return false;}
@@ -140,9 +145,11 @@ struct State {
  Cache source_keys{limit(L"OKUREAD_TEST_SOURCE_ENTRIES",1024),limit(L"OKUREAD_TEST_SOURCE_BYTES",16*1024*1024),flag(L"OKUREAD_TEST_CACHE_COLLISION")};
  Bytes authority;Digest dictionary{};size_t source_bytes{},source_transfers{},det_preprocess_skipped{},rec_preprocess_skipped{};double source_ms{};size_t transfers{},hashed{},det_new{},rec_new{},det_hits{},rec_hits{};double overhead_ms{};
  void clear()noexcept{detector.clear();recognizer.clear();source_keys.clear();authority.clear();token_identity={};source_ready=false;source_identity={};previous_work=0;}
+ static constexpr bool fits_budget(size_t known_gpu_bytes) noexcept {
+  return known_gpu_bytes<(1536ULL-128)*1024*1024;
+ }
  void configure(size_t known_gpu_bytes,bool requested=false){
-  enabled=requested&&!flag(L"OKUREAD_TEST_CACHE_BUDGET_REFUSE")&&
-   known_gpu_bytes+128ULL*1024*1024<1536ULL*1024*1024;
+  enabled=requested&&!flag(L"OKUREAD_TEST_CACHE_BUDGET_REFUSE")&&fits_budget(known_gpu_bytes);
   if(testing || owner_latency_run()){wchar_t v[8]{};if(GetEnvironmentVariableW(L"OKUREAD_TEST_VERIFIED_CACHE",v,8)==1 && v[0]==L'0')enabled=false;}
   if(enabled)enabled=hasher.prepare();
   if(enabled)image_hasher.prepare();

@@ -95,6 +95,16 @@ int main() {
         check(!bounded_reading_geometry({110,95,95,110,195,210,210,195},100,100),"A polygon-disjoint corner has no guessed anchor despite AABB overlap");
         const auto diagonal=bounded_reading_geometry({90,95,95,90,115,110,110,115},100,100);
         check(diagonal && diagonal->approximate && diagonal->quad[0]>=90 && diagonal->quad[2]<=100,"A genuinely intersecting diagonal keeps bounded reading");
+        // An oblique intersection used to land at -5.55e-17. The worker must
+        // send an exact boundary without relaxing the decoder's input checks.
+        const std::array<float,8> crossing{401.4888F,-.490410417F,460.944F,.465219319F,
+                                           457.972015F,185.368439F,398.516846F,184.412811F};
+        const auto top_edge=bounded_reading_geometry(crossing,832,236);
+        check(top_edge && top_edge->approximate && top_edge->quad[1]==0 && top_edge->quad[3]==0,"Exact top edge after clipping");
+        auto transposed=crossing;
+        for(unsigned i=0;i<8;i+=2)std::swap(transposed[i],transposed[i+1]);
+        const auto left_edge=bounded_reading_geometry(transposed,236,832);
+        check(left_edge && left_edge->approximate && left_edge->quad[0]==0 && left_edge->quad[6]==0,"Exact left edge after clipping");
         struct ProducerWord {
             okuread::LetterBands letters;
             std::string text{"Complete"};std::array<float,8> quad{-4,-18,250,-18,250,80,-4,80};float confidence{.99F},curve_error{};
@@ -159,6 +169,15 @@ int main() {
             check(word.can_draw() && !word.has_quad && word.approximate,"An unfitted literal gets flat drawing without source-fit authority");
         check(!snapshot.pages[0].words[0].geometry_valid && !snapshot.pages[0].words[0].ink_fitted,"Approximate export leaves raw OCR authority unchanged");
         const auto encoded=encode_app_stdout(snapshot);check(encoded.code==0,"Approximate source keeps complete OAN1 output");
+        // Origins include uncertain words that never enter the overlap scan.
+        auto uncertain=first;uncertain.confidence=.1F;uncertain.line=2;
+        auto distant=first;distant.utf8="Distant";distant.line=3;distant.quad={20,120,140,120,140,150,20,150};
+        const auto sparse=export_source_lines(decode_ok(payload({uncertain,distant,first,second})),true);
+        check(sparse.coverage.recognized_words==4 && sparse.coverage.uncertain_words==1 &&
+              sparse.coverage.displayed_words==2 && sparse.coverage.reading_only_words==2 &&
+              sparse.coverage.overlap_words==1 && sparse.batch.lines.size()==2 &&
+              sparse.batch.lines[0].words.front().origin==1 && sparse.batch.lines[1].words.front().origin==2,
+              "Overlapping targets retain their original indices after filtering");
     }
     // --- measured classification tables: spot rules from text_policy.hpp ---
     check(unit_accepted(u'a') && unit_accepted(u'Z') && unit_accepted(u'0'), "ascii letter/digit accepted");

@@ -21,12 +21,13 @@ namespace okuread::native_app {
 // only when Windows actually registered it.
 // The status takes priority. Add a second line only when the complete hint fits.
 [[nodiscard]] inline std::wstring tray_tip(std::wstring_view status,bool overlay_open,bool toggle_shortcut,
-                                          bool paused=false,bool resume_shortcut=false){
+                                          bool paused=false,bool resume_shortcut=false,
+                                          const prototype::ShortcutSet& keys=prototype::default_shortcuts){
     constexpr std::size_t limit=127;
     std::wstring text=L"OkuRead — "+std::wstring(status);
-    std::wstring_view hint=L"\nSelect to show the controls";
-    if(paused && resume_shortcut)hint=L"\nCtrl+Alt+Shift+P resumes";
-    else if(toggle_shortcut)hint=overlay_open?L"\nCtrl+Alt+G turns the overlay off":L"\nCtrl+Alt+G turns the overlay on";
+    std::wstring hint=L"\nSelect to show the controls";
+    if(paused && resume_shortcut)hint=L"\n"+keys[3].chord()+L" resumes";
+    else if(toggle_shortcut)hint=L"\n"+keys[0].chord()+(overlay_open?L" turns the overlay off":L" turns the overlay on");
     if(text.size()+hint.size()<=limit)text+=hint;
     else if(text.size()>limit)text.resize(limit);
     return text;

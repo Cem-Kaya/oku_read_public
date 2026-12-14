@@ -5,9 +5,14 @@ param(
     [switch]$SkipTests,
     [switch]$DesktopReserved,
     [string]$BuildDirectory,
-    [string]$TestFilter
+    [string]$TestFilter,
+    [ValidateSet('oku_read_bench','oku_read_ocr_accuracy','oku_read_rerender_accuracy')][string]$BenchmarkTarget
 )
 $ErrorActionPreference = 'Stop'
+if ($BenchmarkTarget -and (-not $SkipTests -or $DesktopReserved -or $TestFilter)) {
+    throw 'Build a standalone benchmark with -SkipTests and no desktop or test options.'
+}
+$buildTarget = if ($BenchmarkTarget) { ' --target ' + $BenchmarkTarget } else { '' }
 if($DesktopReserved -and -not $SkipTests -and $Preset -notin 'msvc-prototype','msvc-prototype-dev') { throw 'Native method qualification requires the prototype private-desktop host. Other presets run only window-free tests.' }
 $repo = Split-Path -Parent $PSScriptRoot
 $workRoot = if($WorkDirectory) { [IO.Path]::GetFullPath($WorkDirectory) } else { Join-Path $repo '.work' }
@@ -27,6 +32,7 @@ New-Item -ItemType Directory -Path $run -Force | Out-Null
 $arguments = @('--preset', $Preset,'-B',$binaryDir)
 $arguments += '-DOKUREAD_WORK_DIR=' + ($workRoot -replace '\\','/')
 $arguments += '-DOKUREAD_ENABLE_WINDOW_TESTS=' + $(if($DesktopReserved) { 'ON' } else { 'OFF' })
+$arguments += '-DOKUREAD_ENABLE_ISOLATED_UI_TESTS=OFF'
 $cudaSetup = ''
 if ($Preset -ne 'msvc-cpu') {
     if (-not $CudaToolkit) {
@@ -69,7 +75,7 @@ $cudaSetup
 cd /d "$repo"
 cmake $configure
 if errorlevel 1 exit /b 1
-cmake --build "$binaryDir"
+cmake --build "$binaryDir"$buildTarget
 if errorlevel 1 exit /b 1
 $testCommand
 exit /b 0
@@ -145,6 +151,7 @@ try {
         binaries = $binaries
         gpu = $gpuInfo; cpu=@(Get-CimInstance Win32_Processor -ErrorAction SilentlyContinue | ForEach-Object { @{name=$_.Name;cores=$_.NumberOfCores;logical_processors=$_.NumberOfLogicalProcessors} }); tests_executed_in_this_run = $testsRan; test_filter=$TestFilter
         test_scope = if($SkipTests) { 'none' } elseif($DesktopReserved) { 'window-methods' } else { 'window-free' }
+        benchmark_target = $BenchmarkTarget
         window_tests_authorized = [bool]$DesktopReserved
         window_methods_isolated = [bool]$methodIsolation
         cuda_toolkit = if ($Preset -ne 'msvc-cpu') { $CudaToolkit } else { $null }

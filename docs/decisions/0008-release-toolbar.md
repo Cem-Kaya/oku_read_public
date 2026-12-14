@@ -152,6 +152,19 @@ stock UIA names/Toggle patterns, and check direct shortcut state changes at all
 four sub-second rates. They do not register chords on the owner's desktop or
 claim physical input delivery, spoken output or real GPU throughput.
 
+## Customizable global shortcuts (2026-12-12)
+
+The nine chords above are defaults. Settings → Keyboard shortcuts offers
+stock Action, Modifiers and Key lists, Apply shortcut and Reset all shortcuts.
+The four Read document keys still operate locally. Ctrl+Alt+P and Ctrl+Alt+R
+remain reserved. Pressing Apply on an unavailable key retries registration.
+
+OkuRead acquires each new chord before releasing an old one. A duplicate,
+registration refusal or settings write failure keeps the previous assignments
+and produces a live status message. Reset applies all defaults together.
+The tray, toolbar and Read document help reflect the registered keys.
+Older settings files without the optional shortcut list use the defaults.
+
 ## Not proven here
 
 The owner-requested retained Auto publication in

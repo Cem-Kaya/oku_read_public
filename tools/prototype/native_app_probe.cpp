@@ -71,6 +71,7 @@ std::vector<std::byte> input(){std::vector<std::byte> data;std::array<std::byte,
 int wmain(int argc,wchar_t** argv){
     if(!okuread::prototype::on_isolated_test_desktop())return 77;
     bool overlay_order{},reading_caption{},document_size{},document_narrow{};
+    auto expected_keys=okuread::prototype::default_shortcuts;
     std::optional<std::wstring> notice_text;
     DWORD pid{},doc_pid{};unsigned invoke{};std::optional<std::array<int,3>> toolbar_expected;std::optional<std::wstring> refresh_choice;unsigned toggle{},work_width{},work_height{},settings_option{};bool settings_shortcuts{};bool shortcuts_check{},settings_check{},settings_keys{},geometry{},forced_contrast{},strip_keys{},preparation_check{},preparation_keys{};bool busy{},hold_range{},hold_live_range{},wrong{},main_only{},move_controls{},hold_retired{},hold_retained{},horizontal{};
     try{for(int i=1;i<argc;++i){const std::wstring_view arg(argv[i]);if(arg==L"--pid" && i+1<argc)pid=std::stoul(argv[++i]);else if(arg==L"--document-pid" && i+1<argc)doc_pid=std::stoul(argv[++i]);
@@ -87,6 +88,14 @@ int wmain(int argc,wchar_t** argv){
         else if(arg==L"--document-narrow")document_narrow=true;
         else if(arg==L"--notice-text" && i+1<argc)notice_text=argv[++i];
         else if(arg==L"--shortcuts")shortcuts_check=true;
+        else if(arg==L"--expected-shortcuts" && i+1<argc){
+            const std::wstring_view text(argv[++i]);
+            std::string encoded;
+            for(const auto c:text){if(c>127)return 77;encoded+=static_cast<char>(c);}
+            const auto keys=okuread::prototype::parse_shortcuts(encoded);
+            if(!keys)return 77;
+            expected_keys=*keys;
+        }
         else if(arg==L"--settings-shortcuts")settings_shortcuts=true;
         else if(arg==L"--preparation")preparation_check=true;
         else if(arg==L"--preparation-keys"){preparation_check=true;preparation_keys=true;}
@@ -343,7 +352,8 @@ int wmain(int argc,wchar_t** argv){
             // as when Windows refuses a shortcut that another program holds.
             const auto mask=static_cast<unsigned>(reinterpret_cast<UINT_PTR>(GetPropW(controls,L"OkuRead.App.ShortcutHints")));
             constexpr auto none=std::wstring::npos;
-            const auto check=[&](int id,const wchar_t* chord,unsigned bit){
+            const auto check=[&](int id,unsigned bit){
+                const auto chord=expected_keys.at(bit).chord();
                 const auto hwnd=GetDlgItem(controls,id);const auto value=element(client.get(),hwnd);Text accelerator,help;
                 winrt::check_hresult(value->get_CurrentAcceleratorKey(&accelerator.value));
                 winrt::check_hresult(value->get_CurrentHelpText(&help.value));
@@ -356,17 +366,17 @@ int wmain(int argc,wchar_t** argv){
                 require(spoken.find(L"napshot")==none && help.str().find(L"napshot")==none && spoken.find(L"OCR")==none,"Help uses internal words.");
             };
             const std::array<int,6> ids{1013,1005,1009,1003,1010,1007};
-            for(unsigned i=0;i<ids.size();++i)check(ids[i],okuread::prototype::toolbar_shortcuts[i].chord,3+i);
-            check(1002,L"Ctrl+Alt+G",0);
-            // Minimize hides the strip: Ctrl+Alt+O is promised only when it is registered.
+            for(unsigned i=0;i<ids.size();++i)check(ids[i],3+i);
+            check(1002,0);
+            // Minimize promises the configured way back only when registered.
             const auto minimize=GetDlgItem(controls,1014);Text way;
             winrt::check_hresult(element(client.get(),minimize)->get_CurrentHelpText(&way.value));
             const bool restores=(mask&2U)!=0;
-            require((way.str().find(L"Ctrl+Alt+O")!=none)==restores && (msaa_description(minimize).find(L"Ctrl+Alt+O")!=none)==restores &&
+            require((way.str().find(expected_keys[1].chord())!=none)==restores && (msaa_description(minimize).find(expected_keys[1].chord())!=none)==restores &&
                     way.str().find(L"restores the controls")!=none,"Minimize names a way back that does not work.");
             // The strip's title is spoken when it takes focus.
             wchar_t title[128]{};GetWindowTextW(controls,title,128);
-            require((std::wstring_view(title).find(L"Ctrl+Alt+G")!=std::wstring_view::npos)==((mask&1U)!=0),"The strip's title names a refused shortcut.");
+            require((std::wstring_view(title).find(expected_keys[0].chord())!=std::wstring_view::npos)==((mask&1U)!=0),"The strip's title names a refused shortcut.");
             std::puts("{\"event\":\"native_shortcut_accessibility\",\"passed\":true,\"buttons\":9}");return 0;
         }
         if(strip_keys){
@@ -451,6 +461,7 @@ int wmain(int argc,wchar_t** argv){
                 const auto settled=[&]{
                     bool same=true;
                     for(const auto item:items)same=same && (IsWindowVisible(item)!=FALSE)==expected;
+                    for(int id=1140;id<=1145;++id)same=same && (IsWindowVisible(GetDlgItem(popup,id))!=FALSE)==expected;
                     return same && name(value.get())==(expected?L"Hide keyboard shortcuts":L"Keyboard shortcuts");
                 };
                 for(unsigned attempt=0;attempt<400 && !settled();++attempt)Sleep(5);
@@ -482,6 +493,22 @@ int wmain(int argc,wchar_t** argv){
             require(shown(true),"Keyboard shortcuts did not open.");
             require(name(element(client.get(),note).get())==keys::shortcut_note(mask),"Shortcuts note differs.");
             require(name(element(client.get(),document_note).get())==keys::document_keys_note,"Read document keys note differs.");
+            HWND tab=button;
+            const std::array<const wchar_t*,5> editor_labels{L"Action",L"Modifiers",L"Key",L"Apply shortcut",L"Reset all shortcuts"};
+            for(int i=0;i<static_cast<int>(editor_labels.size());++i){
+                const auto field=GetDlgItem(popup,1140+i);
+                require(GetNextDlgTabItem(popup,tab,FALSE)==field,"Shortcut editor tab order differs.");
+                tab=field;
+                const auto control=element(client.get(),field);
+                CONTROLTYPEID kind{};BOOL focus{};
+                control->get_CurrentControlType(&kind);control->get_CurrentIsKeyboardFocusable(&focus);
+                require(focus && kind==(i<3?UIA_ComboBoxControlTypeId:UIA_ButtonControlTypeId),"Shortcut editor role differs.");
+                require(name(control.get())==editor_labels[i],"Shortcut editor label differs.");
+            }
+            const auto status=element(client.get(),GetDlgItem(popup,1145));
+            VARIANT live{};winrt::check_hresult(status->GetCurrentPropertyValue(UIA_LiveSettingPropertyId,&live));
+            require(live.vt==VT_I4 && live.lVal==Polite && !name(status.get()).empty(),"Shortcut status is not a polite live region.");
+            VariantClear(&live);
             // Every line was placed before it was shown: no waiting here.
             RECT frame{},previous{};GetWindowRect(popup,&frame);GetWindowRect(button,&previous);
             for(std::size_t i=0;i<items.size();++i){
@@ -490,7 +517,7 @@ int wmain(int argc,wchar_t** argv){
                 require(kind==UIA_TextControlTypeId,"A shortcut line is not stock text.");
                 if(i>=1 && i<=keys::shortcut_count){
                     const auto row=static_cast<unsigned>(i-1);
-                    require(name(line.get())==keys::shortcut_line(row,mask),"A shortcut line differs.");
+                    require(name(line.get())==keys::shortcut_line(row,mask,expected_keys),"A shortcut line differs.");
                     require((name(line.get()).find(L", unavailable")!=std::wstring::npos)==!(mask&(1U<<keys::shortcut_rows[row].bit)),"A shortcut line misstates availability.");
                 }
                 // Read document's keys are not registered with Windows: never "unavailable".
@@ -655,15 +682,16 @@ int wmain(int argc,wchar_t** argv){
             };
             check_exit_order();
             const auto read=GetDlgItem(popup,1006),advanced=GetDlgItem(popup,1109);
+            const auto document_chord=expected_keys[2].chord();
             const auto advanced_hint=GetDlgItem(popup,1112);
             require(read && advanced && GetDlgItem(popup,1011),"Advanced actions are missing from Settings.");
             if(!IsWindowVisible(read)){
                 require(advanced_hint && IsWindowVisible(advanced_hint),"Collapsed Advanced hint is missing.");
                 const auto hint=element(client.get(),advanced_hint);
-                require(name(hint.get())==L"Read document (Ctrl+Alt+T), model memory, screenshots","Advanced hint differs.");
+                require(name(hint.get())==L"Read document ("+document_chord+L"), model memory, screenshots","Advanced hint differs.");
                 const auto advanced_value=element(client.get(),advanced);
                 Text advanced_help;winrt::check_hresult(advanced_value->get_CurrentHelpText(&advanced_help.value));
-                require(name(advanced_value.get())==L"Advanced" && advanced_help.str().find(L"Ctrl+Alt+T")!=std::wstring::npos,
+                require(name(advanced_value.get())==L"Advanced" && advanced_help.str().find(document_chord)!=std::wstring::npos,
                     "Advanced button name or keyboard help differs.");
                 HWND previous{};
                 for(const auto id:{1101,1102,1115,1110,1108,1113,1109,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Collapsed Settings tab order differs.");previous=next;}
@@ -681,9 +709,9 @@ int wmain(int argc,wchar_t** argv){
             winrt::check_hresult(read_value->get_CurrentAcceleratorKey(&accelerator.value));
             winrt::check_hresult(read_value->get_CurrentHelpText(&help.value));
             // Said once: UIA has it in AcceleratorKey, MSAA at the start of the description.
-            require(name(read_value.get())==L"Read document" && accelerator.str()==L"Ctrl+Alt+T" && !help.str().empty() &&
+            require(name(read_value.get())==L"Read document" && accelerator.str()==document_chord && !help.str().empty() &&
                     help.str().find(L"Ctrl+")==std::wstring::npos && help.str().find(L"napshot")==std::wstring::npos &&
-                    msaa_description(read).starts_with(L"Ctrl+Alt+T. "),"Advanced Read shortcut or help differs.");
+                    msaa_description(read).starts_with(document_chord+L". "),"Advanced Read shortcut or help differs.");
             const std::array<std::pair<int,const wchar_t*>,4> combos{{{1101,L"Auto refresh interval"},{1102,L"Appearance"},{1103,L"Keep in GPU"},{1104,L"Keep in system RAM"}}};
             HWND previous{};
             check_exit_order();

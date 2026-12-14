@@ -18,6 +18,7 @@
 #include "preparation_window.hpp"
 #include "app_icon.hpp"
 #include "refresh_stream.hpp"
+#include "refresh_deadline.hpp"
 #include "native_workflow.hpp"
 #include "isolated_desktop.hpp"
 #include <dwmapi.h>
@@ -83,6 +84,7 @@ struct Application
         std::function<bool(UINT, WPARAM, LPARAM)> message;
         std::function<std::optional<RefreshUpdate>()> take;
         std::function<void()> preferences;
+        std::function<okuread::prototype::ShortcutChange(const okuread::prototype::ShortcutSet &, std::optional<unsigned>)> change_shortcuts;
         std::function<void(okuread::prototype::ModelRetention, bool)> retention;
         std::function<void(bool)> extra_models, automatic_hint_allowed;
         std::function<bool()> startup_enabled;
@@ -150,6 +152,7 @@ struct Application
     SettingsFlyout flyout;
     PreparationWindow preparation;
     bool preparation_started{};
+    okuread::prototype::RefreshDeadline refresh_deadline;
     std::optional<okuread::RequestToken> slow_read_token;
     ToolbarStyle style;
     ToolbarLayout toolbar;
@@ -247,6 +250,9 @@ struct Application
     [[nodiscard]] bool automatic_start_allowed() const noexcept;
     void auto_tick();
     void model_location(unsigned place);
+    void arm_refresh_deadline(okuread::RequestToken token, UINT milliseconds);
+    void stop_refresh_timers() noexcept;
+    void fail_refresh(okuread::RequestToken token, okuread::prototype::WorkflowFailure cause, bool cancel = false);
     void finish_refresh(bool failed, bool defer_latency = false);
     void toggle_overlay();
     void refresh_request();

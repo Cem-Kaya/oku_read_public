@@ -153,9 +153,7 @@ void Application::toggle_pause()
         hooks.stop_activation();
     pause_auto(AutoRefreshPolicy::Pause::user, true);
     busy = false;
-    KillTimer(root, 1);
-    KillTimer(root, 7);
-    slow_read_token.reset();
+    stop_refresh_timers();
     auto_request = false;
     read_clock = {};
     auto_refresh.request_abandoned();
@@ -222,14 +220,66 @@ void Application::model_location(unsigned place)
     flyout.model_location(models_text);
 }
 
+void Application::arm_refresh_deadline(okuread::RequestToken token, UINT milliseconds)
+{
+    if (const auto old = refresh_deadline.clear())
+        KillTimer(root, old);
+    const auto id = refresh_deadline.arm(token);
+    demand(SetTimer(root, id, milliseconds, nullptr) != 0, "Native refresh deadline failed.");
+    if (GetPropW(root, L"OkuRead.App.Private"))
+        SetPropW(root, L"OkuRead.Test.DeadlineTimer", reinterpret_cast<HANDLE>(id));
+}
+
+void Application::stop_refresh_timers() noexcept
+{
+    if (const auto old = refresh_deadline.clear())
+        KillTimer(root, old);
+    if (GetPropW(root, L"OkuRead.App.Private"))
+        RemovePropW(root, L"OkuRead.Test.DeadlineTimer");
+    KillTimer(root, 7);
+    slow_read_token.reset();
+}
+
+void Application::fail_refresh(okuread::RequestToken token, okuread::prototype::WorkflowFailure cause, bool cancel)
+{
+    // A delayed reply must never retire the replacement's timers or cancel it.
+    if (workflow.active_request() != token)
+        return;
+    stop_refresh_timers();
+    auto effect = workflow.failed(token, cause);
+    if (cancel && hooks.cancel)
+        hooks.cancel();
+    if (effect.start)
+    {
+        // The broker drains cancelled GPU work before taking the replacement.
+        // Stay busy and capture-excluded across this handoff.
+        if (!channel_failed)
+        {
+            begin_refresh(*effect.start);
+            return;
+        }
+        // A dead channel cannot accept the queued read either.
+        effect = workflow.failed(*effect.start, okuread::prototype::WorkflowFailure::reader_lost);
+    }
+    if (!effect.rejected)
+    {
+        finish_refresh(true);
+        return;
+    }
+    // Close, Pause or a desktop change revoked the read with no successor.
+    busy = false;
+    auto_refresh.request_abandoned();
+    SetPropW(root, L"OkuReadLines.Busy", nullptr);
+    enable_refresh(!channel_failed);
+    schedule_auto();
+}
+
 void Application::finish_refresh(bool failed, bool defer_latency)
 {
     auto phase = clock_now();
+    stop_refresh_timers();
     end_preparation();
     busy = false;
-    KillTimer(root, 1);
-    KillTimer(root, 7);
-    slow_read_token.reset();
     const bool automatic = auto_request;
     auto_request = false;
     if (workflow.paused())
@@ -385,15 +435,19 @@ void Application::begin_refresh(okuread::RequestToken token)
         latency(L"OkuRead.Latency.UIFlushUs", barrier);
         SetPropW(root, L"OkuRead.Latency.UIFlushCalls", reinterpret_cast<HANDLE>(1));
     }
-    if (!hidden || !excluded || !composed)
+    if (!hidden || !excluded || !composed || !workflow.accepts(token))
     {
-        (void)workflow.failed(token, okuread::prototype::WorkflowFailure::capture_exclusion);
-        finish_refresh(true);
+        fail_refresh(token, okuread::prototype::WorkflowFailure::capture_exclusion);
         return;
     }
     if (!auto_request)
         set_status(description(), true);
-    demand(SetTimer(root, 1, 125000, nullptr) != 0, "Native refresh deadline failed.");
+    if (!workflow.accepts(token))
+    {
+        fail_refresh(token, okuread::prototype::WorkflowFailure::ocr_worker);
+        return;
+    }
+    arm_refresh_deadline(token, 125000);
     KillTimer(root, 7);
     slow_read_token.reset();
     if (!auto_request)
@@ -420,33 +474,18 @@ void Application::receive_refresh()
         {
             channel_failed = true;
             if (active)
-                (void)workflow.failed(*active, okuread::prototype::WorkflowFailure::reader_lost);
-            if (busy)
-                finish_refresh(true);
+                fail_refresh(*active, okuread::prototype::WorkflowFailure::reader_lost);
             enable_refresh(false);
             continue;
         }
         const okuread::RequestToken token{update->header.session, update->header.request};
-        if (active && *active == token && (!workflow.accepts(token) || closing))
+        if (!active || *active != token)
+            continue;
+        if (!workflow.accepts(token) || closing)
         {
-            const auto effect = workflow.failed(token, okuread::prototype::WorkflowFailure::ocr_worker);
-            if (effect.start)
-                begin_refresh(*effect.start);
-            else
-            {
-                busy = false;
-                KillTimer(root, 1);
-                KillTimer(root, 7);
-                slow_read_token.reset();
-                auto_refresh.request_abandoned();
-                SetPropW(root, L"OkuReadLines.Busy", nullptr);
-                enable_refresh(!channel_failed);
-                schedule_auto();
-            }
+            fail_refresh(token, okuread::prototype::WorkflowFailure::ocr_worker);
             continue;
         }
-        if (!active || *active != token || !workflow.accepts(token) || closing)
-            continue;
         if (update->posted.QuadPart)
             latency(L"OkuRead.Latency.ResultQueueUs", update->posted, received);
         if (update->header.kind == 2)
@@ -458,8 +497,7 @@ void Application::receive_refresh()
                  cause == okuread::prototype::WorkflowFailure::timed_out) &&
                 preparation.opened())
                 cause = okuread::prototype::WorkflowFailure::setup;
-            (void)workflow.failed(token, cause);
-            finish_refresh(true);
+            fail_refresh(token, cause);
             continue;
         }
         auto previous_workflow = workflow;
@@ -588,8 +626,7 @@ void Application::receive_refresh()
             const bool holds = workflow.hold_clicks();
             workflow = std::move(previous_workflow);
             (void)workflow.set_hold_clicks(holds);
-            (void)workflow.failed(token, okuread::prototype::WorkflowFailure::invalid_result);
-            finish_refresh(true);
+            fail_refresh(token, okuread::prototype::WorkflowFailure::invalid_result);
         }
         if (closing || !root)
             return;

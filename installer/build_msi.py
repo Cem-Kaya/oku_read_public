@@ -117,7 +117,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.27")
+    p.add_argument("--version", default="0.2.31")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v2.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
@@ -259,7 +259,9 @@ def main():
                     bundled_model_weights=False, bundled_device_plans=False, payload=identities, imports=audit,
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)
-    if completed.returncode == 0: manifest.update(msi=str(msi), msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)
+    # This manifest is published alongside the installer. Keep the local
+    # output directory in the build log only.
+    if completed.returncode == 0: manifest.update(msi=msi.name, msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)
     t_done = time.perf_counter()
     timings = dict(stage_s=round(t_staged - t_start, 2), audit_s=round(t_audited - t_staged, 2),
                    wix_s=round(t_wix_end - t_wix_start, 2), hash_msi_s=round(t_done - t_wix_end, 2),

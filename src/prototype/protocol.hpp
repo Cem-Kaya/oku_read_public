@@ -53,14 +53,31 @@ struct WorkerTiming {
     enum Phase:unsigned{inventory,models,privacy_before,capture,privacy_after,ocr,frame_release,topology,encode,capture_item,capture_pool,capture_session,capture_first_frame,capture_copy,capture_close,inventory_first,inventory_second,capture_device,capture_target,phase_count};
     std::array<double,phase_count> milliseconds{};
     std::uint32_t monitors{},detector_calls{},recognizer_calls{};
+    // Optional numeric extension. A failure stage is one-based (item..close).
+    // Successful direct reads keep the existing, shorter wire representation.
+    std::uint32_t hybrid_monitors{},capture_failure_stage{},capture_hresult{};
     Writer encode_for(RequestToken token) const {
         Writer result;result.token(token);for(const auto n:milliseconds)result.value(n);
-        result.value(monitors);result.value(detector_calls);result.value(recognizer_calls);return result;
+        result.value(monitors);result.value(detector_calls);result.value(recognizer_calls);
+        if(hybrid_monitors || capture_failure_stage || capture_hresult) {
+            result.value(hybrid_monitors);result.value(capture_failure_stage);result.value(capture_hresult);
+        }
+        return result;
     }
     static WorkerTiming decode(Reader& reader){
         WorkerTiming result;
         for(auto& n:result.milliseconds){n=reader.value<double>();if(!std::isfinite(n) || n<0 || n>900000)throw std::runtime_error("Invalid worker phase timing.");}
-        result.monitors=reader.value<std::uint32_t>();result.detector_calls=reader.value<std::uint32_t>();result.recognizer_calls=reader.value<std::uint32_t>();reader.end();
+        result.monitors=reader.value<std::uint32_t>();result.detector_calls=reader.value<std::uint32_t>();result.recognizer_calls=reader.value<std::uint32_t>();
+        if(reader.offset!=reader.bytes.size()) {
+            result.hybrid_monitors=reader.value<std::uint32_t>();
+            result.capture_failure_stage=reader.value<std::uint32_t>();
+            result.capture_hresult=reader.value<std::uint32_t>();
+            if(result.hybrid_monitors>result.monitors || (!result.hybrid_monitors && !result.capture_failure_stage) ||
+               result.capture_failure_stage>capture_close-capture_item+1 ||
+               (result.capture_failure_stage?!(result.capture_hresult&0x80000000U):result.capture_hresult!=0))
+                throw std::runtime_error("Invalid capture metrics.");
+        }
+        reader.end();
         if(!result.monitors || result.monitors>32 || result.detector_calls>32*4096 || result.recognizer_calls>32*8192)throw std::runtime_error("Invalid worker phase counts.");return result;
     }
 };

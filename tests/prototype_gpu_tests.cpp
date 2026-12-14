@@ -503,7 +503,100 @@ void worker_metrics_contract(){
     require(rejected==10,"Invalid worker timings were accepted.");
     std::cout << "{\"event\":\"prototype_worker_metrics\",\"passed\":true,\"negative_cases\":10,\"capture_used\":false}\n";
 }
+// Compare the warp reduction to a serial maximum, including ties between
+// lanes, warps and iterations. Invalid suffixes must veto the entire row.
+void ctc_reduction(Stream& stream) {
+    constexpr int samples=8, steps=8, classes=18710, total=samples*steps;
+    std::vector<float> input(total*classes);
+    std::array<gpu::Quad,samples> regions{};
+    for(auto& region:regions)region.validWidth=512;
+    for(int i=0;i<total;++i) {
+        auto* p=input.data()+size_t(i)*classes;
+        p[(i*131+31)%classes]=.9F;
+        p[classes-1]=.9F;
+        p[256+i%32]=.9F;
+    }
+    std::fill_n(input.data(),classes,0.F);input[0]=-0.F;
+    input[classes+513]=1.0001F;
+    input[2*classes+32]=input[2*classes+256]=.97F;
+    input[3*classes+255]=input[3*classes+512]=.97F;
+    input[4*classes+classes-1]=1.F;
+    constexpr std::array invalid{-.01F,1.0002F,std::numeric_limits<float>::infinity(),
+                                 -std::numeric_limits<float>::infinity(),std::numeric_limits<float>::quiet_NaN()};
+    for(size_t i=0;i<invalid.size();++i)
+        input[((i+1)*steps+steps-1)*classes+classes-1-i*33]=invalid[i];
+    DeviceBuffer<float> values,scores;DeviceBuffer<int> ids,counts;
+    DeviceBuffer<gpu::Token> tokens;DeviceBuffer<gpu::Quad> quads;
+    HostBuffer<int> winners,observed;HostBuffer<float> maxima;
+    check(cudaMemcpyAsync(values.reserve(input.size()),input.data(),input.size()*sizeof(float),cudaMemcpyHostToDevice,stream.get()),"ctc_max_input");
+    check(cudaMemcpyAsync(quads.reserve(samples),regions.data(),sizeof(regions),cudaMemcpyHostToDevice,stream.get()),"ctc_max_regions");
+    gpu::DecodeBatch(values.get(),samples,steps,classes,quads.get(),0,1024,ids.reserve(total),scores.reserve(total),
+                     tokens.reserve(total),counts.reserve(samples),stream.get());
+    check(cudaMemcpyAsync(winners.reserve(total),ids.get(),total*sizeof(int),cudaMemcpyDeviceToHost,stream.get()),"ctc_max_indices");
+    check(cudaMemcpyAsync(maxima.reserve(total),scores.get(),total*sizeof(float),cudaMemcpyDeviceToHost,stream.get()),"ctc_max_scores");
+    check(cudaMemcpyAsync(observed.reserve(samples),counts.get(),samples*sizeof(int),cudaMemcpyDeviceToHost,stream.get()),"ctc_max_counts");
+    stream.wait();
+    for(int i=0;i<total;++i) {
+        const auto* p=input.data()+size_t(i)*classes;
+        if(std::any_of(p,p+classes,[](float v){return !std::isfinite(v) || v<0 || v>1.0001F;})) {
+            require(std::isnan(maxima.get()[i]),"Invalid class hidden by CTC reduction.");
+            continue;
+        }
+        const auto* best=std::max_element(p,p+classes);
+        require(winners.get()[i]==best-p && std::bit_cast<unsigned>(maxima.get()[i])==std::bit_cast<unsigned>(*best),
+                "CTC changed a winner or its exact confidence.");
+    }
+    for(size_t i=0;i<samples;++i)
+        require((observed.get()[i]<0)==(i>0 && i<=invalid.size()),"Incorrect CTC suffix rejection.");
+}
+void ctc_spaces(Stream& stream) {
+    constexpr int steps=16,classes=4;
+    const int winners[steps]={0,1,1,0,0,1,0,3,0,2,0,1,0,2,0,1};
+    const float spaces[steps]={.1F,0,0,.02F,.3F,0,.1F,0,.2F,0,.009F,0,.3F,0,.4F,0};
+    std::array<float,steps*classes> input{};
+    for(int i=0;i<steps;++i) {
+        input[i*classes+3]=spaces[i];
+        input[i*classes+winners[i]]=1.F-spaces[i];
+    }
+    gpu::Quad region{};region.validWidth=13*64;
+    gpu::PackLayout layout{};layout.rows=1;layout.slots=2;layout.rowFirst[1]=2;
+    layout.slot[0]={0,0,0,13*64};layout.slot[1]={1,0,14*64,2*64};
+    DeviceBuffer<gpu::Quad> quads;
+    DeviceBuffer<float> values,scores;DeviceBuffer<int> ids,counts;DeviceBuffer<gpu::Token> tokens;
+    HostBuffer<int> observed;HostBuffer<gpu::Token> emitted;
+    check(cudaMemcpyAsync(quads.reserve(1),&region,sizeof(region),cudaMemcpyHostToDevice,stream.get()),"space_region");
+    const auto decode=[&](bool packed,bool recover) {
+        check(cudaMemcpyAsync(values.reserve(input.size()),input.data(),sizeof(input),cudaMemcpyHostToDevice,stream.get()),"space_input");
+        if(packed)gpu::DecodePacked(values.get(),steps,classes,layout,ids.reserve(steps),scores.reserve(steps),
+                                     tokens.reserve(steps),counts.reserve(4),stream.get(),recover);
+        else gpu::DecodeBatch(values.get(),1,steps,classes,quads.get(),0,1024,ids.reserve(steps),scores.reserve(steps),
+                             tokens.reserve(steps),counts.reserve(1),stream.get(),recover);
+        check(cudaMemcpyAsync(observed.reserve(4),counts.get(),(packed?4:1)*sizeof(int),cudaMemcpyDeviceToHost,stream.get()),"space_counts");
+        check(cudaMemcpyAsync(emitted.reserve(steps),tokens.get(),steps*sizeof(gpu::Token),cudaMemcpyDeviceToHost,stream.get()),"space_tokens");
+        stream.wait();
+    };
+    for(const bool packed:{false,true}) {
+        decode(packed,false);
+        require(observed.get()[0]==5,"Ordinary CTC synthesized a space.");
+        decode(packed,true);
+        const auto* out=emitted.get();
+        require(observed.get()[0]==6 && out[0].id==1 && out[0].last==2 &&
+                out[1].id==3 && out[1].first==4 && out[1].last==4 && out[1].confidence==.3F &&
+                out[2].id==1 && out[3].id==3 && out[3].first==7 && out[4].id==2 && out[5].id==1,
+                "Recovered space changed a repeated glyph, a real space or the valid prefix.");
+        if(packed)require(observed.get()[1]==1 && observed.get()[2]==1 && out[14].id==1 && out[14].first==1,
+                          "Recovered a space across a slot boundary.");
+    }
+    input.back()=std::numeric_limits<float>::quiet_NaN();
+    decode(true,true);
+    require(observed.get()[0]==-1 && observed.get()[1]==-1,"Invalid suffix survived packed space recovery.");
+    decode(false,true);
+    require(observed.get()[0]==-1,"Invalid suffix survived space recovery.");
+}
+
 void ctc(Stream& stream) {
+    ctc_reduction(stream);
+    ctc_spaces(stream);
     constexpr int samples=2,steps=8,classes=4;std::array<float,samples*steps*classes> probabilities{};
     const std::array<int,samples*steps> sequence{0,1,1,0,2,2,0,0,3,3,0,3,0,0,0,0};
     for(size_t i=0;i<sequence.size();++i)for(int c=0;c<classes;++c)probabilities[i*classes+c]=c==sequence[i]?.9F:.01F;

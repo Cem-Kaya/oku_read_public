@@ -8,7 +8,7 @@ namespace okuread::native_ui
 {
 std::wstring Application::window_title() const
 {
-    std::wstring title = (shortcut_mask & 1U) ? L"OkuRead — Ctrl+Alt+G" : L"OkuRead";
+    std::wstring title = (shortcut_mask & 1U) ? L"OkuRead — " + preferences.shortcuts[0].chord() : L"OkuRead";
     if (screenshots && screenshot_testing)
         title += L" (screenshots allowed)";
     if (diagnostics_enabled)
@@ -82,23 +82,24 @@ void Application::shortcut_hints(unsigned available)
     const auto set = [&](HWND control, const MSAAPROPID &property, const std::wstring &value) {
         (void)names->SetHwndPropStr(control, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, value.c_str());
     };
-    const auto hint = [&](HWND control, const WorkflowLabel &lbl, const wchar_t *chord, unsigned bit) {
+    const auto hint = [&](HWND control, const WorkflowLabel &lbl, unsigned bit) {
         const bool enabled = (available & (1U << bit)) != 0;
+        const auto chord = preferences.shortcuts.at(bit).chord();
         set(control, PROPID_ACC_DESCRIPTION, control_help(lbl, chord, enabled, HelpFor::description));
         set(control, HelpText_Property_GUID, control_help(lbl, chord, enabled, HelpFor::help_text));
         set(control, AcceleratorKey_Property_GUID, enabled ? chord : L"");
     };
     if (minimize_button)
     {
-        const auto back = minimize_help((available & (1U << 1)) != 0, tray_available);
+        const auto back = minimize_help((available & (1U << 1)) != 0, tray_available, preferences.shortcuts);
         set(minimize_button, PROPID_ACC_DESCRIPTION, back);
         set(minimize_button, HelpText_Property_GUID, back);
     }
-    hint(close, labels::close_overlay, workflow_shortcuts[0].chord, 0);
+    hint(close, labels::close_overlay, 0);
     const std::array<HWND, 6> buttons{pause_button, refresh, auto_button, targets, show_button, more_button};
     const std::array<WorkflowLabel, 6> labels_for{labels::pause, labels::refresh, labels::auto_refresh, labels::click_through, labels::show_text, labels::settings};
     for (unsigned i = 0; i < buttons.size(); ++i)
-        hint(buttons[i], labels_for[i], toolbar_shortcuts[i].chord, static_cast<unsigned>(workflow_shortcuts.size()) + i);
+        hint(buttons[i], labels_for[i], static_cast<unsigned>(workflow_shortcuts.size()) + i);
 }
 
 void Application::create_hints()
@@ -159,19 +160,16 @@ std::wstring Application::hint_for(HWND control) const
     using namespace okuread::prototype;
     auto text = control_text(control);
     std::erase(text, L'&');
-    const wchar_t *chord{};
-    unsigned bit{};
+    unsigned bit = shortcut_count;
     const std::array<HWND, 6> buttons{pause_button, refresh, auto_button, targets, show_button, more_button};
     for (unsigned i = 0; i < buttons.size(); ++i)
         if (buttons[i] == control)
-        {
-            chord = toolbar_shortcuts[i].chord;
             bit = static_cast<unsigned>(workflow_shortcuts.size()) + i;
-        }
-    if (control == close) { chord = workflow_shortcuts[0].chord; bit = 0; }
-    if (control == minimize_button) { chord = workflow_shortcuts[1].chord; bit = 1; }
-    if (!chord || !(shortcut_mask & (1U << bit)))
+    if (control == close) bit = 0;
+    if (control == minimize_button) bit = 1;
+    if (bit == shortcut_count || !(shortcut_mask & (1U << bit)))
         return text;
+    const auto chord = preferences.shortcuts[bit].chord();
     if (control == minimize_button && preparation.opened())
         return text + L" (" + chord + L" focuses Cancel)";
     return text + L" (" + chord + (control == minimize_button ? L" shows them again)" : L")");
@@ -209,7 +207,7 @@ HWND Application::resting_focus() const
 std::wstring Application::setup_line() const
 {
     std::wstring line = L"One-time setup";
-    line += (shortcut_mask & (1U << 1)) ? L" · Ctrl+Alt+O for Cancel" : L" · F6 for Cancel";
+    line += (shortcut_mask & (1U << 1)) ? L" · " + preferences.shortcuts[1].chord() + L" for Cancel" : L" · F6 for Cancel";
     return line;
 }
 
@@ -221,7 +219,7 @@ void Application::preparation_update(okuread::RequestToken token, const okuread:
     if (!preparation_started)
     {
         preparation_started = true;
-        demand(SetTimer(root, 1, 1205000, nullptr) != 0, "Preparation UI deadline failed.");
+        arm_refresh_deadline(token, 1205000);
     }
     SetPropW(root, L"OkuRead.App.PreparationComponent", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(progress.component)));
     SetPropW(root, L"OkuRead.App.PreparationComponents", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(progress.components)));
@@ -230,7 +228,7 @@ void Application::preparation_update(okuread::RequestToken token, const okuread:
     {
         preparation.close();
         SetPropW(root, L"OkuRead.App.PreparationOpen", nullptr);
-        demand(SetTimer(root, 1, 125000, nullptr) != 0, "Read UI deadline failed.");
+        arm_refresh_deadline(token, 125000);
         announce(L"Setup finished · Reading the screen");
         return;
     }
@@ -283,10 +281,7 @@ void Application::cancel_preparation()
         auto_refresh.disable();
         auto_stopped();
     }
-    (void)workflow.failed(*active, okuread::prototype::WorkflowFailure::setup_cancelled);
-    if (hooks.cancel)
-        hooks.cancel();
-    finish_refresh(true);
+    fail_refresh(*active, okuread::prototype::WorkflowFailure::setup_cancelled, true);
     if (focused)
         show_controls();
 }
@@ -367,13 +362,8 @@ void Application::open_settings()
     in.startup_enabled = hooks.startup_enabled && hooks.startup_enabled();
     in.startup_changed = hooks.startup_changed;
     in.model_location = models_text;
-    in.document_shortcut_available = (shortcut_mask & (1U << 2)) != 0;
     in.shortcuts = shortcut_mask;
-    {
-        using namespace okuread::prototype;
-        in.document_description = control_help(workflow_labels::read_document, workflow_shortcuts[2].chord, in.document_shortcut_available, HelpFor::description);
-        in.document_help = control_help(workflow_labels::read_document, workflow_shortcuts[2].chord, in.document_shortcut_available, HelpFor::help_text);
-    }
+    in.change_shortcuts = hooks.change_shortcuts;
     flyout.open(std::move(in));
     SetPropW(root, L"OkuRead.App.SettingsOpen", reinterpret_cast<HANDLE>(1));
 }

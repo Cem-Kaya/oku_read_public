@@ -115,10 +115,19 @@ struct PipelineTiming {
     double detection_ms{},primary_ms{},fallback_ms{},ink_ms{},post_ms{};
     double detector_enqueue_ms{},recognizer_enqueue_ms{},detector_gpu_ms{},components_gpu_ms{};
     std::array<double,9> component_stages_ms{};
+    struct Inference { unsigned calls{}; double gpu_ms{}; };
+    Inference small_recognition, medium_recognition, medium_retry;
 };
 struct PipelineSetupTiming {
     std::array<EngineLoadTiming,2> engines;
+    EngineLoadTiming compact_retry;
     double dictionary_ms{}, buffers_ms{};
+};
+// Totals over the lifetime of the optional benchmark specialization. A
+// recheck counts a routing decision, even when the wide result is cached.
+struct CompactRetryStats {
+    std::uint64_t rows{},cache_hits{},rechecks{};
+    std::uint64_t setup_ns{},observed_bytes{},replay_reservation_bytes{};
 };
 class Pipeline {
 public:
@@ -128,7 +137,8 @@ public:
     using InkObservation=std::function<void(const Word&,const gpu::OrientedFit&)>;
     Pipeline(const std::filesystem::path& data,int device,const Progress& progress,PipelineSetupTiming* timing=nullptr,
              StreamPriority priority=StreamPriority::normal,const Cancel& cancel={},bool verified_reuse=false,bool prepare_missing=false,
-             const EnginePreparation& preparation={},size_t residency_budget=1536ULL*1024*1024,bool extra_models=true);
+             const EnginePreparation& preparation={},size_t residency_budget=1536ULL*1024*1024,bool extra_models=true,
+             EnginePrecision precision=EnginePrecision::preferred,EngineProfile retries=EngineProfile::standard);
     ~Pipeline();
     Pipeline(const Pipeline&)=delete;Pipeline& operator=(const Pipeline&)=delete;
     [[nodiscard]] OcrResult analyze(gpu::Image image,std::span<const gpu::Region> privacy,unsigned scale,
@@ -147,6 +157,14 @@ public:
     [[nodiscard]] size_t replay_reservation_bytes() const noexcept;
     void disable_replay_before_inference();
     std::array<size_t,4> model_memory_bytes() const noexcept;
+    // Detector, recognizer, optional Tiny and Small. Empty means not loaded.
+    // The Medium totals include any compact calls. The separate receipt
+    // identifies that plan and the subset of launches it executed.
+    [[nodiscard]] std::array<ModelPlan, 4> model_plans() const;
+    // Compact retries are opportunistic. A missing plan, incompatible
+    // precision or memory limit leaves the standard route active.
+    [[nodiscard]] ModelPlan compact_retry_plan() const;
+    [[nodiscard]] CompactRetryStats compact_retry_stats() const noexcept;
     // The request-scoped clock request (decision 0023) belongs to a CUDA device
     // and lasts for the process, so it survives the release of the models.
     // Resident models only: prepare_wake schedules its preparation, which runs

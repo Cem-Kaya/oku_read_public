@@ -82,9 +82,12 @@ inline bool cover_within_reach(const SourceWord& word,SourceBox monitor) {
     const auto r=cover_rectangle(word);
     return cover_near_word(word) && r.x>=monitor.x && r.y>=monitor.y && r.right()<=monitor.right() && r.bottom()<=monitor.bottom();
 }
-struct SourceLine {
+// Use the same validation for a proposed range and a published line.
+// The view only borrows words for the duration of a bounds/validation call.
+struct SourceLineView {
     SourceBox monitor;
-    std::vector<SourceWord> words;
+    std::span<const SourceWord> words;
+    static constexpr size_t max_words=32;
     SourceBox bounds() const {
         if(words.empty())return {};
         auto result=words.front().box;
@@ -95,12 +98,11 @@ struct SourceLine {
         }
         return result;
     }
-    std::wstring text() const { std::wstring result;for(const auto& word:words) { if(!result.empty())result+=L'\t';result+=word.text; }return result; }
     void validate() const {
         const auto demand=[](bool condition) { if(!condition)throw std::runtime_error("Invalid native source-line geometry."); };
         demand(monitor.width>0 && monitor.width<=30720 && monitor.height>0 && monitor.height<=30720);
         demand(monitor.x>=-1048576 && monitor.y>=-1048576 && monitor.right()<=1048576 && monitor.bottom()<=1048576);
-        demand(!words.empty() && words.size()<=32);
+        demand(!words.empty() && words.size()<=max_words);
         std::int64_t last_right=monitor.x;size_t characters{};
         std::int64_t common_top=monitor.y,common_bottom=monitor.bottom();
         for(const auto& word:words) {
@@ -128,15 +130,29 @@ struct SourceLine {
         demand(common_bottom-common_top>=4 && characters+words.size()-1<=2048);
     }
 };
+struct SourceLine {
+    SourceBox monitor;
+    std::vector<SourceWord> words;
+    SourceBox bounds() const { return SourceLineView{monitor,words}.bounds(); }
+    std::wstring text() const { std::wstring result;for(const auto& word:words) { if(!result.empty())result+=L'\t';result+=word.text; }return result; }
+    void validate() const { SourceLineView{monitor,words}.validate(); }
+};
 constexpr std::uint32_t source_line_magic=0x31534c4f; // OLS1
-inline std::vector<std::byte> encode_source_line(const SourceLine& line) {
-    line.validate();std::vector<std::byte> bytes;
+namespace detail {
+// Both encoders validate their complete input before appending any bytes.
+inline void append_valid_source_line(std::vector<std::byte>& bytes,const SourceLine& line) {
     const auto append=[&](const auto& value) { const auto* p=reinterpret_cast<const std::byte*>(&value);bytes.insert(bytes.end(),p,p+sizeof(value)); };
     append(source_line_magic);append(line.monitor);append(static_cast<std::uint32_t>(line.words.size()));
     for(const auto& word:line.words) {
         append(word.box);append(static_cast<std::uint32_t>(word.text.size()));
         const auto* p=reinterpret_cast<const std::byte*>(word.text.data());bytes.insert(bytes.end(),p,p+word.text.size()*sizeof(wchar_t));
     }
+}
+} // namespace detail
+inline std::vector<std::byte> encode_source_line(const SourceLine& line) {
+    line.validate();
+    std::vector<std::byte> bytes;
+    detail::append_valid_source_line(bytes,line);
     return bytes;
 }
 inline SourceLine decode_source_line(std::span<const std::byte> bytes) {

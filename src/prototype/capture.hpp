@@ -1,4 +1,5 @@
 #pragma once
+#include "capture_route.hpp"
 #include "engine.hpp"
 #include "owned_frame.hpp"
 #include <okuread/display/geometry.hpp>
@@ -7,18 +8,30 @@
 #include <winrt/base.h>
 #include <memory>
 #include <array>
+#include <vector>
 
 namespace okuread::prototype {
 struct Monitor {
-    HMONITOR handle{};Rect desktop;LUID adapter{};int cuda_device{-1};
+    HMONITOR handle{};Rect desktop;CaptureRoute route;
     bool hdr{};float white_nits{80};unsigned rotation{};std::wstring name;
+    std::vector<DisplayPath> paths;
+    bool operator==(const Monitor&) const = default;
 };
 struct CaptureTiming {
     enum Stage:unsigned {item,pool,session,first_frame,copy,close,count};
     // Sub-spans inside item: adapter/CUDA device selection, and target
     // lookup or creation (support check, D3D wrapper, CreateForMonitor).
-    double device_ms{},target_ms{};bool target_reused{};
+    Stage stage{item};
+    double device_ms{},target_ms{};bool target_reused{},storage_reused{};
     std::array<double,count> milliseconds{};
+};
+// A typed failure here means that capture has unwound, the device is
+// healthy, and no frame or model result has escaped.
+struct CaptureFailure final:std::runtime_error {
+    CaptureTiming::Stage stage;
+    HRESULT code;
+    CaptureFailure(const char* message,CaptureTiming::Stage where,HRESULT hr)
+        :std::runtime_error(message),stage(where),code(hr){}
 };
 class Capture {
 public:

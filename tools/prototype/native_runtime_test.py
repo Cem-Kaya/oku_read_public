@@ -26,7 +26,7 @@ class GuiThread(c.Structure):
 
 
 class Harness:
-    """Private-desktop Win32 harness shared by the 14 native runtime scenarios."""
+    """Private-desktop Win32 harness shared by the generated native runtime scenarios."""
 
     def __init__(self, directory: Path, case: str):
         self.directory = directory
@@ -123,7 +123,10 @@ class Harness:
             pass
         worker.wait(timeout=8)
         assert worker.returncode == 0
-        decoder = self.job.start([str(self.directory / 'oku_read_snapshot_check.exe'), '--native-app-stdout'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
+        native = os.environ.get('OKUREAD_ISOLATED_NATIVE_ORACLE') == '1'
+        helper = 'oku_read_snapshot_decoder.exe' if native else 'oku_read_snapshot_check.exe'
+        ipc.event('native_fixture_decoder', independent_oracle=not native)
+        decoder = self.job.start([str(self.directory / helper), '--native-app-stdout'], stdin=sp.PIPE, stdout=sp.PIPE, stderr=sp.PIPE)
         blob, errors = decoder.communicate(payload, timeout=8)
         assert decoder.returncode == 0 and not errors and len(blob) >= 48
         h = struct.unpack_from('<8I2Q', blob)
@@ -210,6 +213,15 @@ class Harness:
         info.cbSize = c.sizeof(GuiThread)
         assert self.user.GetGUIThreadInfo(self.user.GetWindowThreadProcessId(self.root, None), c.byref(info))
         return info.hwndFocus
+
+    def tab_to(self, control):
+        for _ in range(24):
+            current = self.focused()
+            if current == control:
+                break
+            assert current and self.user.PostMessageW(current, 0x0100, 9, 0)
+            self.wait(lambda: self.focused() != current)
+        assert control and self.focused() == control
 
     def text_of(self, control):
         text = c.create_unicode_buffer(512)
@@ -550,6 +562,187 @@ def _case_auto_stops(h: Harness):
     ipc.event('native_auto_stops', passed=True, paths=5, private_desktop=True, capture_used=False)
 
 
+def _case_refresh_timeout(h: Harness):
+    # Hold A before the worker starts, supersede twice, and deliver A's real
+    # WM_TIMER before the broker can post its cancellation. Only C may run.
+    u = h.user
+    refresh = lambda: u.SendMessageW(h.root, 0x0111, 1005, 0)
+    timer = lambda: h.prop(h.root, 'OkuRead.Test.DeadlineTimer')
+    u.SetPropW(h.root, 'OkuRead.Test.CaptureDrainHold', 1)
+    try:
+        refresh()
+        h.wait(lambda: h.prop(h.root, 'OkuRead.Test.CaptureDrainEntered'))
+        first = timer()
+        assert first
+        refresh()
+        refresh()
+        u.SendMessageW(h.root, 0x0113, first, 0)
+        assert timer() != first and h.prop(h.root, 'OkuReadLines.Busy')
+        u.SendMessageW(h.root, 0x0113, first, 0)
+        assert h.prop(h.root, 'OkuReadLines.Busy') and not h.prop(h.root, 'OkuReadLines.RefreshFailed')
+    finally:
+        u.SetPropW(h.root, 'OkuRead.Test.CaptureDrainHold', None)
+    h.ready()
+    assert h.prop(h.root, 'OkuReadLines.Generation') == 3
+    assert h.prop(h.root, 'OkuRead.App.ReadStarts') == 1
+    assert not h.prop(h.root, 'OkuReadLines.RefreshFailed')
+    h.inspect(blob=h.oracle)
+    # Also expire a read with nothing queued. The prior snapshot must remain
+    # readable. A new request can start while the retired read is draining.
+    u.SetPropW(h.root, 'OkuRead.Test.CaptureDrainEntered', None)
+    u.SetPropW(h.root, 'OkuRead.Test.CaptureDrainHold', 1)
+    try:
+        refresh()
+        h.wait(lambda: h.prop(h.root, 'OkuRead.Test.CaptureDrainEntered'))
+        expired = timer()
+        assert expired
+        u.SendMessageW(h.root, 0x0113, expired, 0)
+        assert not timer() and not h.prop(h.root, 'OkuReadLines.Busy')
+        assert h.prop(h.root, 'OkuReadLines.Generation') == 3
+        assert h.prop(h.root, 'OkuReadLines.RefreshFailed') and 'earlier text kept' in h.status_text()
+        assert u.IsWindowEnabled(u.GetDlgItem(h.root, 1005))
+        refresh()
+        assert timer() and timer() != expired
+        u.SendMessageW(h.root, 0x0113, expired, 0)
+        assert h.prop(h.root, 'OkuReadLines.Busy')
+    finally:
+        u.SetPropW(h.root, 'OkuRead.Test.CaptureDrainHold', None)
+    h.ready()
+    assert h.prop(h.root, 'OkuReadLines.Generation') == 5
+    assert not h.prop(h.root, 'OkuReadLines.RefreshFailed') and not timer()
+    h.inspect(blob=h.oracle)
+
+
+def _case_settings_shortcuts(h: Harness):
+    # All messages target our private controls. The private app has a fake
+    # registration table and writes only to this case's temporary settings.
+    u = h.user
+    def settings():
+        h.inspect('--invoke', '1007')
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.SettingsOpen'))
+        return h.wait(lambda: h.windows(h.app.pid, 'OkuReadSettings-v1'))[0][0]
+    def command(control):
+        item = u.GetDlgItem(hwnd, control)
+        assert item and u.IsWindowVisible(item)
+        u.SendMessageW(hwnd, 0x0111, control, item)
+    def pick(control, index):
+        item = u.GetDlgItem(hwnd, control)
+        assert u.SendMessageW(item, 0x014e, index, 0) == index
+        u.SendMessageW(hwnd, 0x0111, control | (1 << 16), item)
+    def choose(row, modifiers, key):
+        pick(1140, row)
+        pick(1141, modifiers)
+        pick(1142, key)
+    def apply(message):
+        command(1143)
+        text = h.text_of(u.GetDlgItem(hwnd, 1145))
+        assert message in text
+        if message != 'Saved.':
+            assert 'Shortcuts unchanged.' in text
+    def restart():
+        u.PostMessageW(h.root, 0x0111, 1008, 0)
+        assert h.app.wait(timeout=9) == 0
+        assert h.app.communicate(timeout=1) == (b'', b'')
+        h.launch()
+
+    hwnd = settings()
+    h.inspect('--settings-shortcuts')
+    command(1113)
+    pick(1142, ord('H') - 65)
+    # Escaping from the Action list without changing rows keeps the draft.
+    u.SendMessageW(hwnd, 0x0111, 1140 | (8 << 16), u.GetDlgItem(hwnd, 1140))  # CBN_CLOSEUP
+    assert 'Ctrl+Alt+H' in h.text_of(u.GetDlgItem(hwnd, 1145))
+    pick(1142, ord('G') - 65)
+    assert h.text_of(u.GetDlgItem(hwnd, 1145)) == h.text_of(u.GetDlgItem(hwnd, 1120))
+    assert not h.settings_file.exists()
+    choose(0, 0, ord('R') - 65)
+    apply('reserved')
+    choose(0, 0, ord('O') - 65)
+    apply('assigned to Show controls')
+    choose(0, 2, ord('K') - 65)
+    u.SetPropW(h.root, 'OkuRead.Test.RefuseShortcut', 1)
+    try:
+        apply('could not register')
+    finally:
+        u.SetPropW(h.root, 'OkuRead.Test.RefuseShortcut', None)
+    blocked = Path(str(h.settings_file) + '.new')
+    blocked.mkdir()
+    try:
+        apply('could not save')
+    finally:
+        blocked.rmdir()
+    h.inspect('--shortcuts')
+    assert not h.settings_file.exists()
+    apply('Saved.')
+    choose(1, 2, 36 + 10)  # Refresh, F11
+    apply('Saved.')
+    choose(2, 1, 26 + 3)   # Show controls, 3
+    apply('Saved.')
+    choose(8, 2, ord('J') - 65)
+    apply('Saved.')
+    keys = ('Ctrl+Shift+K,Ctrl+Alt+Shift+3,Ctrl+Shift+J,Ctrl+Alt+Shift+P,Ctrl+Shift+F11,'
+            'Ctrl+Alt+Shift+A,Ctrl+Alt+Shift+C,Ctrl+Alt+Shift+T,Ctrl+Alt+Shift+S')
+    assert 'shortcuts=' + keys in h.settings_file.read_text('ascii').splitlines()
+    h.inspect('--settings-shortcuts', '--expected-shortcuts', keys)
+    h.inspect('--shortcuts', '--expected-shortcuts', keys)
+    command(1113)
+    h.inspect('--settings', '--expected-shortcuts', keys)
+    restart()
+    h.inspect('--shortcuts', '--expected-shortcuts', keys)
+    h.activate()
+    # A queued message for the old chord must be ignored even if its numeric
+    # ID has been reused. The new binding must still dispatch the same action.
+    u.SendMessageW(h.root, 0x0312, 1, (ord('G') << 16) | 3)
+    assert not h.prop(h.root, 'OkuReadLines.Busy') and not h.prop(h.root, 'OkuRead.App.ReadStarts')
+    u.SendMessageW(h.root, 0x0312, 1, (ord('K') << 16) | 6)
+    h.wait(lambda: h.prop(h.root, 'OkuRead.App.ReadStarts') == 1)
+    h.ready()
+    hwnd = settings()
+    command(1113)
+    command(1144)
+    assert 'restored' in h.text_of(u.GetDlgItem(hwnd, 1145))
+    assert 'shortcuts=' not in h.settings_file.read_text('ascii')
+    h.inspect('--settings-shortcuts')
+    h.inspect('--shortcuts')
+    command(1105)
+    h.wait(lambda: not h.prop(h.root, 'OkuRead.App.SettingsOpen'))
+    # Simulate a startup collision. Resolve it using only Tab, arrow keys
+    # and Enter delivered to this private Settings window.
+    u.SendMessageW(h.root, 0x8000 + 168, 0x1fe, 1)
+    hwnd = settings()
+    def key(control, vk):
+        item = u.GetDlgItem(hwnd, control)
+        h.tab_to(item)
+        assert u.PostMessageW(item, 0x0100, vk, 0)
+    key(1113, 13)
+    h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(hwnd, 1140)))
+    assert 'unavailable' in h.text_of(u.GetDlgItem(hwnd, 1120))
+    key(1142, 0x28)  # Next key after G is H.
+    h.wait(lambda: u.SendMessageW(u.GetDlgItem(hwnd, 1142), 0x0147, 0, 0) == 7)
+    key(1143, 13)
+    h.wait(lambda: 'Saved.' in h.text_of(u.GetDlgItem(hwnd, 1145)))
+    assert h.prop(h.root, 'OkuRead.App.Shortcuts') == 0x1ff
+    assert 'Ctrl+Alt+H' in h.text_of(u.GetDlgItem(hwnd, 1120))
+    key(1144, 13)
+    h.wait(lambda: 'restored' in h.text_of(u.GetDlgItem(hwnd, 1145)))
+    assert 'shortcuts=' not in h.settings_file.read_text('ascii')
+    h.inspect('--shortcuts')
+    command(1105)
+    h.wait(lambda: not h.prop(h.root, 'OkuRead.App.SettingsOpen'))
+    # The first unavailable action is selected even when it's the last row.
+    # Retry it without changing the key or writing a new preference.
+    u.SendMessageW(h.root, 0x8000 + 168, 0x1fb, 1)
+    hwnd = settings()
+    command(1113)
+    assert u.SendMessageW(u.GetDlgItem(hwnd, 1140), 0x0147, 0, 0) == 8
+    assert 'Ctrl+Alt+T, unavailable' in h.text_of(u.GetDlgItem(hwnd, 1145))
+    apply('Saved.')
+    assert h.prop(h.root, 'OkuRead.App.Shortcuts') == 0x1ff
+    assert 'shortcuts=' not in h.settings_file.read_text('ascii')
+    ipc.event('native_shortcut_changes', passed=True, simulated_registration=True,
+              conflict_rollback=True, save_rollback=True, persisted=True, restored=True, keyboard_edit=True)
+
+
 def _case_settings_persist(h: Harness):
     u = h.user
     import_text = lambda: h.settings_file.read_bytes().decode('ascii')
@@ -883,26 +1076,26 @@ def _case_reflow_or_theme(h: Harness):
     collapsed = 10000 + variant
     h.ui_image(1, collapsed)
     def keyboard_expand(button, first_row):
-        for _ in range(12):
-            current = h.focused()
-            if current == button:
-                break
-            assert u.PostMessageW(current, 0x0100, 9, 0)
-            h.wait(lambda: h.focused() != current)
-        assert h.focused() == button
+        h.tab_to(button)
         assert u.PostMessageW(button, 0x0100, 13, 0)
         h.wait(lambda: u.IsWindowVisible(first_row))
         assert h.focused() == button
     flyout = h.windows(h.app.pid, 'OkuReadSettings-v1')[0][0]
     keys = u.GetDlgItem(flyout, 1113)
     keyboard_expand(keys, u.GetDlgItem(flyout, 1120))
-    def keys_in_view():
+    def keys_in_view(control=keys):
         area, button = w.RECT(), w.RECT()
-        assert u.GetWindowRect(flyout, c.byref(area)) and u.GetWindowRect(keys, c.byref(button))
-        return area.top <= button.top < button.bottom <= area.bottom
+        assert u.GetWindowRect(flyout, c.byref(area)) and u.GetWindowRect(control, c.byref(button))
+        return area.top <= button.top < button.bottom <= area.bottom and area.left <= button.left < button.right <= area.right
     h.wait(keys_in_view)
     h.inspect('--settings-shortcuts')
     h.ui_image(1, collapsed + 10000)
+    for control in range(1140, 1145):
+        item = u.GetDlgItem(flyout, control)
+        h.tab_to(item)
+        h.wait(lambda: keys_in_view(item))
+    h.tab_to(keys)
+    h.wait(keys_in_view)
     if u.GetWindowLongW(flyout, -16) & 0x00200000:
         at = u.GetScrollPos(flyout, 1)
         u.SendMessageW(keys, 0x0100, 0x22, 0)
@@ -958,10 +1151,12 @@ CASES = {
     'document': _case_document,
     'close_paths': _case_close_paths,
     'hotkey_toggle': _case_hotkey_toggle,
+    'refresh_timeout': _case_refresh_timeout,
     'pause_ready': _case_pause_ready,
     'auto_retained': _case_auto_retained,
     'auto_stops': _case_auto_stops,
     'settings_persist': _case_settings_persist,
+    'settings_shortcuts': _case_settings_shortcuts,
     'settings_screenshots': _case_settings_screenshots,
     'preparation_lifecycle': _case_preparation_lifecycle,
     'preparation_cancel': _case_preparation_cancel,
@@ -992,7 +1187,7 @@ def run(directory: Path, case: str) -> int:
             h.command += ['--private-auto-interval-ms', '1500']
         if case == 'auto_stops':
             h.command += ['--private-auto-interval-ms', '120']
-        if case in ('settings_persist', 'settings_screenshots', 'auto_retained'):
+        if case in ('settings_persist', 'settings_screenshots', 'settings_shortcuts', 'auto_retained'):
             h.settings_file = Path(tempfile.mkdtemp(prefix='okuread-ui-', dir=str(directory))) / 'settings.txt'
             if case == 'auto_retained':
                 h.settings_file.write_bytes(b'okuread-ui-settings-v1\ninterval_ms=0\nappearance=dark\ngpu_ms=60000\nmemory_ms=900000\n')

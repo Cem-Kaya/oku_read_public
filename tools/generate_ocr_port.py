@@ -255,7 +255,28 @@ __global__ void atlasSlots(Image image,const AtlasSlotRequest* slots,int count,f
     const float channels[3]{p.x,p.y,p.z},means[3]{.485f,.456f,.406f},dev[3]{.229f,.224f,.225f};
     for(int c=0;c<3;++c)out[c*ow*oh+(slot.y+y)*ow+slot.x+x]=(channels[c]/255-means[c])/dev[c];
 }
-__global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,int ow) {
+// Only for short, straight UI text. Neutral backgrounds let us remove
+// coloured subpixel fringes and normalize dark themes. Preserve RGB on
+// coloured surfaces where letters may differ mainly in hue. Corner reads
+// use the same masked surface and verified crop footprint as sampling.
+__device__ float3 sampleLabel(Image image,const Quad& q,float sx,float sy,bool normalize_labels) {
+    const auto p=sample(image,sx,sy,{0,0,image.width,image.height});
+    if(!normalize_labels || q.ribbon.valid || q.ribbon.unsupported || q.internalEdges)return p;
+    const float dx=q.xy[6]-q.xy[0],dy=q.xy[7]-q.xy[1];
+    if(dx*dx+dy*dy>22.f*22.f)return p;
+    float3 bg=make_float3(0,0,0);
+    for(int k=0;k<4;++k) {
+        const int x=max(0,min(image.width-1,int(q.xy[2*k])));
+        const int y=max(0,min(image.height-1,int(q.xy[2*k+1])));
+        const auto c=pixel(image,x,y);
+        bg.x+=c.x*.25f;bg.y+=c.y*.25f;bg.z+=c.z*.25f;
+    }
+    if(fmaxf(fmaxf(bg.x,bg.y),bg.z)-fminf(fminf(bg.x,bg.y),bg.z)>40.f)return p;
+    const float mean=(p.x+p.y+p.z)*(1.f/3.f);
+    const float value=.114f*bg.x+.587f*bg.y+.299f*bg.z<110.f?255.f-mean:mean;
+    return make_float3(value,value,value);
+}
+__global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,int ow,bool normalize_labels) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=ow*48)return;
     const auto& q=quads[first+blockIdx.y];out+=static_cast<std::size_t>(blockIdx.y)*ow*48*3;
     const int x=i%ow,y=i/ow,valid=min(ow,q.validWidth);
@@ -264,7 +285,7 @@ __global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,
     if(q.ribbon.valid) { const auto p=q.ribbon.At(u,v);sx=float(p.x)-.5f;sy=float(p.y)-.5f; }
     else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
            sy=q.xy[1]*(1-u)*(1-v)+q.xy[3]*u*(1-v)+q.xy[5]*u*v+q.xy[7]*(1-u)*v-.5f; }
-    const auto p=x>=valid?make_float3(127.5f,127.5f,127.5f):sample(image,sx,sy,{0,0,image.width,image.height});
+    const auto p=x>=valid?make_float3(127.5f,127.5f,127.5f):sampleLabel(image,q,sx,sy,normalize_labels);
     const float channel[3]{p.x,p.y,p.z};
     for(int c=0;c<3;++c)out[c*ow*48+i]=(channel[c]/255-.5f)*2;
 }
@@ -272,7 +293,7 @@ __global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,
 // Packed recognizer rows: a slot's columns repeat rectifyBatch's arithmetic
 // for its own crop with x relative to the slot offset; all other columns are
 // rectifyBatch's normalized grey padding.
-__global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,float* out) {
+__global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,float* out,bool normalize_labels) {
     constexpr int ow=pack_width;
     const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=ow*48)return;
     const int row=blockIdx.y;out+=static_cast<std::size_t>(row)*ow*48*3;
@@ -286,15 +307,48 @@ __global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,fl
         if(q.ribbon.valid) { const auto r=q.ribbon.At(u,v);sx=float(r.x)-.5f;sy=float(r.y)-.5f; }
         else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
                sy=q.xy[1]*(1-u)*(1-v)+q.xy[3]*u*(1-v)+q.xy[5]*u*v+q.xy[7]*(1-u)*v-.5f; }
-        p=sample(image,sx,sy,{0,0,image.width,image.height});break;
+        p=sampleLabel(image,q,sx,sy,normalize_labels);break;
     }
     const float channel[3]{p.x,p.y,p.z};
     for(int c=0;c<3;++c)out[c*ow*48+i]=(channel[c]/255-.5f)*2;
 }
-// One lane per slot: compactBatch's blank/repeat/confidence loop over the
-// slot's own span, restarted at its first timestep; a non-finite score
-// anywhere in the row invalidates every slot of that row.
-__global__ void compactPacked(const int* ids,const float* scores,int steps,PackLayout layout,Token* tokens,int* counts) {
+// An internal CTC blank can hide a space. Retain only the strongest
+// space posterior between glyphs. It takes a real blank timestep, cannot
+// displace an emitted glyph, and never crosses a packed slot boundary.
+// The caller opts in only for the pinned dictionary whose final ID is space.
+__device__ int compactTokens(const float* p,int classes,bool recover_spaces,
+                             const int* ids,const float* scores,int limit,Token* tokens) {
+    int n=0,previous=0,split=-1;
+    float best=0.f;
+    const int space=classes-1;
+    for(int t=0;t<limit;++t) {
+        const int id=ids[t];
+        if(!id) {
+            if(recover_spaces && n && tokens[n-1].id!=space) {
+                const float confidence=p[static_cast<std::size_t>(t)*classes+space];
+                if(confidence>best) {best=confidence;split=t;}
+            }
+        } else if(id==previous) {
+            tokens[n-1].last=t;
+        } else {
+            if(id!=space && best>=.01f)tokens[n++]={space,split,split,best};
+            tokens[n++]={id,t,t,scores[t]};
+            best=0.f;
+        }
+        previous=id;
+    }
+    if(!n && limit>0) {
+        // Preserve the weakest blank for the host's empty-crop retry rule.
+        float weakest=scores[0];
+        for(int t=1;t<limit;++t)weakest=fminf(weakest,scores[t]);
+        tokens[0].confidence=weakest;
+    }
+    return n;
+}
+
+// One lane per slot. Any non-finite score invalidates its entire row.
+__global__ void compactPacked(const float* p,int classes,bool recover_spaces,
+                              const int* ids,const float* scores,int steps,PackLayout layout,Token* tokens,int* counts) {
     const int k=blockIdx.x*blockDim.x+threadIdx.x;if(k>=layout.slots)return;
     const auto s=layout.slot[k];
     ids+=static_cast<std::size_t>(s.row)*steps;scores+=static_cast<std::size_t>(s.row)*steps;tokens+=static_cast<std::size_t>(s.row)*steps;
@@ -302,23 +356,8 @@ __global__ void compactPacked(const int* ids,const float* scores,int steps,PackL
     for(int t=0;t<steps;++t)if(!isfinite(scores[t])) { *count=-1;return; }
     const int start=s.offset*steps/pack_width;
     const int limit=min(steps-start,static_cast<int>(ceilf(steps*min(pack_width,s.width)/static_cast<float>(pack_width))));
-    int n=0,previous=-1;
-    for(int t=0;t<limit;++t) {
-        const int id=ids[start+t];
-        if(id) {
-            if(id==previous && n)tokens[start+n-1].last=t;
-            else tokens[start+n++]={id,t,t,scores[start+t]};
-        }
-        previous=id;
-    }
-    // Empty slots have no emitted tokens. Carry the weakest blank posterior
-    // in their reserved first token so the host can route the crop.
-    if(!n && limit>0) {
-        float weakest=scores[start];
-        for(int t=1;t<limit;++t)weakest=fminf(weakest,scores[start+t]);
-        tokens[start].confidence=weakest;
-    }
-    *count=n;
+    const auto offset=static_cast<std::size_t>(s.row)*steps+start;
+    *count=compactTokens(p+offset*classes,classes,recover_spaces,ids+start,scores+start,limit,tokens+start);
     const int next=k+1<layout.rowFirst[s.row+1]?layout.slot[k+1].offset*steps/pack_width:start+limit;
     int g=0;for(int t=start+limit;t<next;++t)g+=ids[t]!=0;*gap=g;
 }
@@ -658,20 +697,20 @@ void Detect(const float* map,int w,int h,int sw,int sh,int* labels,Component* co
         check(cudaPeekAtLastError(),"detector_ribbon_launch");
     }stamp();
 }
-void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* out,int ow,cudaStream_t s) {
-    if(!image.surface || !quads || !out || samples<1 || samples>32 || first<0 || (ow!=256 && ow!=512 && ow!=1024))
+void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* out,int ow,cudaStream_t s,bool normalize_labels) {
+    if(!image.surface || !quads || !out || samples<1 || samples>32 || first<0 || (ow!=256 && ow!=512 && ow!=1024 && ow!=compact_retries::input_width))
         throw std::invalid_argument("Unsupported recognizer surface/shape.");
-    rectifyBatch<<<dim3((ow*48+255)/256,samples),256,0,s>>>(image,quads,first,out,ow);
+    rectifyBatch<<<dim3((ow*48+255)/256,samples),256,0,s>>>(image,quads,first,out,ow,normalize_labels);
 }
 void DecodeBatch(const float* p,int samples,int steps,int classes,const Quad* quads,int first,int width,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s) {
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces) {
     if(!p || !quads || !ids || !scores || !tokens || !counts || samples<1 || samples>32 || steps<1 || steps>1024 ||
-        classes<1 || classes>32768 || first<0 || (width!=256 && width!=512 && width!=1024))
+        classes<1 || classes>32768 || first<0 || (width!=256 && width!=512 && width!=1024 && width!=compact_retries::readout_width))
         throw std::invalid_argument("Unsupported CTC tensor/shape.");
     argmaxBatch<<<dim3(steps,samples),256,0,s>>>(p,steps,classes,ids,scores);
-    compactBatch<<<1,samples,0,s>>>(ids,scores,steps,quads,first,width,tokens,counts);
+    compactBatch<<<1,samples,0,s>>>(p,classes,recover_spaces,ids,scores,steps,quads,first,width,tokens,counts);
 }
-void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* out,cudaStream_t s) {
+void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* out,cudaStream_t s,bool normalize_labels) {
     if(!image.surface || !quads || !out || layout.rows<1 || layout.rows>recognition_batch || layout.slots<1 || layout.slots>pack_capacity ||
        layout.rowFirst[0]!=0 || layout.rowFirst[layout.rows]!=layout.slots)
         throw std::invalid_argument("Unsupported packed recognizer layout.");
@@ -685,15 +724,15 @@ void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float*
             end=slot.offset+(slot.width+7)/8*8;
         }
     }
-    rectifyPacked<<<dim3((pack_width*48+255)/256,layout.rows),256,0,s>>>(image,quads,layout,out);
+    rectifyPacked<<<dim3((pack_width*48+255)/256,layout.rows),256,0,s>>>(image,quads,layout,out,normalize_labels);
 }
 void DecodePacked(const float* p,int steps,int classes,const PackLayout& layout,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s) {
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces) {
     if(!p || !ids || !scores || !tokens || !counts || layout.rows<1 || layout.rows>recognition_batch || layout.slots<1 ||
        layout.slots>pack_capacity || steps<1 || steps>1024 || pack_width%steps || classes<1 || classes>32768)
         throw std::invalid_argument("Unsupported packed CTC tensor/shape.");
     argmaxBatch<<<dim3(steps,layout.rows),256,0,s>>>(p,steps,classes,ids,scores);
-    compactPacked<<<1,pack_capacity,0,s>>>(ids,scores,steps,layout,tokens,counts);
+    compactPacked<<<1,pack_capacity,0,s>>>(p,classes,recover_spaces,ids,scores,steps,layout,tokens,counts);
 }
 void LineColors(Image image,const Quad* words,int count,Colors* out,cudaStream_t stream) {
     if(count<0 || count>32768 || !image.surface || !words || !out)throw std::invalid_argument("Unsupported color metadata request.");
@@ -3738,16 +3777,65 @@ def build_outputs() -> dict[str, str]:
     }
 '''+parallel[end:]
             piece+="\n"+parallel
-        if function=="compactBatch":
-            # Preserve valid-input CTC math. Harden corruption detection for
-            # unused suffix rows too; the pinned kernel only checked its prefix.
-            piece=piece.replace("int n = 0, previous = -1;", "for(int t=0;t<steps;++t)if(!isfinite(scores[t])) { *count=-1;return; }\n    int n = 0, previous = -1;")
-            piece=piece.replace("*count = n;", """if(!n && limit>0) {
-        float weakest=scores[0];
-        for(int t=1;t<limit;++t)weakest=fminf(weakest,scores[t]);
-        tokens[0].confidence=weakest;
+        if function=="argmaxBatch":
+            # Replace the pinned block-wide tree with one warp reduction
+            # per group and a single shared-memory barrier.
+            piece=r"""// One 256-thread block per timestep. Positive IEEE-754 float bits are
+// ordered as unsigned integers. Canonicalize both zeros for comparison
+// only. All other negative values, infinities and NaNs sort above 1.0001f
+// so a bad class still invalidates the whole row, even outside its prefix.
+__device__ __forceinline__ unsigned maxInWarp(unsigned x)
+{
+#if __CUDA_ARCH__ >= 800
+    return __reduce_max_sync(0xffffffffu,x);
+#else
+    for(int d=16;d;d>>=1)x=max(x,__shfl_xor_sync(0xffffffffu,x,d));
+    return x;
+#endif
+}
+
+__global__ void argmaxBatch(const float *probabilities, int steps, int classes, int *ids, float *scores)
+{
+    const auto t=static_cast<std::size_t>(blockIdx.y)*steps+blockIdx.x;
+    const auto* p=probabilities+t*classes;
+    unsigned bits=0,index=threadIdx.x;
+    for(int c=threadIdx.x;c<classes;c+=blockDim.x) {
+        const auto value=p[c];
+        const unsigned key=value==0.f?0u:__float_as_uint(value);
+        if(key>bits) {bits=key;index=c;}
     }
-    *count = n;""")
+    // Invert the index for the second reduction so the lowest class wins
+    // ties. Lanes without a class cannot win against a real zero at index 0.
+    __shared__ unsigned maxima[8],indices[8];
+    const unsigned warp=threadIdx.x/32,lane=threadIdx.x%32;
+    auto best=maxInWarp(bits);
+    auto winner=~maxInWarp(bits==best?~index:0u);
+    if(lane==0) {maxima[warp]=best;indices[warp]=winner;}
+    __syncthreads();
+    if(warp==0) {
+        bits=lane<8?maxima[lane]:0u;
+        index=lane<8?indices[lane]:0xffffffffu;
+        best=maxInWarp(bits);
+        winner=~maxInWarp(bits==best?~index:0u);
+        if(lane==0) {
+            ids[t]=static_cast<int>(winner);
+            scores[t]=best>__float_as_uint(1.0001f)?NAN:p[winner];
+        }
+    }
+}"""
+        if function=="compactBatch":
+            # The two paths share a CTC implementation and validate the entire
+            # input, including unused suffixes, before publishing any tokens.
+            piece=r"""__global__ void compactBatch(const float* p,int classes,bool recover_spaces,
+                             const int* ids,const float* scores,int steps,const Quad* quads,int first,
+                             int cropWidth,Token* tokens,int* counts) {
+    const int row=threadIdx.x;
+    const auto offset=static_cast<std::size_t>(row)*steps;
+    for(int t=0;t<steps;++t)if(!isfinite(scores[offset+t])) { counts[row]=-1;return; }
+    const int width=min(cropWidth,quads[first+row].validWidth);
+    const int limit=min(steps,static_cast<int>(ceilf(steps*width/static_cast<float>(cropWidth))));
+    counts[row]=compactTokens(p+offset*classes,classes,recover_spaces,ids+offset,scores+offset,limit,tokens+offset);
+}"""
         if function in ("argmaxBatch","compactBatch"):
             recognize_pieces.append(piece)
         else:
@@ -3795,8 +3883,8 @@ def build_outputs() -> dict[str, str]:
 
     preprocess_post=_slice_section(PREPROCESS,"__global__ void cropBorder(","__device__ float3 pixel(")
     sampling_body=_slice_section(PREPROCESS,"__device__ float3 pixel(","__global__ void normalize(")
-    preprocess_detect_input=_slice_section(PREPROCESS,"__global__ void normalize(","__global__ void rectifyBatch(")
-    preprocess_recognize=_slice_section(PREPROCESS,"__global__ void rectifyBatch(")
+    preprocess_detect_input=_slice_section(PREPROCESS,"__global__ void normalize(","// Only for short, straight UI text.")
+    preprocess_recognize=_slice_section(PREPROCESS,"// Only for short, straight UI text.")
 
     wrap_normalize=_slice_section(WRAPPERS,"void Normalize(","__global__ void clockLoad(")
     wrap_clock_and_gate=_slice_section(WRAPPERS,"__global__ void clockLoad(","void AtlasSlot(")
@@ -3844,6 +3932,7 @@ def build_outputs() -> dict[str, str]:
         "cuda/ocr_recognize.cu": _unit(
             "#include <okuread/prototype/gpu.hpp>\n"
             '#include "ocr_sampling.cuh"\n'
+            '#include "compact_retries.hpp"\n'
             "#include <cmath>\n"
             "#include <stdexcept>\n",
             [preprocess_recognize, *recognize_pieces],

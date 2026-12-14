@@ -1,10 +1,11 @@
 // Detection stage: ROI/pyramid proposal, tiled/atlas detection, detector
 // lookahead, and seam-window re-detection.
 #include "pipeline_internal.hpp"
+#include "large_type.hpp"
 
 namespace okuread::prototype {
 
-void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
+void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reuse) {
     auto& p = ctx.p;
     const auto& authority = ctx.authority;
     auto& image = ctx.image;
@@ -33,10 +34,11 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
 
     struct Slot { gpu::Region source,core,atlas;int scale{2}; };
     // routed: an original scale-1 lattice tile run for scale-routed groups.
-    struct Work { gpu::DetectorRegion region;int padded_w{},padded_h{},depth{};std::vector<Slot> slots;gpu::Region owner{};bool routed{}; };
+    struct Work { gpu::DetectorRegion region;int padded_w{},padded_h{},depth{};std::vector<Slot> slots;gpu::Region owner{};bool routed{};int detail{-1}; };
     std::deque<Work> work;
     for(const auto& tile:tile_screen({image.width,image.height},scale))work.push_back({{{tile.valid.x,tile.valid.y,tile.valid.width,tile.valid.height},static_cast<int>(scale)},tile.scaled.width,tile.scaled.height,0});
     const bool cascade=bool(p.proposal) && scale==2;
+    const bool previous_tiles=regional_reuse && p.cache.detector.size()!=0;
     const bool region_guard=cascade;
     const bool half_guard=region_guard;
     const bool skip_only=verified::flag(L"OKUREAD_TEST_TILE_SKIP");
@@ -49,7 +51,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         if(2*b.x<r.x+r.width && 2*(b.x+b.width)>r.x && 2*b.y<r.y+r.height && 2*(b.y+b.height)>r.y)full_selected[i]=true;}};
     const auto full_owns=[&](float x,float y){for(size_t i=0;i<original_work.size();++i)if(full_selected[i]){const auto r=original_work[i].region.scaled;
         if(2*x>=r.x && 2*y>=r.y && 2*x<r.x+r.width && 2*y<r.y+r.height)return true;}return false;};
-    std::vector<gpu::Region> guarded_components;
+    std::vector<gpu::Region> guarded_components,source_components;
     auto route=detector_route_policy();route.enabled=route.enabled && region_guard;
     const bool route_components=route.enabled && verified::flag(L"OKUREAD_TEST_ROUTE_COMPONENTS") && on_isolated_test_desktop();
     constexpr int route_infinite=route_no_evidence;
@@ -66,6 +68,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
 
     double stage_a_ms{},region_ms{},pack_ms{};unsigned tiny_calls{},tiny_replay_calls{},half_only_regions{},mixed_regions{};double packed_fraction=1;bool cascade_fallback=false;
     const auto cascade_replay=p.detector.replay_stats();
+    std::vector<gpu::Region> rects;
     if(cascade){
         if(region_guard && (skip_only || lattice || self_check))throw std::logic_error("Region guards require the untrimmed atlas cascade.");
         if(scale!=2 || !p.proposal)throw std::logic_error("Cascade requires private fresh Medium-2.");
@@ -75,26 +78,40 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         // copies); longer lists finish with a second copy and wait.
         constexpr int proposal_readback_prefix=2048,tall_readback_prefix=512;
         auto* count=p.probability_counts.reserve(2);auto* regions=p.probability_regions[0].reserve(capacity);
-        check(cudaMemsetAsync(count,0,sizeof(int),p.stream.get()),"proposal_reset");
         const float threshold=.1F;
-        std::vector<gpu::Region> rects;size_t main_rect_count{};int n{};
+        size_t main_rect_count{};int n{};
         using namespace proposal_geometry;
         bool bound_fired=false;
         const bool check_bound=verified::flag(L"OKUREAD_TEST_PROPOSAL_BOUND_CHECK");
         const bool serial_tall=verified::flag(L"OKUREAD_TEST_SERIAL_TALL");
         const int tall_capacity=int(verified::limit(L"OKUREAD_TEST_TALL_LEVEL_CAPACITY",capacity));
+        // Obtain the small components from the same Tiny labeling pass.
+        // Collect only on the normal two-scale cascade. Serial recovery
+        // and incomplete evidence leave the double-scale fallback intact.
+        const bool measure_type=fast_detector_post && !route.enabled && !ahead &&
+            !probability_evidence && !serial_tall && tall_capacity==capacity &&
+            original_work.size()>=12 && image.width<=16384 && image.height<=16384;
         if(route.enabled){const size_t cells=size_t(route_columns)*route_rows;route_heights=p.route_heights.reserve(cells);
             check(cudaMemsetAsync(route_heights,0x7f,cells*sizeof(int),p.stream.get()),"route_heights_reset");}
         for(int level=0;level<(skip_only?3:half_guard?2:1);++level){
             const int divisor=1<<level;
+            const auto level_tiles=tile_screen({(image.width+divisor-1)/divisor,(image.height+divisor-1)/divisor},1);
+            const bool reuse_proposals=regional_reuse && fast_detector_post && !route.enabled &&
+                !ahead && !diagnostic_trace && !probability_evidence && !serial_tall && tall_capacity==capacity;
             unsigned calls{};
             bool serial=serial_tall;
             bool level_handled=false;
             const size_t guarded_begin=guarded_components.size();const unsigned level_tiny_begin=tiny_calls;
+            verified::ProposalLevel proposals(reuse_proposals,level_tiles.size(),capacity,
+                std::span(p.host_proposal_counts.get()+2,2*verified::ProposalLevel::max_tiles));
             for(;;){
+            if(serial)proposals=verified::ProposalLevel{};
+            const bool collect=measure_type && level==0 && !serial;
+            bool integral=true;
             check(cudaMemsetAsync(count,0,2*sizeof(int),p.stream.get()),"proposal_level_reset");
-            for(const auto& tile:tile_screen({(image.width+divisor-1)/divisor,(image.height+divisor-1)/divisor},1)){
+            for(const auto& tile:level_tiles){
                 if(cancelled())return;
+                if(proposals.reuse(p.cache,image,tile,divisor,threshold,collect))continue;
                 const std::array<std::int64_t,4> shape{1,3,tile.scaled.height,tile.scaled.width};const auto binding=p.proposal->bind(shape);
                 gpu::DetectorRegion region{{tile.valid.x,tile.valid.y,tile.valid.width,tile.valid.height},1};
                 gpu::Normalize(image,region,binding.input,tile.scaled.width,tile.scaled.height,p.stream.get(),divisor);
@@ -104,7 +121,11 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                 if(region_guard && level==0){
                     const int mw=int(binding.output_shape[3]),mh=int(binding.output_shape[2]);
                     auto* tall_count=count+1;if(serial)check(cudaMemsetAsync(tall_count,0,sizeof(int),p.stream.get()),"tall_reset");
-                    gpu::TallComponents(binding.output,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,halo,p.labels.reserve(mw*mh),reinterpret_cast<gpu::Region*>(p.components()),tall_count,p.probability_regions[1].reserve(capacity),serial?capacity:tall_capacity,p.stream.get());
+                    // For integral map steps, the reported height equals the
+                    // kernel's unrounded guard height. On a different model
+                    // shape replay the original, guard-only collector.
+                    if(collect && (mw<=0 || mh<=0 || tile.scaled.width%mw || tile.scaled.height%mh))integral=false;
+                    gpu::TallComponents(binding.output,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,collect?0:halo,p.labels.reserve(mw*mh),reinterpret_cast<gpu::Region*>(p.components()),tall_count,p.probability_regions[1].reserve(capacity),serial?capacity:tall_capacity,p.stream.get());
                     // Same stream and scratch: the heights read this tile's labels before the next tile reuses them.
                     if(route.enabled)gpu::ProposalHeights(p.labels.get(),reinterpret_cast<const gpu::Region*>(p.components()),mw,mh,tile.scaled.width,tile.scaled.height,region,image.height,route_columns,route_rows,route.rule.floor,route_heights,p.stream.get());
                     // Private calibration rows: every level-0 component's source box (numeric only; extra waits).
@@ -121,7 +142,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                     if(tn<0 || tn>capacity){cascade_fallback=true;break;}
                     else if(tn){std::vector<gpu::Region> ts(tn);check(cudaMemcpyAsync(ts.data(),p.probability_regions[1].get(),tn*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"tall_metadata");p.stream.wait();guarded_components.insert(guarded_components.end(),ts.begin(),ts.end());}}
                 }
-
+                proposals.mark(count,p.stream.get());
             }
             if(cascade_fallback)break;
             if(fast_detector_post && region_guard && level==0 && !serial){
@@ -138,22 +159,26 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                 if(route_cells){host_route=p.host_route_heights.reserve(route_cells);check(cudaMemcpyAsync(host_route,route_heights,route_cells*sizeof(int),cudaMemcpyDeviceToHost,p.stream.get()),"route_heights_metadata");}
                 p.stream.wait();
                 if(route_cells)route_min.assign(host_route,host_route+route_cells);
-                const int tn=host_counts[1];
+                int tn=host_counts[1];
                 // The bounded shared list can overflow even when each tile fits.
                 // Replay this level with the original per-tile collector; never
                 // truncate guards or turn a benign aggregate overflow into fallback.
-                if(tn<0 || tn>tall_capacity){
+                if(!integral || tn<0 || tn>tall_capacity-proposals.reused_tall()){
                     serial=true;guarded_components.resize(guarded_begin);tiny_replay_calls+=calls;tiny_calls=level_tiny_begin;calls=0;
                     if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"tall_level_recovery\"}\n");
                     continue;
                 }
-                const int found=host_counts[0];
-                if(found<0 || found>capacity){cascade_fallback=true;level_handled=true;break;}
+                int found=host_counts[0];
+                if(found<0 || found>capacity-proposals.reused_cells()){cascade_fallback=true;level_handled=true;break;}
                 bool remainder=false;
                 if(tn>tall_prefix){check(cudaMemcpyAsync(host_tall+tall_prefix,p.probability_regions[1].get()+tall_prefix,size_t(tn-tall_prefix)*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"tall_level_metadata");remainder=true;}
                 if(found>cell_prefix){check(cudaMemcpyAsync(host_cells+cell_prefix,regions+cell_prefix,size_t(found-cell_prefix)*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"proposal_metadata");remainder=true;}
                 if(remainder)p.stream.wait();
-                if(tn)guarded_components.insert(guarded_components.end(),host_tall,host_tall+tn);
+                proposals.combine(p.cache.detector,host_cells,found,host_tall,tn);
+                if(collect) {
+                    source_components.assign(host_tall,host_tall+tn);
+                    for(const auto& r:source_components)if(r.height>halo)guarded_components.push_back(r);
+                } else if(tn)guarded_components.insert(guarded_components.end(),host_tall,host_tall+tn);
                 const int pad=skip_only?grid*int(verified::limit(L"OKUREAD_TEST_CASCADE_DILATION",padding))*(divisor-1):0;
                 for(int ci=0;ci<found;++ci){const auto r=host_cells[ci];int l=std::max(0,r.x*divisor-pad),t=std::max(0,r.y*divisor-pad);
                     int rr=std::min(image.width,(r.x+r.width)*divisor+pad),bb=std::min(image.height,(r.y+r.height)*divisor+pad);
@@ -206,8 +231,10 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                 check(cudaMemcpyAsync(p.host_proposal_counts.reserve(2),count,sizeof(int),cudaMemcpyDeviceToHost,p.stream.get()),"proposal_count");
                 check(cudaMemcpyAsync(host_cells,regions,size_t(cell_prefix)*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"proposal_prefix");p.stream.wait();
                 found=p.host_proposal_counts.get()[0];
-                if(found<0 || found>capacity){cascade_fallback=true;break;}
+                if(found<0 || found>capacity-proposals.reused_cells()){cascade_fallback=true;break;}
                 if(found>cell_prefix){check(cudaMemcpyAsync(host_cells+cell_prefix,regions+cell_prefix,size_t(found-cell_prefix)*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"proposal_metadata");p.stream.wait();}
+                int no_tall{};
+                proposals.combine(p.cache.detector,host_cells,found,nullptr,no_tall);
                 cells.assign(host_cells,host_cells+found);
             }else{
                 check(cudaMemcpyAsync(&found,count,sizeof(int),cudaMemcpyDeviceToHost,p.stream.get()),"proposal_count");p.stream.wait();
@@ -397,6 +424,67 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
     }
         }else if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"cascade_proposals\",\"tiny_calls\":%u,\"tiny_replay_calls\":%u,\"cells\":%d,\"groups\":0,\"slots\":0,\"fraction\":1.0,\"fallback\":true,\"stage_a_ms\":%.6f,\"region_ms\":0.0}\n",tiny_calls,tiny_replay_calls,n,stage_a_ms);
     }
+    // A full fallback still covers every pixel. When Tiny found a dense
+    // field of large type, use native pixels instead of doubling both axes.
+    // Recompute from the current whole-image proposals on every refresh.
+    const auto native_lattice=cascade_fallback?
+        large_type::native_grid(source_components,{image.width,image.height}):std::nullopt;
+    large_type::NativeGrid::Detections detail_detected{};
+    if(native_lattice) {
+        const auto xx=large_type::clear_axis(source_components,image.width,true);
+        const auto yy=large_type::clear_axis(source_components,image.height,false);
+        work.clear();
+        // Run the small labels first. The work queue retains this order on
+        // cache hits, lookahead and subdivision of an overflowing tile.
+        for(int i=0;i<native_lattice->count;++i) {
+            const auto r=native_lattice->patch({image.width,image.height},i);
+            work.push_back({{{2*r.x,2*r.y,2*r.width,2*r.height},2},
+                2*native_lattice->context_width(),2*native_lattice->context_height(),0});
+            work.back().detail=i;
+        }
+        for(const auto y:yy)for(const auto x:xx)
+            work.push_back({{{x.origin,y.origin,x.valid,y.valid},1},x.padded,y.padded,0});
+    }
+    // A large connected proposal can force the full lattice even when
+    // several of its tiles are blank. Tiny evidence only decides whether
+    // to pay for the proof. It can never justify skipping a tile.
+    const size_t grid_cells=size_t(route_columns)*route_rows;
+    if(!native_lattice && cascade_fallback && fast_detector_post && work.size()>=12 && grid_cells<=32768 &&
+       !skip_only && !lattice && !self_check && !probability_evidence && !ahead) {
+        const auto no_proposal=[&](const Work& item) {
+            const auto r=item.region.scaled;
+            return std::none_of(rects.begin(),rects.end(),[&](gpu::Region b) {
+                return 2*b.x<r.x+r.width && 2*(b.x+b.width)>r.x &&
+                       2*b.y<r.y+r.height && 2*(b.y+b.height)>r.y;
+            });
+        };
+        if(std::any_of(work.begin(),work.end(),no_proposal)) {
+            if(cancelled())return;
+            // Tiny has finished with the labels and route-height scratch.
+            // One count and bounded cell indices, never image pixels.
+            auto *device=p.labels.get();
+            auto *host=p.host_route_heights.reserve(1+grid_cells);
+            const auto bytes=(1+grid_cells)*sizeof(int);
+            check(cudaMemsetAsync(device,0,bytes,p.stream.get()),"clear_edge_cells");
+            gpu::TextGate(image,1,1,device,device+1,static_cast<int>(grid_cells),p.stream.get());
+            check(cudaGetLastError(),"uniform_tile_gate");
+            check(cudaMemcpyAsync(host,device,bytes,cudaMemcpyDeviceToHost,p.stream.get()),"edge_cell_metadata");
+            p.stream.wait();
+            if(cancelled())return;
+            std::vector<std::uint8_t> edges(grid_cells);
+            const int count=host[0];
+            bool valid=count>=0 && size_t(count)<=grid_cells;
+            for(int i=1;valid && i<=count;++i) {
+                const auto cell=size_t(host[i]);
+                if(cell>=grid_cells || edges[cell])valid=false;
+                else edges[cell]=1;
+            }
+            if(valid)std::erase_if(work,[&](const Work& item) {
+                return !item.owner.width && item.slots.empty() && !item.routed && item.region.scale==2 &&
+                       regionalproof::uniform_detector_tile(item.region,image.width,image.height,edges);
+            });
+        }
+    }
     const bool roi_gate=verified::flag(L"OKUREAD_TEST_ROI_GATE");
     const auto roi_replay_before=p.detector.replay_stats();
     if(roi_gate){
@@ -545,6 +633,38 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
     // reads of the shared map or labels after the wait take part.
     const bool lookahead_allowed=fast_detector_post && !verified::flag(L"OKUREAD_TEST_NO_DETECTOR_LOOKAHEAD") && !p.cache.enabled && !ahead &&
         !probability_evidence && !self_check && !diagnostic_trace;
+    // The proposal planner still covers the whole current frame. Reuse the
+    // raw Medium packet before ownership, border recovery and merging.
+    // All consumers of the shared probability map must have finished on GPU.
+    const bool reuse_tiles=regional_reuse && cascade && fast_detector_post && !ahead &&
+        !probability_evidence && !self_check && !diagnostic_trace;
+    const auto tile_key=[&](const Work& item,verified::Digest& key){
+        if(!reuse_tiles || item.slots.size()>gpu::pack_capacity || item.slots.size()>gpu::slot_border_capacity)return false;
+        auto descriptor=authority;
+        verified::string(descriptor,"cascade-medium-tile-borders-v1");
+        verified::u64(descriptor,item.padded_w);verified::u64(descriptor,item.padded_h);
+        const auto add=[&](gpu::Region r){
+            verified::u64(descriptor,r.x);verified::u64(descriptor,r.y);
+            verified::u64(descriptor,r.width);verified::u64(descriptor,r.height);
+        };
+        add(item.region.scaled);verified::u64(descriptor,item.region.scale);
+        verified::u64(descriptor,item.slots.size());
+        if(item.slots.empty()){
+            gpu::Region sampled{};
+            return regionalproof::detector(item.region,image.width,image.height,sampled) &&
+                p.cache.regional(descriptor,std::span(&sampled,1),key);
+        }
+        // AtlasSlots clamps *both* bilinear neighbours to each source
+        // rectangle. Every slot, including its halo, affects the same map.
+        if(cascade_fallback)return false;
+        std::array<gpu::Region,gpu::pack_capacity> sources;
+        for(size_t i=0;i<item.slots.size();++i){
+            const auto& slot=item.slots[i];
+            add(slot.source);add(slot.atlas);add(slot.core);verified::u64(descriptor,slot.scale);
+            sources[i]=slot.source;
+        }
+        return p.cache.regional(descriptor,std::span(sources.data(),item.slots.size()),key);
+    };
     const auto same_tile=[](const Work& a,const Work& b){
         const auto same_region=[](gpu::Region l,gpu::Region r){return l.x==r.x && l.y==r.y && l.width==r.width && l.height==r.height;};
         if(!same_region(a.region.scaled,b.region.scaled) || a.region.scale!=b.region.scale || a.padded_w!=b.padded_w || a.padded_h!=b.padded_h ||
@@ -558,6 +678,9 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         if(work.empty() || logical_detector_calls>=4096)return;
         const auto& item=work.front();
         if(item.padded_w!=done.padded_w || item.padded_h!=done.padded_h || item.slots.size()>static_cast<size_t>(gpu::slot_border_capacity))return;
+        // Never issue speculative inference for the next verified hit.
+        verified::Digest key{};
+        if(previous_tiles && tile_key(item,key) && p.cache.detector.contains(key))return;
         const int b=next_buffer;next_buffer^=1;
         if(item.slots.empty())gpu::Normalize(image,item.region,binding.input,item.padded_w,item.padded_h,p.stream.get());
         else{check(cudaMemsetAsync(binding.input,0,3ULL*item.padded_w*item.padded_h*sizeof(float),p.stream.get()),"atlas_clear");pack_atlas(item,binding.input,b);}
@@ -598,6 +721,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
             check(cudaGetLastError(),"detector_preprocess");detector_prepared=true;};
         const auto map_h=static_cast<int>(binding.output_shape[2]),map_w=static_cast<int>(binding.output_shape[3]);
         verified::Digest detector_key{};verified::Bytes detector_payload,detector_proof;bool detector_hit=false;
+        const bool regional_tile=tile_key(current,detector_key);
+        if(regional_tile && !prefetched)detector_hit=p.cache.detector.get(detector_key,detector_payload);
         if(p.cache.enabled){
             auto descriptor=authority;verified::string(descriptor,"detector-local-status-quads-v1");
             for(auto d:shape)verified::u64(descriptor,d);verified::u64(descriptor,roi.width);verified::u64(descriptor,roi.height);
@@ -661,14 +786,18 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         if(!detector_hit && !detector_prepared && !prefetched)prepare_detector();
         if(detector_hit && !detector_prepared && !ahead)++p.cache.det_preprocess_skipped;
         if(detector_hit && verified::flag(L"OKUREAD_TEST_CACHE_TRUNCATE"))detector_payload.resize(1);
-        const bool batch_slot_borders=fast_detector_post && !detector_hit && region_guard && !cascade_fallback && !current.slots.empty() && current.slots.size()<=static_cast<size_t>(gpu::slot_border_capacity);
+        const bool batch_slot_borders=fast_detector_post && (!detector_hit || regional_tile) && region_guard &&
+            !cascade_fallback && !current.slots.empty() && current.slots.size()<=static_cast<size_t>(gpu::slot_border_capacity);
+        const size_t border_bytes=regional_tile && batch_slot_borders?current.slots.size()*sizeof(int):0;
         if(detector_hit && detector_payload.empty() && ahead) {
             // Status already copied; recursion below handles overflow.
         }else if(detector_hit){
             if(detector_payload.size()<sizeof(gpu::DetectionStatus))throw std::runtime_error("Truncated cached detector status.");
             std::memcpy(&host_packet->status,detector_payload.data(),sizeof(gpu::DetectionStatus));
             const int n=host_packet->status.eligible;
-            if(n<0||n>gpu::detection_capacity||detector_payload.size()!=sizeof(gpu::DetectionStatus)+size_t(n)*sizeof(gpu::Quad))throw std::runtime_error("Invalid cached detector count.");
+            if(n<0||n>gpu::detection_capacity||detector_payload.size()!=sizeof(gpu::DetectionStatus)+size_t(n)*sizeof(gpu::Quad)+border_bytes)throw std::runtime_error("Invalid cached detector count.");
+            if(border_bytes)std::memcpy(p.host_slot_touched[packet_buffer].reserve(current.slots.size()),
+                detector_payload.data()+detector_payload.size()-border_bytes,border_bytes);
             std::memcpy(host_packet->quads,detector_payload.data()+sizeof(gpu::DetectionStatus),size_t(n)*sizeof(gpu::Quad));if(!ahead)++p.cache.det_hits;
         }else{
         if(!prefetched){
@@ -745,7 +874,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
             auto left=roi,right=roi;
             if(horizontal) { left.width=right.width=half;right.x+=extent-half; }
             else { left.height=right.height=half;right.y+=extent-half; }
-            for(const auto part:{left,right}){Work piece{{part,current.region.scale},((part.width+31)/32)*32,((part.height+31)/32)*32,current.depth+1};piece.routed=current.routed;work.push_front(piece);}
+            for(const auto part:{left,right}){Work piece{{part,current.region.scale},((part.width+31)/32)*32,((part.height+31)/32)*32,current.depth+1};piece.routed=current.routed;piece.detail=current.detail;work.push_front(piece);}
             continue;
         }
         result.eligible_components+=static_cast<unsigned>(eligible);
@@ -753,9 +882,10 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         if(!detector_hit && !fast_detector_post && eligible){
             check(cudaMemcpyAsync(host_quads_ptr,(p.detector_packet.get()+packet_buffer)->quads,static_cast<size_t>(eligible)*sizeof(gpu::Quad),cudaMemcpyDeviceToHost,p.stream.get()),"bounded_quad_metadata");p.stream.wait();
         }
-        if(p.cache.enabled && !detector_hit){
+        if((p.cache.enabled || regional_tile) && !detector_hit){
             if(cancelled())return;
             verified::Bytes payload;verified::append(payload,&status,sizeof(status));verified::append(payload,host_quads_ptr,static_cast<size_t>(eligible)*sizeof(gpu::Quad));
+            if(border_bytes)verified::append(payload,p.host_slot_touched[packet_buffer].get(),border_bytes);
             p.cache.detector.put(detector_key,payload);
         }
         if(p.cache.enabled)p.cache.remember(detector_proof,detector_key);
@@ -810,6 +940,11 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                 q.xy[k*2]=std::clamp((q.xy[k*2]+roi.x)/qs,0.0F,static_cast<float>(image.width));
                 q.xy[k*2+1]=std::clamp((q.xy[k*2+1]+roi.y)/qs,0.0F,static_cast<float>(image.height));
             }
+            if(native_lattice && native_lattice->count) {
+                const auto s=bounds(q.xy);
+                if(!native_lattice->accepts(current.detail,(s.left+s.right)/2,(s.top+s.bottom)/2,detail_detected))
+                    continue;
+            }
             if(current.routed){const auto s=bounds(q.xy);const float cx=(s.left+s.right)/2,cy=(s.top+s.bottom)/2;if(!routed_owns(cx,cy) || full_owns(cx,cy))continue;}
             auto& curve=q.ribbon;
             if(curve.valid || curve.unsupported) {
@@ -839,6 +974,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
             if(curve.unsupported)continue;
             if(width(q)<2 || height(q)<2)continue;
             q.validWidth=std::max(1,static_cast<int>(std::ceil(48*width(q)/height(q))));
+            if(current.detail>=0)detail_detected[current.detail]=true;
             if(detect)detect(q,false,edge);
             observation(atlas_candidates,candidates,candidate_index,{q,edge,false,false,false,clipped,cut,tile_ends},!current.slots.empty());
         }
@@ -894,7 +1030,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
         auto sheets=seam_sheets(planned,seam_tensor_w,seam_tensor_h,pack_seam_windows);
         for(size_t sheet_index=0;sheet_index<sheets.size();++sheet_index) {
             if(cancelled())return;
-            if(result.detector_calls>=4096)break;
+            if((reuse_tiles?logical_detector_calls+seam_calls+seam_cache_hits:result.detector_calls)>=4096)break;
             const auto sheet=sheets[sheet_index]; // a copy: an overflow below appends to `sheets`
             const std::array<std::int64_t,4> shape{1,3,sheet.rows,sheet.columns};const auto binding=p.detector.bind(shape);
             const auto map_h=static_cast<int>(binding.output_shape[2]),map_w=static_cast<int>(binding.output_shape[3]);
@@ -909,8 +1045,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
             };
             verified::Digest sheet_key{};
             verified::Bytes sheet_payload,sheet_proof;
-            bool prepared=false,hit=false;
-            if(p.cache.enabled) {
+            bool prepared=false,hit=false,regional_sheet=false;
+            if(p.cache.enabled || reuse_tiles) {
                 auto descriptor=authority;
                 verified::string(descriptor,"seam-sheet-flat-status-quads-v1");
                 for(auto dimension:shape)verified::u64(descriptor,dimension);
@@ -926,13 +1062,19 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
                     verified::u64(source_descriptor,slot.rows);
                     verified::u64(source_descriptor,slot.divisor);
                 }
-                if(!p.cache.key(source_descriptor,sheet_key,sheet_proof)) {
+                if(reuse_tiles) {
+                    std::array<gpu::Region,gpu::window_slot_capacity> sampled;
+                    bool bounded=true;
+                    for(int i=0;i<layout.count && bounded;++i)
+                        bounded=regionalproof::window(layout.slot[i],image.width,image.height,sampled[i]);
+                    regional_sheet=bounded && p.cache.regional(source_descriptor,std::span(sampled.data(),size_t(layout.count)),sheet_key);
+                }else if(!p.cache.key(source_descriptor,sheet_key,sheet_proof)) {
                     prepare_sheet();prepared=true;
                     const auto bytes=3ULL*sheet.columns*sheet.rows*sizeof(float);
                     sheet_key=p.cache.fingerprint(binding.input,bytes,descriptor,p.stream);
                 }
                 if(cancelled())return;
-                hit=p.cache.detector.get(sheet_key,sheet_payload);
+                hit=(p.cache.enabled || regional_sheet) && p.cache.detector.get(sheet_key,sheet_payload);
             }
             auto* host_packet=p.host_detector_packet[0].get();
             if(hit) {
@@ -960,7 +1102,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx) {
             }
             const auto status=host_packet->status;const int eligible=status.eligible;
             if(status.invalid_probability || eligible<0 || eligible>map_w*map_h)throw std::runtime_error("Detector probability or capacity metadata is invalid.");
-            if(p.cache.enabled && eligible<=gpu::detection_capacity) {
+            if((p.cache.enabled || regional_sheet) && eligible<=gpu::detection_capacity) {
                 if(!hit) {
                     verified::append(sheet_payload,&status,sizeof(status));
                     verified::append(sheet_payload,host_packet->quads,static_cast<size_t>(eligible)*sizeof(gpu::Quad));

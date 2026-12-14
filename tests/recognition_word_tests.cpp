@@ -1,5 +1,10 @@
 #include "recognition_words.hpp"
+#include "compact_retries.hpp"
 #include "detection_merge.hpp"
+#include "verified_region.hpp"
+#include "large_type.hpp"
+#include "verified_proposals.hpp"
+#include "verified_recognition.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -30,6 +35,616 @@ bool same(const std::vector<Word>& a,const std::vector<Word>& b) {
     }
     return true;
 }
+void medium_tail_contract() {
+    const std::array<size_t,10> order{5,1,4,6,3,8,2,7,0,9};
+    RecognizerCall call{};
+    call.count=gpu::recognition_batch;
+    check(medium_tail(call,order).empty(),"full direct batches stay separate");
+    call.count=2;
+    check(medium_tail(call,order).empty(),"an intermediate batch cannot skip later crops");
+    call.first=8;
+    const auto tail=medium_tail(call,order);
+    check(tail.size()==2 && tail[0]==0 && tail[1]==9,"direct tail carries original crop indices");
+    std::vector<size_t> retries{5,1,4,6,3,8,2,7};
+    const auto compact=compact_retries::take_short(retries,[](size_t i){return i==3?500:60;});
+    retries.push_back(compact.front()); // an uncertain crop being rechecked
+    retries.insert(retries.end(),tail.begin(),tail.end());
+    check(retries==std::vector<size_t>{3,5,0,9},"direct rows follow full-width retries and rechecks");
+    call.packed=true;
+    check(medium_tail(call,order).empty(),"a packed crop cannot join independent retries");
+    call.packed=false;
+    call.width=512;
+    check(medium_tail(call,order).empty(),"a different binding cannot share the full-width call");
+    call.first=2;
+    call.count=gpu::recognition_batch;
+    call.width=gpu::pack_width;
+    check(medium_tail(call,order).empty(),"a full final call has no spare slots");
+}
+
+void compact_retry_contract() {
+    using namespace compact_retries;
+    constexpr size_t cache_limit=(1536ULL-128)*1024*1024;
+    check(verified::State::fits_budget(cache_limit-1) && !verified::State::fits_budget(cache_limit) &&
+          !verified::State::fits_budget(std::numeric_limits<size_t>::max()),
+          "later accelerators preserve cache headroom even at the memory limit");
+    const auto verify=[]<class Map>(Map) {
+        constexpr auto indices=Map::indices();
+        bool valid=true;
+        for(size_t i=0;i<indices.size();++i) {
+            const int source=indices[i];
+            valid=valid && source>=0 && source<Map::columns;
+            if(int(i)<Map::plateau)valid=valid && source==int(i);
+            else if(int(i)>=int(indices.size())-Map::edge)
+                valid=valid && int(indices.size()-i)==Map::columns-source;
+            else valid=valid && source==Map::plateau;
+        }
+        check(valid,"padding preserves the entire prefix, constant interior and right edge");
+        check(Map::max_valid>=valid_limit,"every expanded column samples only padding");
+    };
+    verify(ChannelGate{});
+    verify(Attention{});
+    check(!eligible(0) && eligible(1) && eligible(valid_limit) && !eligible(valid_limit+1),
+          "only short positive widths have a complete padding halo");
+    bool same_steps=true;
+    for(int w=1;w<=valid_limit;++w) {
+        const auto steps=[](int width,int columns) {return int(std::ceil(float(columns/8*width)/columns));};
+        same_steps=same_steps && steps(w,readout_width)==steps(w,full_width);
+    }
+    check(same_steps,"short readout and full CTC decode have the same valid length");
+    std::vector<size_t> order{2,1,4,0,3};
+    constexpr int widths[]{full_width,valid_limit,1,valid_limit+1,valid_limit-1};
+    const auto narrow=take_short(order,[&](size_t i){return widths[i];});
+    check(narrow==std::vector<size_t>{2,1,4} && order==std::vector<size_t>{0,3},
+          "retry partition preserves crop identities and order in both plans");
+    order={1};
+    const auto isolated=take_short(order,[&](size_t i){return widths[i];});
+    check(isolated==std::vector<size_t>{1} && order.empty(),"retry routing is independent of neighbouring misses");
+    check(borderline(.8F) && borderline(.79F) && borderline(.81F) && !borderline(.6F) && !borderline(.98F),
+          "uncertainty on either side of the acceptance threshold requests full-width verification");
+    std::vector<Word> words;
+    check(needs_full_width(words),"an empty short prediction must be checked at full width");
+    words.resize(2);
+    words[0].confidence=.98F;
+    words[1].confidence=.79F;
+    check(needs_full_width(words),"a borderline second word also requires a wide retry");
+    words[1].confidence=.99F;
+    check(!needs_full_width(words),"a confident short result completes without a second pass");
+}
+
+void label_retry_contract() {
+    {
+        const std::array<int,4> widths{70,82,94,48};
+        auto calls=plan_recognizer_calls(widths,1,widths.size(),true,48);
+        auto& last=calls.back();
+        const auto original=last;
+        check(append_independent_row(last,103) && last.rows()==original.rows()+1 &&
+              last.count==original.count+1 && last.slot_of[original.count]==original.layout.slots,
+              "a spare row carries an independent crop after the packed tail");
+        const auto& slot=last.layout.slot[original.layout.slots];
+        check(slot.crop==4 && slot.row==original.rows() && slot.offset==0 && slot.width==103 &&
+              last.layout.rowFirst[last.rows()]==last.layout.slots,
+              "appended row has absolute geometry, its own blank prefix and a valid end");
+        for(int k=0;k<original.layout.slots;++k) {
+            const auto& before=original.layout.slot[k];const auto& after=last.layout.slot[k];
+            check(before.crop==after.crop && before.row==after.row && before.offset==after.offset &&
+                  before.width==after.width && last.slot_of[k]==original.slot_of[k],
+                  "existing packed cells stay in the same rows and columns");
+        }
+        check(!append_independent_row(last,0) && !append_independent_row(last,gpu::pack_width+1),
+              "invalid widths do not consume spare rows");
+        for(int j=last.rows();j<gpu::recognition_batch;++j)check(append_independent_row(last,64),"fill last partly used batch");
+        check(!append_independent_row(last,64) && last.rows()==gpu::recognition_batch,"never overflow a binding");
+        auto direct=plan_recognizer_calls(widths,0,widths.size(),false,0).front();
+        check(!append_independent_row(direct,96),"unpacked rows keep the standalone path");
+        auto q=quad();q.validWidth=180;
+        FlatReading reading{q,{},false};
+        check(!reading.matches(q),"pending fallback may not cancel a real retry");
+        reading.ready=true;check(reading.matches(q),"a verified blank can complete the same flat crop");
+        auto other=q;other.xy[0]+=.001F;check(!reading.matches(other),"merged or displaced windows require a new read");
+        other=q;other.validWidth++;check(!reading.matches(other),"the valid CTC length must match");
+        other=q;other.internalEdges=2;check(!reading.matches(other),"exclude cut windows");
+        other=q;other.ribbon.valid=true;check(!reading.matches(other),"exclude curves");
+        other=q;other.ribbon.unsupported=true;check(!reading.matches(other),"exclude unsupported curves");
+    }
+    {
+        auto box=quad();
+        box.validWidth=48;box.score=.79F;
+        std::vector<gpu::Quad> group(64,box);
+        for(size_t i=16;i<group.size();++i)group[i].score=.8F;
+        check(square_label_group(group),"sixteen weak square crops can occupy a quarter of the group");
+        check(!square_label_group(std::span(group).first(15)),"short groups retain the ordinary view");
+        group[15].score=.8F;
+        check(!square_label_group(group),"strong calendar entries do not trigger a closer view");
+        group[15].score=.79F;group.emplace_back();
+        check(!square_label_group(group),"a few weak labels on a larger page stay at the normal scale");
+        const auto small=sample_square_label(box,false),medium=sample_square_label(box,true);
+        const auto almost=[](float x,float y){return std::abs(x-y)<.001F;};
+        check(box.validWidth==48 && box.xy[0]==10 && small.validWidth==60 && medium.validWidth==55 &&
+              almost(small.xy[0],106) && almost(small.xy[1],31.6F) && almost(small.xy[4],314) &&
+              almost(medium.xy[0],90) && almost(medium.xy[1],30) && almost(medium.xy[4],330),
+              "each model sees a fresh inset of the tilted source crop");
+        for(int w:{43,44,60,61}) {
+            box.validWidth=w;
+            check(square_label(box)==(w==44 || w==60),"square labels respect both width limits");
+        }
+        box.validWidth=48;
+        for(float h:{13.F,14.F,48.F,49.F}) {
+            box.xy[7]=box.xy[1]+h;
+            check(square_label(box)==(h==14 || h==48),"square labels respect both height limits");
+        }
+        box.xy[7]=60;
+        box.internalEdges=1;check(!square_label(box),"split text preserves its context");
+        box.internalEdges=0;box.ribbon.valid=true;check(!square_label(box),"curved text retains its geometry");
+        box.ribbon.valid=false;box.ribbon.unsupported=true;check(!square_label(box),"declined curves stay flat");
+        std::vector<Word> retry(1);
+        retry[0].text="B";retry[0].confidence=.8F;
+        check(conflicting_glyph('A',retry) && !conflicting_glyph('B',retry) && !conflicting_glyph(0,retry),
+              "require an uncertain single character and disagreement");
+        retry[0].confidence=.9F;
+        check(!conflicting_glyph('A',retry),"independent confident retry is accepted");
+        retry[0].confidence=.81F;retry[0].text="AB";
+        check(!conflicting_glyph('A',retry),"never veto longer text");
+        retry[0].text="B";retry.emplace_back();
+        check(!conflicting_glyph('A',retry) && !conflicting_glyph('A',{}),"multi-word and empty results bypass the veto");
+    }
+    {
+        const auto original=quad();
+        auto sample=original;sample.validWidth=96;
+        sample_short_label(sample);
+        check(sample.validWidth==130 && sample.xy[1]==24 && sample.xy[3]==34 &&
+              sample.xy[5]==66 && sample.xy[7]==56 && sample.xy[0]==10 && sample.xy[4]==410,
+              "short-label resampling follows both side edges of the tilted quad");
+        auto tiny=original;
+        tiny.xy[7]=tiny.xy[1]+9;tiny.xy[5]=tiny.xy[3]+9;tiny.validWidth=80;
+        const auto unscaled=tiny;
+        sample_short_label(tiny);
+        check(tiny.validWidth==96 && std::equal(std::begin(tiny.xy),std::end(tiny.xy),std::begin(unscaled.xy)),
+              "tiny labels retain their full vertical crop");
+        tiny.validWidth=81;sample_short_label(tiny);
+        check(tiny.validWidth==81,"tiny captions stay at their original width");
+        tiny.validWidth=64;tiny.xy[7]=tiny.xy[1];sample_short_label(tiny);
+        check(tiny.validWidth==64,"a degenerate quad cannot trigger resampling");
+        for(int mode=0;mode<6;++mode) {
+            auto skipped=original;skipped.validWidth=80;
+            if(mode==0)skipped.validWidth=97;
+            if(mode==1)skipped.internalEdges=1;
+            if(mode==2)skipped.ribbon.valid=true;
+            if(mode==3)skipped.ribbon.unsupported=true;
+            if(mode==4)skipped.xy[7]+=9;
+            if(mode==5)skipped.validWidth=0;
+            const auto before=skipped;
+            sample_short_label(skipped);
+            check(before.validWidth==skipped.validWidth &&
+                  std::equal(std::begin(before.xy),std::end(before.xy),std::begin(skipped.xy)),
+                  "long, split, curved, unsupported and tall samples retain the full field");
+        }
+    }
+    // The source order, retry order and model order differ. Check all
+    // three mappings and the short direct sample in the last batch.
+    std::vector<gpu::Quad> crops(27,quad());
+    for(auto& q:crops)q.validWidth=80;
+    crops[4].validWidth=16;
+    crops[7].validWidth=320;
+    crops[8].validWidth=321;
+    crops[9].ribbon.valid=true;
+    crops[10].internalEdges=1;
+    crops[11].ribbon.unsupported=true;
+    crops[12].validWidth=2048;
+    const std::array<size_t,12> retry{0,6,3,4,5,7,8,9,10,11,12,2};
+    const std::array<size_t,1> direct{1};
+    const auto plan=plan_label_retries(retry,direct,crops);
+    check(plan.calls.size()==1 && plan.order==std::vector<size_t>{4,0,6,3,5,2,7,8,9,10,11,12,1},
+          "width order is stable and the direct row follows independent retries");
+    if(!plan.calls.empty()){
+        const auto& call=plan.calls.front();
+        check(call.layout.rows==7 && call.layout.slots==13 && call.layout.rowFirst[1]==7,
+              "one shared label row leaves separate rows for long, curved, split and direct samples");
+        for(size_t i=0;i<plan.order.size();++i) {
+            const auto& slot=call.layout.slot[call.slot_of[i]];
+            check(slot.crop==int(i) && slot.width==packed_crop_width(crops[plan.order[i]].validWidth),
+                  "each slot decodes from the uploaded geometry of its original crop");
+            if(i>=7)check(!slot.offset && slot.row==int(i)-6,"standalone rows use the original left edge");
+        }
+    }
+    check(plan_label_retries(std::span(retry).first(7),direct,crops).order.empty(),
+          "a single Medium batch stays unchanged");
+    crops[7].validWidth=321;
+    for(const auto i:{0,6,3,5,2})crops[i].validWidth=500;
+    check(plan_label_retries(retry,direct,crops).order.empty(),"one short retry cannot benefit from packing");
+    crops[3].validWidth=90;
+    check(plan_label_retries(retry,direct,crops).order.empty(),"two sharing crops without a launch saving stay apart");
+
+    // Cover many tail lengths and both sides of the slot and row limits.
+    std::vector<size_t> pending;
+    crops.clear();
+    for(unsigned i=0;i<301;++i) {
+        auto q=quad();q.validWidth=i%7?int(i*107%320)+1:900;
+        crops.push_back(q);pending.push_back(i);
+        const auto mixed=plan_label_retries(pending,{},crops);
+        if(mixed.calls.empty())continue;
+        auto restored=mixed.order;
+        std::sort(restored.begin(),restored.end());
+        check(restored==pending && mixed.calls.size()<(pending.size()+7)/8,
+              "the mixed plan keeps every retry exactly once and saves a batch");
+        size_t seen{};
+        for(const auto& call:mixed.calls) {
+            check(call.first==seen && call.count && call.count<=gpu::pack_capacity &&
+                  call.rows()<=gpu::recognition_batch,"bounded contiguous retry layout");
+            for(size_t j=0;j<call.count;++j){
+                const auto& s=call.layout.slot[call.slot_of[j]];
+                check(s.crop==int(seen+j) && s.offset+s.width<=gpu::pack_width &&
+                      (s.width<=320 || (!s.offset && call.layout.rowFirst[s.row+1]-call.layout.rowFirst[s.row]==1)),
+                      "whole-row reservations survive later batches");
+            }
+            seen+=call.count;
+        }
+        check(seen==pending.size(),"all planned slots were emitted");
+    }
+}
+
+void packed_row_cache_contract() {
+    using namespace verified;
+    constexpr int steps=gpu::pack_width/8;
+    // Two complete calls, two crops per row. The first slot of each row
+    // carries a blank's weakest confidence, which also controls retries.
+    std::vector<int> widths(32,472);
+    const auto calls=plan_recognizer_calls(widths,0,widths.size(),true,32);
+    check(calls.size()==2 && calls[1].rows()==8,"two packed Small calls");
+    Cache cache(32,1024*1024,true);
+    constexpr size_t batch_size=gpu::recognition_batch*steps;
+    std::array<int,PackedRows::count_capacity> counts{};
+    std::array<gpu::Token,PackedRows::group_calls*batch_size> tokens{};
+    unsigned submitted{};
+    std::vector<int> processed;
+    std::vector<std::pair<gpu::PackLayout,TokenPacket>> pending;
+    std::vector<size_t> waits;
+    const auto submit=[&](const gpu::PackLayout& plan,size_t slot,size_t offset) {
+        ++submitted;
+        check(slot==pending.size() && slot<PackedRows::group_calls && offset+plan.slots<=counts.size(),
+              "batched downloads stay in their reserved host spans");
+        TokenPacket packet{std::span(counts).subspan(offset,plan.slots),
+                           std::span(tokens).subspan(slot*batch_size,plan.rows*steps)};
+        pending.emplace_back(plan,packet);
+        return packet;
+    };
+    const auto finish=[&](size_t queued) {
+        // Simulate an asynchronous copy. Reading a packet before the wait
+        // would expose data from a previous group or a zero-filled packet.
+        check(queued==pending.size() && queued,"every scheduled download has a matching wait");
+        waits.push_back(queued);
+        for(const auto& [plan,packet]:pending)for(int k=0;k<plan.slots;++k) {
+            const auto& slot=plan.slot[k];processed.push_back(slot.crop);
+            packet.counts[k]=slot.crop%2;
+            packet.tokens[slot.row*steps+slot.offset/8]={slot.crop+1,0,0,.25F+slot.crop/128.F};
+        }
+        pending.clear();
+    };
+    bool changed=false;
+    const auto prove=[&](std::span<const gpu::PackSlot> slots,Digest& key) {
+        key.back()=static_cast<unsigned char>(slots[0].crop);
+        if(changed && slots[0].crop==4)key[9]=1;
+        return !changed || slots[0].crop!=28;
+    };
+    const auto verify=[&](PackedRows& rows) {
+        for(size_t i=0;i<calls.size();++i) {
+            const auto& call=calls[i];
+            check(rows.gather(cache,calls,i,steps,prove,submit,finish,[]{return false;}),"packed cache schedule");
+            const auto packet=rows.packet(i);
+            for(int j=0;j<int(call.count);++j) {
+                const auto* item=call_tokens(call,j,packet.tokens.data(),steps);
+                const int crop=int(call.first)+j;
+                check(packet.counts[call.slot_of[j]]==crop%2 && item->id==crop+1 &&
+                      item->confidence==.25F+crop/128.F,"packed scatter preserves sample and blank score");
+            }
+        }
+    };
+    PackedRows fresh;verify(fresh);
+    check(submitted==2 && !fresh.hits && cache.size()==16 && waits==std::vector<size_t>{2},
+          "cold packed rows use both calls with one wait");
+    submitted=0;processed.clear();changed=true;
+    PackedRows partial;verify(partial);
+    check(submitted==1 && partial.hits==14 && processed==std::vector<int>{4,5,28,29},
+          "changed rows from different calls run together with their original neighbours");
+    submitted=0;processed.clear();
+    PackedRows unproved;verify(unproved);
+    check(submitted==1 && unproved.hits==15 && processed==std::vector<int>{28,29},
+          "unproved packed row never enters the cache");
+    changed=false;submitted=0;
+    PackedRows restored;verify(restored);
+    check(!submitted && restored.hits==16,"return to original rows does no inference");
+    cache.clear();
+    PackedRows cancelled;
+    check(!cancelled.gather(cache,calls,0,steps,prove,submit,finish,[]{return true;}) && !submitted && !cache.size(),
+          "cancel before row planning leaves no partial hits");
+    PackedRows interrupted;
+    waits.clear();
+    check(!interrupted.gather(cache,calls,0,steps,prove,submit,finish,[&]{return submitted!=0;}) &&
+          submitted==1 && !cache.size() && pending.empty() && waits==std::vector<size_t>{1},
+          "cancel after enqueue drains the outstanding download without caching it");
+    const auto unkeyed=[](auto,auto&){return false;};
+    for(const auto width:{1,480,1024}){
+        const std::vector<int> many(641,width);
+        const auto plan=plan_recognizer_calls(many,0,many.size(),true,32);
+        PackedRows burst;
+        waits.clear();
+        for(size_t i=0;i<plan.size();++i){
+            check(burst.gather(cache,plan,i,steps,unkeyed,submit,finish,[]{return false;}),"bounded grouped calls");
+            auto result=burst.packet(i);
+            for(size_t n=0;n<plan[i].count;++n)
+                check(call_tokens(plan[i],int(n),result.tokens.data(),steps)->id==int(plan[i].first+n+1),
+                      "token scatter survives count, call and scheduling boundaries");
+        }
+        check(!waits.empty() && waits.front()==(width==1?2U:4U) && pending.empty(),
+              "wait group respects both the host count capacity and the maximum call count");
+    }
+    Digest key{};
+    cache.put(key,Bytes{0});
+    bool rejected=false;
+    try {
+        PackedRows truncated;
+        (void)truncated.gather(cache,calls,0,steps,prove,submit,finish,[]{return false;});
+    } catch(const std::runtime_error&){rejected=true;}
+    check(rejected,"truncated packed token packet rejected");
+
+    auto a=quad(),b=a;
+    b.ribbon.start=.25;
+    Bytes left,right;
+    describe_crop(left,a);describe_crop(right,b);
+    check(left!=right,"ribbon subwindows are bound to distinct crop identities");
+}
+
+void proposal_cache_contract() {
+    using namespace verified;
+    Cache cache(3,4096,true); // Identical fast hints must still compare the entire digest.
+    Digest a{},b{},empty{};
+    b.back()=1;empty.back()=2;
+    constexpr int limit=4;
+    std::array<int,6> boundaries{2,1,3,2,3,2};
+    std::array<gpu::Region,limit> cells{{{1,1,4,4},{2,1,4,4},{3,1,4,4}}};
+    std::array<gpu::Region,limit> tall{{{11,1,4,4},{12,1,4,4}}};
+    int count=3,guards=2;
+    ProposalLevel first(true,3,limit,boundaries);
+    check(!first.lookup(cache,&a,true) && !first.lookup(cache,&b,true) &&
+          !first.lookup(cache,&empty,true),"first read plans all Tiny tiles");
+    first.combine(cache,cells.data(),count,tall.data(),guards);
+    check(cache.size()==3 && count==3 && guards==2,"per-tile cell, guard and empty lists are retained");
+
+    // The middle tile changes without a usable proof. Its fresh metadata
+    // must not be attributed to a neighbour or admitted under a default key.
+    ProposalLevel mixed(true,3,limit,boundaries);
+    check(mixed.lookup(cache,&a,true) && !mixed.lookup(cache,nullptr,true) &&
+          mixed.lookup(cache,&empty,true),"unproved Tiny tiles always run");
+    boundaries={1,1};
+    cells={};tall={};cells[0].x=7;tall[0].x=17;count=guards=1;
+    mixed.combine(cache,cells.data(),count,tall.data(),guards);
+    check(count==3 && guards==2 && cells[0].x==7 && cells[1].x==1 && cells[2].x==2 &&
+          tall[0].x==17 && tall[1].x==11 && cache.size()==3,"fresh and cached Tiny metadata form the complete union");
+
+    ProposalLevel hits(true,3,limit,boundaries);
+    check(hits.lookup(cache,&b,true) && hits.lookup(cache,&empty,true) &&
+          hits.lookup(cache,&a,true),"all Tiny tiles can be restored in any order");
+    count=guards=0;
+    hits.combine(cache,cells.data(),count,tall.data(),guards);
+    check(count==3 && guards==2 && cells[0].x==3 && tall[0].x==12,"all-hit level needs no fresh cells");
+
+    const auto refused=[](auto fn){try{fn();}catch(const std::runtime_error&){return true;}return false;};
+    ProposalLevel crowded(true,3,limit,boundaries);
+    check(crowded.lookup(cache,&a,true) && crowded.lookup(cache,&a,true) &&
+          !crowded.lookup(cache,&b,true),"a full proposal buffer leaves overflow for normal recovery");
+    count=guards=1;
+    check(refused([&]{crowded.combine(cache,cells.data(),count,tall.data(),guards);}),
+          "combined bounds checked before copying Tiny metadata");
+    ProposalLevel bad(true,3,limit,boundaries);
+    check(!bad.lookup(cache,nullptr,false) && !bad.lookup(cache,nullptr,false),"invalid boundaries setup");
+    boundaries={2,0,1,0};count=2;guards=0;
+    check(refused([&]{bad.combine(cache,cells.data(),count,nullptr,guards);}),
+          "decreasing per-tile cell counts rejected");
+    check(refused([&]{(void)bad.lookup(cache,&b,false);}),"lower levels cannot restore tall guards");
+    cache.clear();cache.put(a,Bytes{1});
+    check(refused([&]{(void)bad.lookup(cache,&a,true);}),"truncated Tiny hit rejected");
+    for(const auto n:std::array<size_t,3>{1,4,ProposalLevel::max_tiles+1}) {
+        ProposalLevel skip(true,n,limit,boundaries);
+        check(!skip.lookup(cache,&a,true),"single tiles or inadequate scratch use the original path");
+    }
+    ProposalLevel off(false,2,limit,boundaries);
+    check(!off.lookup(cache,&a,true),"unverified path cannot consult Tiny entries");
+}
+void recognition_region_contract() {
+    // More than eight crops share a packed batch. Include a repeated tile,
+    // a bitset word boundary and the last column of a partial edge tile.
+    std::vector<gpu::Region> regions(gpu::pack_capacity,{0,0,1,1});
+    regions[8]={2016,0,64,1};
+    regions.back()={2080,32,1,1};
+    std::vector<size_t> leaves;
+    check(regionalproof::leaves(2081,33,4,regions,leaves) &&
+          leaves==std::vector<size_t>{0,63,64,131},"all packed crops contribute distinct spatial tiles");
+    regions.back().width=2;
+    check(!regionalproof::leaves(2081,33,4,regions,leaves),"an invalid final crop refuses the entire batch");
+    regions.back().width=1;
+    regions.push_back(regions.front());
+    check(!regionalproof::leaves(2081,33,4,regions,leaves),"regional proof has a fixed slot bound");
+    auto q=quad();q.validWidth=480;
+    gpu::Region area{};
+    check(regionalproof::recognizer(q,512,128,area) && area.x==8 && area.y==18 && area.width==404 && area.height==54,
+          "straight sampling includes bilinear neighbours and rounding margin");
+    q.ribbon.valid=true;
+    check(!regionalproof::recognizer(q,512,128,area),"a degenerate curve requires fresh sampling");
+    auto& g=q.ribbon;
+    g.ox=16;g.oy=16;g.ux=192;g.vy=1;g.b=248;g.c=-248;g.h0=4;g.h1=2;
+    // The centre of this line lies two 32px rows away from the endpoints.
+    check(regionalproof::recognizer(q,512,128,area) &&
+          regionalproof::leaves(512,128,4,std::span(&area,1),leaves) &&
+          std::find(leaves.begin(),leaves.end(),35)!=leaves.end(),
+          "curved sampling covers the vertex outside the corner bounds");
+    g.start=.25;g.end=.625;
+    bool bounded=regionalproof::recognizer(q,512,128,area);
+    for(int u=0;u<q.validWidth;++u)for(int v=0;v<48;++v){
+        const auto p=g.At((u+.5F)/q.validWidth,(v+.5F)/48);
+        const int x=int(float(p.x)-.5F),y=int(float(p.y)-.5F);
+        bounded=bounded && x>=area.x && x+1<area.x+area.width && y>=area.y && y+1<area.y+area.height;
+    }
+    check(bounded,"a curved subwindow includes all four bilinear neighbours");
+    g.end=g.start;
+    check(!regionalproof::recognizer(q,512,128,area),"empty curved windows cannot reuse a row");
+    g.end=1;g.c=std::numeric_limits<double>::infinity();
+    check(!regionalproof::recognizer(q,512,128,area),"nonfinite curve cannot reuse a row");
+    q.ribbon.valid=false;q.xy[2]=std::numeric_limits<float>::quiet_NaN();
+    check(!regionalproof::recognizer(q,512,128,area),"invalid geometry never authorizes recognition reuse");
+}
+void type_scale_contract() {
+    using large_type::native_grid;
+    using large_type::clear_axis;
+    const okuread::Size size{2560,1440};
+    std::vector<gpu::Region> text;
+    for(int i=0;i<48;++i)text.push_back({30+500*(i%4),35+96*(i/4),90,12});
+    check(native_grid(text,size).has_value(),"consistent large labels allow native coverage");
+    check(!native_grid(std::span(text).first(23),size),"sparse evidence remains at double scale");
+    const auto reject=[&](gpu::Region box) {
+        auto other=text;other.front()=box;
+        return !native_grid(other,size);
+    };
+    check(reject({10,30,30,6}) && reject({10,0,22,5}),"a small label on a sparse screen keeps full resolution");
+    check(reject({10,30,30,72}),"unusual tall components veto native scale");
+    check(reject({-1,20,40,10}) && reject({2560,2,1,10}) &&
+        reject({0,0,1,std::numeric_limits<int>::max()}) && !native_grid(text,{2560,0}),
+        "invalid proposal bounds cannot authorize a new scale");
+    auto edges=text;
+    edges.front()={10,okuread::tile_axis(size.height).back().origin,29,6};
+    check(native_grid(edges,size).has_value(),"Tiny overlap can cut a proposal vertically");
+    for(int i=0;i<5;++i)edges[i]={30,30+40*i,7,4};
+    check(!native_grid(edges,size),"many short marks keep the larger scale");
+    auto thin=text;
+    for(auto& r:thin)r.width=22;
+    check(!native_grid(thin,size),"narrow grid values remain at double scale");
+    std::vector<gpu::Region> dense;
+    for(int i=0;i<128;++i)dense.push_back({10+310*(i%8),20+80*(i/8),80,12});
+    auto single=dense;
+    single.front()={0,0,40,6};
+    check(!native_grid(std::span(single).first(63),size) && native_grid(std::span(single).first(64),size),
+          "a local detail pass requires at least 64 text proposals");
+    const auto grid=native_grid(single,size);
+    check(grid && grid->count==1 && grid->labels[0].width==40,"one exceptional label receives local detail");
+    if(grid) {
+        const auto patch=grid->patch(size,0);
+        check(!patch.x && !patch.y && patch.width==256 && patch.height==128,"context clamps at the origin");
+        large_type::NativeGrid::Detections hits{};
+        check(grid->accepts(0,4,2,hits) && !grid->accepts(0,64,10,hits) &&
+              grid->accepts(-1,4,2,hits),"a failed close-up preserves native coverage");
+        hits[0]=true;
+        check(!grid->accepts(-1,4,2,hits) && grid->accepts(-1,64,10,hits),
+              "a successful close-up replaces only the matching native region");
+    }
+    single.back()={2520,1434,40,6};
+    auto cluster=single;
+    cluster[1]={48,1,40,9};
+    const auto group=native_grid(cluster,size);
+    check(group && group->count==3,"include slightly taller glyphs when several labels require detail");
+    if(group) {
+        auto shuffled=cluster;
+        std::reverse(shuffled.begin(),shuffled.end());
+        const auto cached=native_grid(shuffled,size);
+        check(cached && cached->count==3 && cached->owner(43,4)==group->owner(43,4) &&
+              cached->labels[0].x==0 && cached->labels[1].x==48 && cached->labels[2].x==2520,
+              "partial reuse cannot change overlapping ownership or detail order");
+        auto right=group->patch(size,2);
+        check(right.width==192 && right.height==96 && right.x+right.width==size.width &&
+              right.y+right.height==size.height,"smaller contexts clamp at the final source pixel");
+        large_type::NativeGrid::Detections hits{};
+        hits[0]=true;
+        check(group->accepts(0,43,4,hits) && !group->accepts(1,43,4,hits) &&
+              !group->accepts(-1,43,4,hits) && group->accepts(-1,55,4,hits) &&
+              group->accepts(1,55,4,hits),"overlapping guards have one owner, with independent fallback");
+    }
+    for(int i=2;i<9;++i)cluster[i].height=9;
+    check(native_grid(cluster,size).has_value(),"ten small boxes in 128 qualify");
+    cluster[9].height=9;
+    check(!native_grid(cluster,size),"apply the density ceiling to the entire enlarged set");
+    auto crowded=dense;
+    crowded.insert(crowded.end(),dense.begin(),dense.end());
+    for(int i=0;i<16;++i) {crowded[i].height=7;crowded[i].width=48;}
+    check(native_grid(crowded,size).has_value(),"bounded group at the patch limit");
+    crowded[16]={80,180,26,6};
+    check(!native_grid(crowded,size),"one too many detail patches requires a full pass");
+    single.front()=dense.front();
+    const auto last=native_grid(single,size);
+    check(last && last->patch(size,0).x==size.width-256 && last->patch(size,0).y==size.height-128,
+          "detail does not read past the right or bottom edge");
+    const auto covers=[](const auto& tiles,int n) {
+        if(tiles.empty() || tiles.front().origin!=0 || tiles.back().origin+tiles.back().valid!=n)return false;
+        int previous=-1,previous_end=0;
+        for(const auto& t:tiles) {
+            if(t.origin<=previous || (previous>=0 && t.origin>previous_end-48) ||
+               t.valid<=0 || t.padded!=tiles.front().padded || t.valid>t.padded ||
+               t.padded>960 || t.padded%32 || t.origin>n-t.valid)return false;
+            previous=t.origin;
+            previous_end=t.origin+t.valid;
+        }
+        return true;
+    };
+    const std::array<gpu::Region,1> cut{{{886,0,23,12}}};
+    const auto moved=clear_axis(cut,2560,true);
+    check(covers(moved,2560) && moved.front().valid>912,
+          "a wider profile can keep a word off both adjacent tile edges");
+    const std::array<gpu::Region,1> label{{{889,0,140,12}}};
+    const auto cropped=clear_axis(label,2560,true);
+    check(covers(cropped,2560) && cropped.front().valid<886 && cropped.front().valid<cropped.front().padded,
+          "shortening the valid region avoids a label across both allowed tensor boundaries");
+    // Odd lengths, portrait, small panels, wide spans and solid rows.
+    bool covered=true;
+    for(int n=1;n<=16384;n+=17) {
+        const std::array<gpu::Region,3> boxes{{{n/2,n/4,1,1},{0,0,1,1},{n-1,n-1,1,1}}};
+        const std::array<gpu::Region,1> solid{{{0,0,n,n}}};
+        covered=covered && covers(clear_axis(boxes,n,true),n) && covers(clear_axis(boxes,n,false),n) &&
+            covers(clear_axis(solid,n,true),n);
+    }
+    check(covered,"native tile adjustment leaves full coverage, uniform shapes and at least 48 pixels of overlap");
+}
+
+void detection_region_contract() {
+    gpu::Region area{};
+    {
+        // Odd portrait geometry, a partial last cell and the bilinear
+        // border of a tile that starts exactly on a cell boundary.
+        constexpr gpu::DetectorRegion tile{{64,64,64,62},2};
+        std::array<std::uint8_t,12> edges{};
+        const auto uniform=[&]{return regionalproof::uniform_detector_tile(tile,65,101,edges);};
+        check(uniform(),"complete constant detector input can be skipped");
+        for(size_t i=0;i<edges.size();++i) {
+            edges[i]=1;
+            check(uniform()==(i>=9),"any edge in a touched cell including halo keeps detection");
+            edges[i]=0;
+        }
+        check(!regionalproof::uniform_detector_tile(tile,65,101,std::span(edges).first(11)) &&
+              !regionalproof::uniform_detector_tile({{0,0,900,100},2},65,101,edges),
+              "unknown map extents and invalid tiles cannot be skipped");
+    }
+    check(regionalproof::detector({{63,65,67,63},2},65,64,area) &&
+          area.x==29 && area.y==30 && area.x+area.width==65 && area.y+area.height==64,
+          "odd scaled tiles cover the left halo and clamp the right and bottom edge");
+    check(regionalproof::detector({{0,0,31,33},1},400,200,area) &&
+          area.x==0 && area.y==0 && area.width==33 && area.height==35,
+          "native scale tiles keep neighbours across a leaf boundary");
+    check(!regionalproof::detector({{1,0,130,128},2},65,64,area) &&
+          !regionalproof::detector({{0,0,1,1},3},65,64,area) &&
+          !regionalproof::detector({{0,0,1,1},2},std::numeric_limits<int>::max(),64,area),
+          "refuse unsupported scale, dimensions and out-of-image tiles");
+    for(int d:{1,2,4}){
+        const int width=33+20*d+1,height=65+12*d+1;
+        gpu::WindowSlot slot{33,65,0,0,21,13,d};
+        check(regionalproof::window(slot,width,height,area) &&
+              area.x==31 && area.y==63 && area.x+area.width==width && area.y+area.height==height,
+              "seam bounds contain the final clamped sample for each divisor");
+        ++slot.source_x;
+        check(!regionalproof::window(slot,width,height,area),"refuse a seam starting past its final legal origin");
+    }
+    check(!regionalproof::window({0,0,0,0,10,10,3},128,128,area) &&
+          !regionalproof::window({0,0,0,0,0,10,1},128,128,area),
+          "invalid seam divisor or empty slot must force a miss");
+    std::array<gpu::Region,2> sources{{{31,31,3,3},{64,64,1,1}}};
+    std::vector<size_t> leaves;
+    check(regionalproof::leaves(65,65,8,sources,leaves) && leaves==std::vector<size_t>{0,1,3,4,8},
+          "both atlas sources and their halo pixels participate on an HDR surface");
+}
 // Packed recognizer planning: every crop exactly once, in order, inside one
 // row with its unchanged columns, 8-pixel offsets and at least `gap` blank
 // columns to the next crop; bounded rows/slots; partial final calls.
@@ -56,6 +671,69 @@ void packing_plan_contract() {
         }
         return ok && next==last;
     };
+    // Check the exact run boundaries and guard against a rounded-down mean.
+    std::vector<int> labels(96,64);
+    const auto tiny_labels=label_packing(labels);
+    check(!label_packing(std::span(labels).first(63)).columns && label_packing(std::span(labels).first(64)).gap==40 &&
+          label_packing(std::span(labels).first(95)).gap==40 && tiny_labels.columns==1024 && tiny_labels.gap==16,
+          "very short runs must meet both the count and width requirements");
+    const auto tiny_calls=plan_recognizer_calls(labels,0,labels.size(),true,tiny_labels.gap);
+    check(valid(tiny_calls,labels,0,labels.size(),tiny_labels.gap,8) && tiny_calls.size()<labels.size()/8,
+          "narrow label rows preserve source geometry and order");
+    ++labels.back();
+    check(label_packing(labels).gap==40,"expanded codes qualify for the larger separator");
+    labels.assign(94,96);
+    const auto codes=label_packing(labels);
+    const auto code_calls=plan_recognizer_calls(labels,0,labels.size(),true,codes.gap);
+    check(codes.columns==1024 && codes.gap==40 && valid(code_calls,labels,0,labels.size(),codes.gap,8) &&
+          code_calls.size()==2,"expanded codes keep five steps of context and a partial last call");
+    ++labels.back();
+    check(label_packing(labels).gap==48,"one column over the code budget uses compact-label spacing");
+    labels.assign(94,80);
+    labels[1]=128;
+    check(label_packing(labels).gap==40,"one label can fill an eighth of the row");
+    ++labels[1];
+    check(!label_packing(labels).columns,"a single wide outlier prevents short-run packing");
+    labels.assign(128,96);
+    check(label_packing(std::span(labels).first(127)).gap==40 && label_packing(labels).columns==1024 &&
+          label_packing(labels).gap==64,"mid-sized groups need 128 labels and space for eight CTC steps");
+    --labels.front();
+    check(label_packing(labels).gap==48,"one shorter label does not prevent compact-label packing");
+    labels.assign(100,256);
+    std::fill_n(labels.begin(),10,80);
+    auto compact=label_packing(labels);
+    auto compact_calls=plan_recognizer_calls(labels,0,labels.size(),true,compact.gap);
+    check(compact.gap==48 && compact.columns==1024 && valid(compact_calls,labels,0,labels.size(),compact.gap,8)
+          && compact_calls.size()<5,"compact widths qualify at exactly nine in ten and keep all the outliers");
+    ++labels.back();
+    check(!label_packing(labels).columns,"a mixed page lacks enough medium-width labels");
+    labels.assign(128,80);
+    check(!label_packing(labels).columns,"mid-sized groups of isolated glyphs remain independent");
+    labels.assign(191,192);
+    check(label_packing(labels).columns==1024,"four compact labels and their separators can fill one row");
+    ++labels.back();
+    check(label_packing(labels).gap==48,"compact groups can exceed the mixed-run average");
+    labels.assign(192,288);
+    check(!label_packing(std::span(labels).first(191)).columns && label_packing(labels).columns==768,
+          "mixed label packing begins at 192 Small crops");
+    ++labels.back();
+    check(!label_packing(labels).columns,"one column over the mixed budget stays unpacked");
+    --labels.front();
+    check(label_packing(labels).columns,"label qualification uses the entire run");
+    labels.assign(255,208);
+    check(label_packing(labels).columns==1024,"short labels can fill a row");
+    ++labels.back();
+    const auto mixed=label_packing(labels);
+    check(mixed.columns==768 && mixed.gap==48,"wider labels receive a lower per-row budget");
+    const auto label_calls=plan_recognizer_calls(labels,0,labels.size(),true,mixed.gap,
+                                                 gpu::recognition_batch,gpu::pack_width,0,mixed.columns);
+    check(valid(label_calls,labels,0,labels.size(),mixed.gap,8) && label_calls.size()<labels.size()/8 &&
+          std::all_of(label_calls.begin(),label_calls.end(),[](const auto& call){return call.packed && call.gap==48;}),
+          "mixed labels preserve crop order and record the effective gap");
+    labels.push_back(128);
+    check(!label_packing(labels).columns,"existing 256-crop packing is separate");
+    check(!label_packing(std::vector<int>(220,360)).columns,"long phrases keep their independent rows");
+
     std::vector<int> widths;
     for(int i=0;i<200;++i)widths.push_back(1+(i*97)%700);
     widths.push_back(5000);widths.push_back(1024);widths.push_back(1017);
@@ -94,6 +772,10 @@ void packing_plan_contract() {
 }
 
 int main() {
+    compact_retry_contract();
+    label_retry_contract();
+    type_scale_contract();
+    medium_tail_contract();
     // Supplied table: one tile clips 81 to a tilted 8, while an interior
     // observation reads the complete number. Neither fragment nor complete
     // word depends on detection order; all words are already recognized.
@@ -105,6 +787,50 @@ int main() {
     Word fragment,whole;fragment.text="8";whole.text="81";fragment.confidence=.999825F;whole.confidence=.999997F;
     fragment.quad={1607.802F,780.1825F,1607.91516F,790.34113F,1579.09839F,796.75812F,1577.17017F,786.59949F};
     whole.quad={1585.27917F,765.91827F,1611.03149F,766.90601F,1609.69727F,801.69586F,1583.94495F,800.70819F};
+    {
+        gpu::Quad full{},first{},last{};
+        const auto set_box=[](gpu::Quad& q,float left,float right) {
+            const float pts[]{left,20,right,20,right,40,left,40};
+            std::copy_n(pts,8,q.xy);
+        };
+        set_box(full,10,54);set_box(first,11,19);set_box(last,45,53);
+        auto short_word=fragment,long_word=whole;
+        short_word.text="8";long_word.text="808";
+        short_word.quad={11,20,19,20,19,40,11,40};
+        long_word.quad={16,20,48,20,48,40,16,40};
+        const auto clipped=[&](unsigned cut){
+            return clipped_fragment_of_word(short_word,first,true,long_word,full,false,cut);
+        };
+        check(clipped(seam_cut_right),"a cut prefix overlaps the first character even when CTC begins inside the glyph");
+        check(!clipped(seam_cut_left) && !clipped(seam_cut_top) && !clipped(seam_cut_bottom) &&
+              !clipped(seam_cut_right|seam_cut_top) && !clipped(0),"the known cut must face the rest of the word");
+        long_word.quad[4]=std::numeric_limits<float>::quiet_NaN();
+        check(!clipped(seam_cut_right),"missing decoded corner cannot demonstrate an overlapping prefix");
+        long_word.quad[4]=48;
+        full.xy[4]=9;
+        check(!clipped(seam_cut_right),"folded detector window cannot prove a prefix");
+        full.xy[4]=54;
+        first.xy[4]=first.xy[6];
+        check(!clipped(seam_cut_right),"zero length detector edge cannot prove a prefix");
+        first.xy[4]=19;
+        short_word.quad[4]=10;
+        check(!clipped(seam_cut_right),"self-intersecting glyph cannot authorize deletion");
+        short_word.quad[4]=19;
+        long_word.text="088";check(!clipped(seam_cut_right),"a repeated number elsewhere cannot erase a preceding digit");
+        long_word.text="808";short_word.reading_fallback=true;
+        check(!clipped(seam_cut_right),"a text-only fallback cannot prove a glyph overlap");
+        short_word.reading_fallback=false;short_word.confidence=1;
+        check(!clipped(seam_cut_right),"a weaker whole reading cannot remove a glyph");
+        short_word.confidence=fragment.confidence;
+        set_box(first,5,13);
+        check(!clipped(seam_cut_right),"an adjacent shortcut survives even if its decoded box touches the word");
+        set_box(first,11,19);
+        short_word.quad={5,20,13,20,13,40,5,40};
+        check(!clipped(seam_cut_right),"both the detector region and decoded glyph must overlap");
+        short_word.quad={45,20,53,20,53,40,45,40};
+        check(clipped_fragment_of_word(short_word,last,true,long_word,full,false,seam_cut_left),
+              "a duplicate suffix uses the opposite cut");
+    }
     check(clipped_fragment_of_word(fragment,clipped_number,true,whole,complete_number,false),"clipped digit duplicate yields to its independently read complete number");
     check(!clipped_fragment_of_word(fragment,clipped_number,false,whole,complete_number,false),"ordinary isolated digits are never removed without actual clipping provenance");
     check(!clipped_fragment_of_word(fragment,clipped_number,true,whole,complete_number,true),"another tile-edge observation is not a complete-word authority");
@@ -554,6 +1280,10 @@ int main() {
         check(refused,"invalid separator metadata remains refused");
     }
     packing_plan_contract();
+    recognition_region_contract();
+    detection_region_contract();
+    proposal_cache_contract();
+    packed_row_cache_contract();
     std::printf("{\"event\":\"recognition_word_contract\",\"passed\":%s,\"assertions\":%d,\"failures\":%d}\n",failures?"false":"true",assertions,failures);
     return failures?1:0;
 }

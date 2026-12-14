@@ -18,7 +18,7 @@ enum class WorkflowFailure : std::uint8_t
     capture_exclusion,
     incomplete_capture,
     nvidia_gpu,      // No NVIDIA GPU, or its driver is missing or too old.
-    monitor_gpu,     // An enabled monitor is on a graphics adapter that is not an NVIDIA GPU.
+    monitor_gpu,     // No compatible NVIDIA D3D11/CUDA capture device was available.
     gpu_memory,      // Not enough free GPU memory for the models or a monitor's image.
     display_changed, // The monitors changed while the screen was read.
     timed_out,       // The read passed its time limit and was stopped.
@@ -26,17 +26,26 @@ enum class WorkflowFailure : std::uint8_t
     setup_cancelled, // The person cancelled one-time setup.
     files,           // An installed model or runtime file is missing or changed (Fable, Neon).
     gpu_fault,       // The worker ended itself after a GPU error (exit code 3).
-    reader_lost      // The link to the reading process is gone; only a restart helps (Fable).
+    reader_lost,     // The link to the reading process is gone; only a restart helps (Fable).
+    hybrid_capture   // Windows did not deliver this display on the NVIDIA device.
 };
-inline constexpr unsigned workflow_failure_count = 14;
+inline constexpr unsigned workflow_failure_count = 15;
 
 // The worker's own failure messages that name a cause. capture.cpp and
 // worker_main.cpp throw these exact strings.
 namespace worker_message
 {
 inline constexpr char no_nvidia_gpu[] = "A CUDA-capable NVIDIA GPU is required by this prototype.";
-inline constexpr char monitor_not_nvidia[] =
-    "Every enabled monitor must use a supported NVIDIA adapter. No CPU image fallback is available.";
+inline constexpr char monitor_interop[] =
+    "No compatible NVIDIA device could open a GPU capture surface.";
+inline constexpr char hybrid_capture[] = "Windows could not capture this display across graphics devices.";
+inline constexpr char capture_unavailable[] = "Windows could not deliver a monitor frame.";
+// Only a completed, unwound capture failure can keep the worker ready. A
+// driver fault, stale topology or protocol failure still retires the worker.
+[[nodiscard]] constexpr bool recoverable_capture(std::string_view text) noexcept
+{
+    return text == hybrid_capture || text == capture_unavailable;
+}
 inline constexpr char gpu_memory_low[] = "There is insufficient free GPU memory. Close a GPU-heavy app and Refresh.";
 inline constexpr char gpu_headroom_low[] =
     "GPU memory headroom is too low. Models were released; no capture was started.";
@@ -58,7 +67,11 @@ inline constexpr char preparation_unavailable[] = "Local TensorRT model-preparat
     using namespace worker_message;
     if (text == no_nvidia_gpu)
         return WorkflowFailure::nvidia_gpu;
-    if (text == monitor_not_nvidia)
+    if (text == hybrid_capture)
+        return WorkflowFailure::hybrid_capture;
+    if (text == capture_unavailable)
+        return WorkflowFailure::incomplete_capture;
+    if (text == monitor_interop)
         return WorkflowFailure::monitor_gpu;
     if (text == gpu_memory_low || text == gpu_headroom_low || text == monitor_memory)
         return WorkflowFailure::gpu_memory;
@@ -102,7 +115,9 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::nvidia_gpu:
         return L"Not read: no working NVIDIA GPU";
     case WorkflowFailure::monitor_gpu:
-        return L"Not read: a monitor is not on the NVIDIA GPU";
+        return L"Not read: NVIDIA display capture unavailable";
+    case WorkflowFailure::hybrid_capture:
+        return L"Not read: capture between GPUs failed";
     case WorkflowFailure::gpu_memory:
         return L"Not read: not enough free GPU memory";
     case WorkflowFailure::display_changed:
@@ -130,7 +145,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     return failure != WorkflowFailure::files && failure != WorkflowFailure::reader_lost;
 }
 // The next step. Refresh alone cannot help when the GPU, its driver or a
-// monitor's connection is the cause, so the step names what can.
+// display driver is the cause, so the step names what can.
 [[nodiscard]] inline std::wstring_view failure_step(WorkflowFailure failure) noexcept
 {
     switch (failure)
@@ -138,7 +153,11 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::nvidia_gpu:
         return L"install or update the NVIDIA driver, then Refresh";
     case WorkflowFailure::monitor_gpu:
-        return L"connect it to the NVIDIA GPU, then Refresh";
+        return L"check the graphics drivers, then Refresh";
+    case WorkflowFailure::hybrid_capture:
+        return L"check both graphics drivers, then Refresh";
+    case WorkflowFailure::incomplete_capture:
+        return L"check Windows capture access, then Refresh";
     case WorkflowFailure::gpu_memory:
         return L"close a GPU-heavy app, then Refresh";
     case WorkflowFailure::display_changed:
@@ -188,7 +207,9 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::nvidia_gpu:
         return L"No working NVIDIA GPU was found. The NVIDIA driver may be missing or too old.";
     case WorkflowFailure::monitor_gpu:
-        return L"An enabled monitor is connected to a graphics adapter that is not the NVIDIA GPU.";
+        return L"OkuRead could not open a display capture device on the NVIDIA GPU.";
+    case WorkflowFailure::hybrid_capture:
+        return L"Windows could not send this display to the NVIDIA GPU.";
     case WorkflowFailure::gpu_memory:
         return L"There was not enough free GPU memory.";
     case WorkflowFailure::display_changed:
@@ -211,6 +232,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
 }
 // Read document's header carries the failure in bits 6..9: 0 none, else kind+1.
 inline constexpr unsigned document_failure_shift = 6, document_failure_mask = 15U << document_failure_shift;
+static_assert(workflow_failure_count <= (document_failure_mask >> document_failure_shift));
 [[nodiscard]] constexpr std::uint32_t document_failure_bits(std::optional<WorkflowFailure> failure) noexcept
 {
     return failure ? (static_cast<std::uint32_t>(*failure) + 1U) << document_failure_shift : 0U;

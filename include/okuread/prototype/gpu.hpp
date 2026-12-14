@@ -89,9 +89,10 @@ struct WindowSheet { int count{};WindowSlot slot[window_slot_capacity]{}; };
 void NormalizeWindows(Image image,const WindowSheet& sheet,float* output,int out_width,int out_height,cudaStream_t stream);
 void Detect(const float* map,int width,int height,int source_width,int source_height,int* labels,
     Component* components,Quad* quads,DetectionStatus* status,cudaStream_t stream,int* ribbon_offsets=nullptr,cudaEvent_t* checkpoints=nullptr);
-void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* output,int width,cudaStream_t stream);
+void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* output,int width,cudaStream_t stream,bool normalize_labels=false);
+// Enable recover_spaces only when the last class is a literal space.
 void DecodeBatch(const float* probabilities,int samples,int steps,int classes,const Quad* quads,int first,
-    int crop_width,int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream);
+    int crop_width,int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false);
 // Several rectified crops share one W1024 recognizer row. Each slot keeps its
 // crop's unchanged rectified columns at an 8-pixel-aligned offset; every other
 // column is the same normalized grey padding as RectifyBatch. Slots are sorted
@@ -100,13 +101,13 @@ struct PackSlot { int crop{},row{},offset{},width{}; };
 inline constexpr int pack_capacity=128,pack_width=1024;
 struct PackLayout { int rows{},slots{};int rowFirst[recognition_batch+1]{};PackSlot slot[pack_capacity]{}; };
 static_assert(sizeof(PackLayout)<=4096,"Packed layouts travel as kernel parameters.");
-void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* output,cudaStream_t stream);
+void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* output,cudaStream_t stream,bool normalize_labels=false);
 // Per-slot CTC over the slot's own timestep span; tokens of row r slot k are
 // written at tokens[r*steps+span start], positions relative to that start.
 // counts[k] is the slot's token count (-1 for a non-finite row) and
 // counts[slots+k] the non-blank timesteps between slot k and the next slot.
 void DecodePacked(const float* probabilities,int steps,int classes,const PackLayout& layout,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream);
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false);
 void LineColors(Image image,const Quad* words,int count,Colors* colors,cudaStream_t stream);
 void InkFits(Image image,const Quad* search,const Quad* detected,int count,const Colors* colors,OrientedFit* fits,cudaStream_t stream,unsigned* pool=nullptr);
 void FinishInkFits(Image image,const Quad* boxes,int count,Colors* colors,OrientedFit* fits,unsigned* pool,cudaStream_t stream);

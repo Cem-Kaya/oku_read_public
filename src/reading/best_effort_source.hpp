@@ -26,7 +26,7 @@ inline SourceWord approximate_drawing(SourceWord word) {
     if(!word.has_colors){word.flat_paper=false;word.ink_cover.reset();}
     return word;
 }
-inline std::optional<ApproximateCandidate> approximate_candidate(SourceWord original,SourceBox monitor,unsigned line=0,
+inline std::optional<ApproximateCandidate> approximate_candidate(const SourceWord& original,SourceBox monitor,unsigned line=0,
         bool from_curve=false,float confidence=1.0F) {
     const auto left=std::max<std::int64_t>(original.box.x,monitor.x),top=std::max<std::int64_t>(original.box.y,monitor.y);
     const auto right=std::min(original.box.right(),monitor.right()),bottom=std::min(original.box.bottom(),monitor.bottom());
@@ -43,7 +43,7 @@ inline std::optional<ApproximateCandidate> approximate_candidate(SourceWord orig
         word.ink_cover=rebase_ink_cover(word.ink_cover,word.box.x-original.box.x,word.box.y-original.box.y,word.box.width,word.box.height);
     }
     if(!cover_within_reach(word,monitor))word.ink_cover.reset();
-    try{SourceLine{monitor,{word}}.validate();}catch(const std::exception&){return {};}
+    try{SourceLineView{monitor,{&word,1}}.validate();}catch(const std::exception&){return {};}
     const bool precise_palette=original.can_draw() && original.has_colors && word.has_colors;
     if (original.has_quad && word.box.x==original.box.x && word.box.y==original.box.y &&
         word.box.width==original.box.width && word.box.height==original.box.height) {

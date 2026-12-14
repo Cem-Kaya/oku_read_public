@@ -1,7 +1,14 @@
 #include "native_workflow.hpp"
+#include "capture_route.hpp"
+#include "protocol.hpp"
+#include "refresh_deadline.hpp"
+#include "shortcut_registration.hpp"
+#include "tray_status.hpp"
+#include "ui_settings.hpp"
 #include <algorithm>
 #include <cstdio>
 #include <cwctype>
+#include <map>
 #include <set>
 #include <vector>
 
@@ -117,38 +124,147 @@ void shortcuts_keep_toggle_separate_from_refresh()
 {
     CHECK(workflow_shortcuts.size() == 3);
     std::set<wchar_t> keys;
-    for (const auto &binding : workflow_shortcuts)
+    for (unsigned bit = 0; bit < workflow_shortcuts.size(); ++bit)
     {
-        keys.insert(binding.key);
-        CHECK(binding.command != Command::close_overlay);
-        CHECK(binding.command != Command::quit);
+        keys.insert(static_cast<wchar_t>(default_shortcuts[bit].key));
+        CHECK(workflow_shortcuts[bit] != Command::close_overlay);
+        CHECK(workflow_shortcuts[bit] != Command::quit);
     }
     CHECK((keys == std::set<wchar_t>{L'G', L'O', L'T'}));
     CHECK(!keys.contains(L'R'));
-    CHECK(workflow_shortcuts[0].command == Command::toggle_overlay);
-    CHECK(workflow_shortcuts[1].command == Command::show_controls);
-    CHECK(workflow_shortcuts[2].command == Command::show_document);
+    CHECK(workflow_shortcuts[0] == Command::toggle_overlay);
+    CHECK(workflow_shortcuts[1] == Command::show_controls);
+    CHECK(workflow_shortcuts[2] == Command::show_document);
     CHECK(toolbar_shortcuts.size()==6 && shortcut_count==9 && all_shortcuts_mask==511);
     std::set<wchar_t> shifted_keys;
     std::set<ToolbarCommand> actions;
-    for(const auto& binding:toolbar_shortcuts){
-        CHECK(shifted_keys.insert(binding.key).second);
-        CHECK(actions.insert(binding.command).second);
-        const auto chord=std::wstring(L"Ctrl+Alt+Shift+")+binding.key;
-        CHECK(chord==binding.chord);
+    for(unsigned i=0;i<toolbar_shortcuts.size();++i){
+        const auto binding=default_shortcuts[workflow_shortcuts.size()+i];
+        CHECK(shifted_keys.insert(static_cast<wchar_t>(binding.key)).second);
+        CHECK(actions.insert(toolbar_shortcuts[i]).second);
+        CHECK(binding.chord()==std::wstring(L"Ctrl+Alt+Shift+")+static_cast<wchar_t>(binding.key));
     }
     CHECK((shifted_keys==std::set<wchar_t>{L'P',L'R',L'A',L'C',L'T',L'S'}));
-    CHECK(toolbar_shortcuts[0].command==ToolbarCommand::pause);
-    CHECK(toolbar_shortcuts[1].command==ToolbarCommand::refresh);
-    CHECK(toolbar_shortcuts[2].command==ToolbarCommand::auto_refresh);
-    CHECK(toolbar_shortcuts[3].command==ToolbarCommand::click_through);
-    CHECK(toolbar_shortcuts[4].command==ToolbarCommand::show_text);
-    CHECK(toolbar_shortcuts[5].command==ToolbarCommand::settings);
+    CHECK(toolbar_shortcuts[0]==ToolbarCommand::pause);
+    CHECK(toolbar_shortcuts[1]==ToolbarCommand::refresh);
+    CHECK(toolbar_shortcuts[2]==ToolbarCommand::auto_refresh);
+    CHECK(toolbar_shortcuts[3]==ToolbarCommand::click_through);
+    CHECK(toolbar_shortcuts[4]==ToolbarCommand::show_text);
+    CHECK(toolbar_shortcuts[5]==ToolbarCommand::settings);
+}
+void shortcut_preferences_and_accessible_names()
+{
+    using enum ShortcutModifiers;
+    UiSettings settings;
+    const auto original = serialize(settings);
+    CHECK(original.find("shortcuts=") == std::string::npos);
+    CHECK(parse_settings(original) == settings);
+    CHECK(parse_settings(original.substr(0, original.find("extra_models="))) == settings);
+    auto &keys = settings.shortcuts;
+    keys[0] = {'9', control_shift};
+    keys[1] = {'U', control_alt_shift};
+    keys[2] = {'D', control_shift};
+    keys[3] = {first_function_key + 10, control_alt_shift};
+    for (const bool cover : {false, true})
+    {
+        settings.cover_letters = cover;
+        const auto saved = serialize(settings);
+        CHECK(saved.size() <= maximum_settings_bytes && parse_settings(saved) == settings);
+        CHECK(!parse_settings(saved + "shortcuts=" + serialize_shortcuts(keys) + "\n"));
+        CHECK(!parse_settings(saved.substr(0, saved.size() - 1)));
+    }
+    for (const auto mods : {control_alt, control_alt_shift, control_shift})
+        for (const auto key : shortcut_keys)
+        {
+            auto trial = keys;
+            trial[0] = {key, mods};
+            CHECK(parse_shortcuts(serialize_shortcuts(trial)).has_value() == valid_shortcuts(trial));
+        }
+    CHECK(!parse_shortcuts("Ctrl+Shift+F12"));
+    for (const auto *part : {"Ctrl+Alt+P", "Ctrl+Alt+R", "Ctrl+Shift+F12", "G", "Alt+A", "Ctrl+Alt+O", "Ctrl+Alt+X,"})
+    {
+        const auto list = serialize_shortcuts(default_shortcuts);
+        CHECK(!parse_settings(original + "shortcuts=" + part + list.substr(list.find(',')) + "\n"));
+    }
+    CHECK(shortcut_line(0, all_shortcuts_mask, keys) == L"Turn overlay on or off: Ctrl+Shift+9");
+    CHECK(shortcut_line(8, 0, keys) == L"Read document: Ctrl+Shift+D, unavailable");
+    CHECK(contains(minimized_line(true, false, keys), L"Ctrl+Alt+Shift+U"));
+    CHECK(contains(minimize_help(true, false, keys), L"Ctrl+Alt+Shift+U"));
+    CHECK(!contains(minimize_help(false, true, keys), L"Ctrl+"));
+    CHECK(contains(okuread::native_app::tray_tip(L"Ready", false, true, false, false, keys), L"Ctrl+Shift+9"));
+    CHECK(contains(okuread::native_app::tray_tip(L"Paused", true, true, true, true, keys), L"Ctrl+Alt+Shift+F11"));
+    CHECK(!contains(okuread::native_app::tray_tip(L"Ready", false, false, false, false, keys), L"Ctrl+"));
+}
+
+void shortcut_updates_are_transactional()
+{
+    using enum ShortcutModifiers;
+    ShortcutRegistration registry;
+    auto current = default_shortcuts;
+    std::map<unsigned, Shortcut> owned;
+    std::optional<Shortcut> occupied = current[2];
+    const auto acquire = [&](unsigned id, Shortcut key) {
+        CHECK(id && id <= 2 * shortcut_count && !owned.contains(id));
+        for (const auto &[existing, chord] : owned)
+            CHECK(existing != id && chord != key);
+        if (occupied == key) return false;
+        owned.emplace(id, key);
+        return true;
+    };
+    const auto release = [&](unsigned id) { CHECK(owned.erase(id) == 1); };
+    registry.start(current, acquire);
+    CHECK(registry.mask() == (all_shortcuts_mask & ~4U));
+    bool writable = true;
+    unsigned saves{};
+    const auto apply = [&](const ShortcutSet &next, std::optional<unsigned> bit) {
+        const auto before = owned;
+        const auto result = registry.change(current, next, bit, acquire, release, [&] {
+            ++saves;
+            // No working chord is released until the write succeeds.
+            for (const auto &[id, key] : before)
+                CHECK(owned.at(id) == key);
+            return writable;
+        });
+        if (result.error == ShortcutError::none) current = next;
+        else CHECK(owned == before);
+        CHECK(result.registered == registry.mask() && !registry.action(0));
+        for (const auto &[id, key] : owned)
+            CHECK(current.at(registry.action(id).value()) == key);
+        return result;
+    };
+    auto candidate = current;
+    candidate[0] = current[4];
+    CHECK(apply(candidate, 0).error == ShortcutError::duplicate);
+    candidate[0] = {'R', control_alt};
+    CHECK(apply(candidate, 0).error == ShortcutError::invalid);
+    candidate[0] = {'B', control_shift};
+    occupied = candidate[0];
+    CHECK(apply(candidate, 0).error == ShortcutError::unavailable && !saves);
+    occupied.reset();
+    writable = false;
+    CHECK(apply(candidate, 0).error == ShortcutError::save_failed && saves == 1);
+    writable = true;
+    CHECK(apply(candidate, 0).registered == (all_shortcuts_mask & ~4U));
+    CHECK(!registry.action(1) && current == candidate && saves == 2);
+    CHECK(apply(current, 2).registered == all_shortcuts_mask && saves == 2);
+    candidate[1] = {'X', control_shift};
+    CHECK(apply(candidate, 1).error == ShortcutError::none);
+    occupied = default_shortcuts[1]; // Reset acquired G before finding O busy.
+    CHECK(apply(default_shortcuts, std::nullopt).error == ShortcutError::unavailable);
+    CHECK(current == candidate);
+    occupied.reset();
+    CHECK(apply(default_shortcuts, std::nullopt).error == ShortcutError::none);
+    candidate = current;
+    std::swap(candidate[0], candidate[1]);
+    CHECK(apply(candidate, std::nullopt).error == ShortcutError::none);
+    CHECK(apply(default_shortcuts, std::nullopt).error == ShortcutError::none);
+    registry.stop(release);
+    CHECK(!registry.mask() && owned.empty());
 }
 void read_shortcut_toggles_and_refresh_remains_explicit()
 {
     NativeWorkflow flow;
-    const auto opened = flow.dispatch(workflow_shortcuts[0].command);
+    const auto opened = flow.dispatch(workflow_shortcuts[0]);
     CHECK(opened.start.has_value());
     CHECK(opened.show_controls);
     CHECK(!opened.focus_controls);
@@ -169,23 +285,23 @@ void read_shortcut_toggles_and_refresh_remains_explicit()
         CHECK(token.request > opened.start->request);
         (void)flow.completed(token, L"text", 1, 1);
     }
-    const auto closed = flow.dispatch(workflow_shortcuts[0].command);
+    const auto closed = flow.dispatch(workflow_shortcuts[0]);
     CHECK(closed.hide_all && !closed.start && !closed.exit_process);
     CHECK(!flow.overlay_open() && !flow.snapshot());
     CHECK(!flow.controls_visible());
-    const auto reopened = flow.dispatch(workflow_shortcuts[0].command);
+    const auto reopened = flow.dispatch(workflow_shortcuts[0]);
     CHECK(reopened.start && !reopened.hide_all);
     CHECK(reopened.start->session > opened.start->session);
     CHECK(flow.overlay_open());
     // A second press while capture is still running cancels instead of
     // queuing another read. A late result must not resurrect the overlay.
-    const auto cancelled = flow.dispatch(workflow_shortcuts[0].command);
+    const auto cancelled = flow.dispatch(workflow_shortcuts[0]);
     CHECK(cancelled.hide_all && cancelled.cancel && !cancelled.start);
     CHECK(!flow.overlay_open());
     const auto late = flow.completed(*reopened.start, L"late", 1, 1);
     CHECK(late.rejected && !late.publish && !late.start);
     CHECK(!flow.snapshot() && flow.state() == State::closed);
-    const auto next = flow.dispatch(workflow_shortcuts[0].command);
+    const auto next = flow.dispatch(workflow_shortcuts[0]);
     CHECK(next.start && flow.accepts(*next.start));
 }
 void repeat_requests_coalesce_to_latest()
@@ -208,6 +324,54 @@ void repeat_requests_coalesce_to_latest()
     CHECK(flow.completed(latest, L"latest", 1, 1).publish);
     CHECK(flow.snapshot()->text == L"latest");
     CHECK(flow.state() == State::ready);
+}
+void timeout_retires_only_its_own_read()
+{
+    NativeWorkflow flow;
+    RefreshDeadline deadline;
+    const auto retained = ready(flow);
+    const auto first = begin(flow);
+    const auto initial_timer = deadline.arm(first);
+    const auto setup_timer = deadline.arm(first);
+    CHECK(!deadline.expired(initial_timer, first));
+    CHECK(deadline.expired(setup_timer, first) == first);
+    const auto read_timer = deadline.arm(first);
+    CHECK(!deadline.expired(setup_timer, first));
+    CHECK(!flow.dispatch(Command::refresh).start);
+    CHECK(!flow.dispatch(Command::refresh).start);
+    const auto expired = deadline.expired(read_timer, flow.active_request());
+    CHECK(expired == first);
+    CHECK(deadline.clear() == read_timer);
+    const auto effect = flow.failed(expired.value(), WorkflowFailure::timed_out);
+    CHECK(effect.rejected && effect.start && !effect.publish);
+    const auto latest = effect.start.value();
+    CHECK(latest.request == first.request + 2);
+    CHECK(flow.snapshot()->token == retained && !flow.failure());
+    const auto next_timer = deadline.arm(latest);
+    CHECK(!deadline.expired(read_timer, latest));
+    CHECK(!deadline.expired(next_timer, first));
+    CHECK(flow.completed(first, L"late", 1, 1).rejected);
+    CHECK(flow.failed(first, WorkflowFailure::timed_out).rejected);
+    CHECK(flow.active_request() == latest && flow.accepts(latest));
+    CHECK(flow.completed(latest, L"replacement", 1, 1).publish);
+    CHECK(!deadline.expired(next_timer, flow.active_request()));
+    CHECK(flow.snapshot()->text == L"replacement");
+
+    const auto alone = begin(flow);
+    CHECK(!flow.failed(alone, WorkflowFailure::timed_out).start);
+    CHECK(!flow.active_request() && flow.failure() == WorkflowFailure::timed_out);
+    CHECK(flow.snapshot()->token == latest);
+    for (const auto stop : {Command::toggle_pause, Command::close_overlay, Command::quit})
+    {
+        NativeWorkflow stopped;
+        const auto old = begin(stopped);
+        const auto timer = deadline.arm(old);
+        CHECK(!stopped.dispatch(Command::refresh).start);
+        CHECK(stopped.dispatch(stop).cancel);
+        CHECK(deadline.clear() == timer && !deadline.expired(timer, old));
+        const auto drained = stopped.failed(old, WorkflowFailure::timed_out);
+        CHECK(drained.rejected && !drained.start && !stopped.active_request());
+    }
 }
 void snapshot_is_retained_during_replacement()
 {
@@ -491,7 +655,7 @@ void invalidation_clears_and_never_resumes()
 void document_shortcut_needs_snapshot_not_capture()
 {
     NativeWorkflow flow;
-    const auto none = flow.dispatch(workflow_shortcuts[2].command);
+    const auto none = flow.dispatch(workflow_shortcuts[2]);
     CHECK(!none.show_document);
     CHECK(none.show_controls);
     CHECK(none.focus_controls);
@@ -499,7 +663,7 @@ void document_shortcut_needs_snapshot_not_capture()
     CHECK(!none.start);
     CHECK(flow.state() == State::closed);
     (void)ready(flow);
-    const auto shown = flow.dispatch(workflow_shortcuts[2].command);
+    const auto shown = flow.dispatch(workflow_shortcuts[2]);
     CHECK(shown.show_document);
     CHECK(!shown.start);
     CHECK(!shown.publish);
@@ -507,7 +671,7 @@ void document_shortcut_needs_snapshot_not_capture()
 void controls_shortcut_does_not_capture()
 {
     NativeWorkflow flow;
-    const auto shown = flow.dispatch(workflow_shortcuts[1].command);
+    const auto shown = flow.dispatch(workflow_shortcuts[1]);
     CHECK(shown.show_controls);
     CHECK(shown.focus_controls);
     CHECK(!shown.start);
@@ -599,15 +763,15 @@ void one_vocabulary()
     // A shortcut is said once. UI Automation: AcceleratorKey only, so the help
     // has no chord. MSAA: the description starts with it. Refused by Windows:
     // named nowhere, and both say so.
-    for (const auto &binding : toolbar_shortcuts)
+    for (const auto &binding : default_shortcuts)
     {
-        const std::wstring chord(binding.chord);
-        const auto spoken = control_help(l::refresh, binding.chord, true, HelpFor::description);
+        const auto chord = binding.chord();
+        const auto spoken = control_help(l::refresh, chord, true, HelpFor::description);
         CHECK(spoken.starts_with(chord + L". ") && count_of(spoken, L"Ctrl+") == 1);
-        CHECK(!contains(control_help(l::refresh, binding.chord, true, HelpFor::help_text), L"Ctrl+"));
+        CHECK(!contains(control_help(l::refresh, chord, true, HelpFor::help_text), L"Ctrl+"));
         for (const auto target : {HelpFor::description, HelpFor::help_text})
         {
-            const auto refused = control_help(l::refresh, binding.chord, false, target);
+            const auto refused = control_help(l::refresh, chord, false, target);
             CHECK(!contains(refused, L"Ctrl+") && contains(refused, L"unavailable"));
             CHECK(contains(refused, l::refresh.help));
         }
@@ -680,13 +844,100 @@ void one_vocabulary()
     for (const auto &line : spoken)
         CHECK(!line.empty() && !contains(lower(line), L"snapshot") && !contains(line, L"OCR"));
 }
+void hybrid_capture_routes()
+{
+    struct Adapter { std::uint64_t id; int cuda; };
+    std::vector<Adapter> adapters{{10,2},{20,0},{30,-1}};
+    std::vector<std::uint64_t> attempts;
+    const auto pick = [&](std::uint64_t display) {
+        attempts.clear();
+        return choose_capture_route(display, adapters, [&](const auto& a) { attempts.push_back(a.id);return a.cuda; });
+    };
+    // The built-in screen is on the iGPU. Only the two NVIDIA adapters
+    // have CUDA ordinals, and the first one need not be ordinal zero.
+    auto laptop=pick(50);
+    CHECK(laptop && laptop->hybrid() && laptop->display_adapter==50 && laptop->frame_adapter==10 && laptop->cuda_device==2);
+    CHECK(attempts==std::vector<std::uint64_t>({10}));
+    auto external=pick(20);
+    CHECK(external && !external->hybrid() && external->cuda_device==0);
+    CHECK(attempts==std::vector<std::uint64_t>({20}));
+    auto second=pick(10);
+    CHECK(second && laptop && second->cuda_device==laptop->cuda_device && *second!=*laptop);
+    auto incompatible=pick(30);
+    CHECK(incompatible && incompatible->frame_adapter==10 && incompatible->display_adapter==30);
+    CHECK(attempts==std::vector<std::uint64_t>({30,10}));
+    const auto probe=[](const auto& adapter){return adapter.cuda;};
+    // A mirror may have several active paths under one display name.
+    // If any one of them is local, don't use an earlier remote adapter.
+    std::vector<DisplayPath> clone{{50,41,1,2},{20,42,2,3}};
+    const auto mirrored=choose_capture_route(clone,adapters,probe);
+    CHECK(mirrored && external && *mirrored==*external);
+    std::reverse(clone.begin(),clone.end());
+    CHECK(choose_capture_route(clone,adapters,probe)==mirrored);
+    clone.clear();
+    CHECK(!choose_capture_route(clone,adapters,probe));
+    CHECK(packaged_gpu(75) && packaged_gpu(86) && packaged_gpu(89) && packaged_gpu(120));
+    CHECK(!packaged_gpu(61) && !packaged_gpu(70));
+    adapters[0].cuda=-1;
+    auto moved=pick(50);
+    CHECK(moved && laptop && moved->frame_adapter==20 && *moved!=*laptop);
+    CHECK(attempts==std::vector<std::uint64_t>({10,20}));
+    adapters[1].cuda=-1;
+    CHECK(!pick(50));
+    adapters.clear();
+    CHECK(!pick(50) && attempts.empty());
+}
+
+void hybrid_capture_metrics()
+{
+    using ipc::WorkerTiming;
+    const RequestToken token{13,5};
+    const auto read=[&](const ipc::Writer& packet){
+        ipc::Reader reader{packet.bytes};
+        CHECK(reader.token()==token);
+        return WorkerTiming::decode(reader);
+    };
+    const auto invalid=[&](const ipc::Writer& packet){
+        try { (void)read(packet); } catch(const std::runtime_error&) { return true; }
+        return false;
+    };
+    WorkerTiming m;
+    m.monitors=2;
+    CHECK(!read(m.encode_for(token)).hybrid_monitors);
+    m.hybrid_monitors=1;
+    CHECK(read(m.encode_for(token)).hybrid_monitors==1);
+    m.capture_failure_stage=4;
+    CHECK(invalid(m.encode_for(token)));
+    m.capture_hresult=0x800705b4;
+    auto failure=read(m.encode_for(token));
+    CHECK(failure.hybrid_monitors==1 && failure.capture_failure_stage==4 && failure.capture_hresult==0x800705b4);
+    auto truncated=m.encode_for(token);
+    truncated.bytes.pop_back();
+    CHECK(invalid(truncated));
+    m.hybrid_monitors=3;
+    CHECK(invalid(m.encode_for(token)));
+    m.hybrid_monitors=0;
+    m.capture_failure_stage=7;
+    CHECK(invalid(m.encode_for(token)));
+    m.capture_failure_stage=0;
+    CHECK(invalid(m.encode_for(token)));
+    m.capture_failure_stage=2;
+    m.capture_hresult=1;
+    CHECK(invalid(m.encode_for(token)));
+}
+
 // A failed read names its cause and what will help, the same way everywhere
 // (Opus, UI round 5). The worker's own messages and exit codes name the cause.
 void read_failures_name_the_cause()
 {
     namespace m = worker_message;
     CHECK(failure_from_worker_message(m::no_nvidia_gpu) == WorkflowFailure::nvidia_gpu);
-    CHECK(failure_from_worker_message(m::monitor_not_nvidia) == WorkflowFailure::monitor_gpu);
+    CHECK(failure_from_worker_message(m::monitor_interop) == WorkflowFailure::monitor_gpu);
+    CHECK(failure_from_worker_message(m::hybrid_capture) == WorkflowFailure::hybrid_capture);
+    CHECK(failure_from_worker_message(m::capture_unavailable) == WorkflowFailure::incomplete_capture);
+    CHECK(m::recoverable_capture(m::hybrid_capture) && m::recoverable_capture(m::capture_unavailable));
+    CHECK(!m::recoverable_capture(m::monitor_interop) && !m::recoverable_capture(m::adapter_disappeared));
+    CHECK(!m::recoverable_capture(std::string(m::hybrid_capture)+" ..."));
     for (const auto *text : {m::gpu_memory_low, m::gpu_headroom_low, m::monitor_memory})
         CHECK(failure_from_worker_message(text) == WorkflowFailure::gpu_memory);
     for (const auto *text : {m::displays_changed, m::display_configuration_changed, m::adapter_disappeared})
@@ -720,7 +971,9 @@ void read_failures_name_the_cause()
     CHECK(line(WorkflowFailure::nvidia_gpu, false) ==
           L"Not read: no working NVIDIA GPU · install or update the NVIDIA driver, then Refresh");
     CHECK(line(WorkflowFailure::monitor_gpu, true) ==
-          L"Not read: a monitor is not on the NVIDIA GPU · earlier text kept · connect it to the NVIDIA GPU, then Refresh");
+          L"Not read: NVIDIA display capture unavailable · earlier text kept · check the graphics drivers, then Refresh");
+    CHECK(line(WorkflowFailure::hybrid_capture, true) ==
+          L"Not read: capture between GPUs failed · earlier text kept · check both graphics drivers, then Refresh");
     CHECK(line(WorkflowFailure::gpu_memory, true) ==
           L"Not read: not enough free GPU memory · earlier text kept · close a GPU-heavy app, then Refresh");
     CHECK(line(WorkflowFailure::display_changed, false) == L"Not read: the display changed · Refresh to read again");
@@ -966,8 +1219,11 @@ int main()
     pause_without_snapshot_and_close();
     tray_tip_states_and_shortcuts();
     shortcuts_keep_toggle_separate_from_refresh();
+    shortcut_preferences_and_accessible_names();
+    shortcut_updates_are_transactional();
     read_shortcut_toggles_and_refresh_remains_explicit();
     repeat_requests_coalesce_to_latest();
+    timeout_retires_only_its_own_read();
     snapshot_is_retained_during_replacement();
     failure_retains_and_recovers();
     malformed_counts_cannot_replace_text();
@@ -986,6 +1242,8 @@ int main()
     labels_separate_close_from_quit();
     one_vocabulary();
     status_never_contains_recognized_text();
+    hybrid_capture_routes();
+    hybrid_capture_metrics();
     read_failures_name_the_cause();
     WalkState initial_state;
     walk(initial_state, 4);

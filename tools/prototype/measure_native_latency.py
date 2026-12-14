@@ -31,7 +31,7 @@ PHASES = ('WakeLeadUs', 'PaceWaitUs', 'BuildSurfacesUs', 'PostCommitUs', 'TotalU
           'TargetCreateUs', 'TargetChildUs', 'TargetNamesUs', 'TargetPolicyUs', 'TargetRegionUs', 'TargetModeUs',
           'ModeUs', 'ControlsUs', 'ClipUs', 'RevealUs', 'AnnounceUs', 'RetireUs',
           'RasterGlyphsUs', 'RasterPixelsUs', 'RasterCopyUs', 'RasterClearUs', 'RasterPresentUs', 'RasterProjectedUs', 'RasterCompressedUs', 'RasterComposeUs', 'RasterProjectedGlyphUs')
-COUNTS = ('OwnerMode', 'DwmTimingAvailable', 'DwmRefreshPeriodUs', 'DwmComposeMilliHz', 'Monitors', 'DetectorCalls', 'RecognizerCalls', 'UIFlushCalls', 'CaptureBarrierCalls', 'CaptureBarrierPassed', 'CaptureBarrierFlushes', 'CaptureExposureSource', 'RasterAllocations', 'RasterPeakBytes',
+COUNTS = ('OwnerMode', 'DwmTimingAvailable', 'DwmRefreshPeriodUs', 'DwmComposeMilliHz', 'Monitors', 'HybridMonitors', 'CaptureFailureStage', 'CaptureHresult', 'DetectorCalls', 'RecognizerCalls', 'UIFlushCalls', 'CaptureBarrierCalls', 'CaptureBarrierPassed', 'CaptureBarrierFlushes', 'CaptureExposureSource', 'RasterAllocations', 'RasterPeakBytes',
           'RasterWorkspacePeakBytes', 'RasterWorkers',
           'Visuals', 'Targets', 'VisibilityBatch', 'HideBatch')
 

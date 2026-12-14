@@ -40,7 +40,11 @@ inline std::optional<ReadingGeometry> bounded_reading_geometry(const std::array<
             const auto a=polygon[i],b=polygon[(i+1)%count];const bool ia=inside(a),ib=inside(b);
             if(ia!=ib){
                 const double fraction=(boundary-coordinate(a))/(coordinate(b)-coordinate(a));
-                scratch[next++]={a.x+(b.x-a.x)*fraction,a.y+(b.y-a.y)*fraction};
+                // The intersection is exactly on this edge. Recomputing both
+                // coordinates can round zero slightly negative and cause the
+                // strict decoder to reject the whole monitor's document.
+                scratch[next++]=edge<2 ? Point{boundary,std::lerp(a.y,b.y,fraction)}
+                                       : Point{std::lerp(a.x,b.x,fraction),boundary};
             }
             if(ib)scratch[next++]=b;
         }

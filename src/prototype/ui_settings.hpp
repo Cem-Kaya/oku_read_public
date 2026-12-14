@@ -1,5 +1,6 @@
 #pragma once
 #include "model_residency.hpp"
+#include "shortcut_keys.hpp"
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -56,6 +57,7 @@ struct UiSettings
     bool extra_models{true};
     // Decision 0026: paint the paper colour behind drawn text where the paper is flat.
     bool cover_letters{};
+    ShortcutSet shortcuts{default_shortcuts};
     bool operator==(const UiSettings &) const = default;
     [[nodiscard]] ModelRetention retention() const
     {
@@ -93,7 +95,8 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
            "\nappearance=" + std::string(names[static_cast<unsigned>(value.appearance)]) +
            "\ngpu_ms=" + std::to_string(value.gpu_ms) + "\nmemory_ms=" + std::to_string(value.memory_ms) + "\nextra_models=" + (value.extra_models?"1\n":"0\n") +
            // Written only when on, so a file that never used it stays readable by older builds.
-           (value.cover_letters?"cover_letters=1\n":"");
+           (value.cover_letters?"cover_letters=1\n":"") +
+           (value.shortcuts == default_shortcuts ? "" : "shortcuts=" + serialize_shortcuts(value.shortcuts) + "\n");
 }
 // All or nothing: one damaged, repeated, unknown or missing entry returns nullopt.
 [[nodiscard]] inline std::optional<UiSettings> parse_settings(std::string_view text)
@@ -127,7 +130,16 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
     const auto gpu = number("gpu_ms");
     const auto memory = number("memory_ms");
     if (!text.empty()) {const auto extra=number("extra_models");if(!extra || *extra>1 || *extra<0)return {};result.extra_models=*extra!=0;}
-    if (!text.empty()) {const auto cover=number("cover_letters");if(!cover || *cover>1 || *cover<0)return {};result.cover_letters=*cover!=0;}
+    if (text.starts_with("cover_letters=")) {const auto cover=number("cover_letters");if(!cover || *cover>1 || *cover<0)return {};result.cover_letters=*cover!=0;}
+    if (!text.empty())
+    {
+        constexpr std::string_view prefix = "shortcuts=";
+        const auto entry = line();
+        if (!entry || !entry->starts_with(prefix)) return {};
+        const auto keys = parse_shortcuts(entry->substr(prefix.size()));
+        if (!keys) return {};
+        result.shortcuts = *keys;
+    }
     if (!interval || !appearance || !gpu || !memory || !text.empty() || !listed(interval_choices, *interval) ||
         !listed(gpu_choices, *gpu) || !listed(memory_choices, *memory) || *memory < *gpu)
         return {};

@@ -52,11 +52,11 @@ int wmain(int argc,wchar_t** argv) {
         const setup::Cancel cancel=[&]{return WaitForSingleObject(cancel_event.get(),0)==WAIT_OBJECT_0;};
         winrt::init_apartment(winrt::apartment_type::multi_threaded);Capture inventory;
         const auto monitors=inventory.inventory();require(!monitors.empty(),"No enabled monitor is available for GPU configuration.");
-        std::set<int> devices;for(const auto& monitor:monitors)devices.insert(monitor.cuda_device);
+        std::set<int> devices;for(const auto& monitor:monitors)devices.insert(monitor.route.cuda_device);
         for(const auto device:devices){
             cancelled(cancel);select_device(device);cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"setup_device");
             const int sm=properties.major*10+properties.minor;
-            require(sm==75 || sm==86 || sm==89 || sm==120,"This GPU architecture is not included in the current OkuRead build.");
+            require(packaged_gpu(sm),"This GPU architecture is not included in the current OkuRead build.");
             send(pipe.get(),Stage::inventory,static_cast<unsigned>(device),static_cast<unsigned>(devices.size()));
             Stream stream;custom_kernel_smoke(stream);
             if(mode==L"probe")continue;
@@ -100,5 +100,10 @@ int wmain(int argc,wchar_t** argv) {
         }
         send(pipe.get(),Stage::ready,static_cast<unsigned>(*devices.begin()),static_cast<unsigned>(devices.size()));return 0;
     }catch(const setup::Cancelled&){return ERROR_INSTALL_USEREXIT;}
+    catch(const winrt::hresult_error& error){
+        std::fprintf(stderr,"OkuRead setup helper graphics error 0x%08X\n",static_cast<unsigned>(error.code().value));
+        return ERROR_INSTALL_FAILURE;
+    }
     catch(const std::exception& error){std::fprintf(stderr,"OkuRead setup helper: %s\n",error.what());return ERROR_INSTALL_FAILURE;}
+    catch(...){std::fprintf(stderr,"OkuRead GPU setup failed.\n");return ERROR_INSTALL_FAILURE;}
 }

@@ -14,7 +14,8 @@
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "OKUREAD_ENABLE_CUDA": "OFF",
-        "OKUREAD_ENABLE_WINDOW_TESTS": "OFF"
+        "OKUREAD_ENABLE_WINDOW_TESTS": "OFF",
+        "OKUREAD_ENABLE_ISOLATED_UI_TESTS": "OFF"
       }
     },
     {

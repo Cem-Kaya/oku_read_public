@@ -111,7 +111,7 @@ OracleBatchReply run_oracle_batch_item(std::uint32_t mode_id,const std::vector<s
             std::vector<DocumentPage> document_pages;std::uint32_t origin{};
             for(const auto& page:value.pages){
                 auto& target=document_pages.emplace_back();target.monitor={page.desktop.x,page.desktop.y,page.desktop.width,page.desktop.height};
-                for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString()});++origin;}
+                for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString(),word.quad});++origin;}
             }
             const auto document=accepted?block_reading_text(exported.batch,document_pages):std::wstring{};
             if(document.size()>maximum_document_characters){reply.exit_code=2;return reply;}
@@ -220,7 +220,7 @@ int main(int argc,char** argv) {
             std::vector<DocumentPage> document_pages;std::uint32_t origin{};
             for(const auto& page:value.pages){
                 auto& target=document_pages.emplace_back();target.monitor={page.desktop.x,page.desktop.y,page.desktop.width,page.desktop.height};
-                for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString()});++origin;}
+                for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString(),word.quad});++origin;}
             }
             const auto document=accepted?block_reading_text(exported.batch,document_pages):std::wstring{};
             if(document.size()>maximum_document_characters)return 2;

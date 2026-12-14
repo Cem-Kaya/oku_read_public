@@ -23,6 +23,9 @@ using okuread::prototype::workflow_shortcuts;
 using okuread::prototype::toolbar_shortcuts;
 using okuread::prototype::all_shortcuts_mask;
 using okuread::prototype::shortcut_count;
+using okuread::prototype::Shortcut;
+using okuread::prototype::ShortcutSet;
+using okuread::prototype::ShortcutChange;
 constexpr UINT tray_message=WM_APP+140,wake_message=WM_APP+141;
 enum Menu:unsigned {read=2101,controls,document,hold,keep,screenshots,continuous,larger,smaller,quit,toggle,settings,auto_refresh,show_text,pause,options};
 struct Config {bool isolated{},diagnostics{},screenshots{},keep_models{true},close_publication{},pause_publication{},fail_visual{},close_targets{},fail_target{},preload{},startup{};unsigned scale{},budget{1536},timeout{120000},auto_interval{},work_width{},work_height{};std::wstring fixture,settings_file,image_directory,appearance;bool high_contrast{},persist{true};};
@@ -50,6 +53,7 @@ struct Runtime {
     Config config;Application* app{};HWND root{};bool tray{},document_wanted{},document_focus{},private_startup{};
     int document_points{document_default_size},document_default_points{document_default_size};
     UINT taskbar_created{RegisterWindowMessageW(L"TaskbarCreated")},request_exit{RegisterWindowMessageW(L"OkuRead.RequestExit.v1")};unsigned shortcuts{};
+    okuread::prototype::ShortcutRegistration registration;
     Handle instance,stop_event{CreateEventW(nullptr,TRUE,FALSE,nullptr)};
     std::thread wake_thread;std::atomic<std::shared_ptr<Document>> reader;std::unique_ptr<CompositionPacer> pacer;std::unique_ptr<Broker> broker;
     okuread::native_ui::VirtualDesktopFollower desktop_follower;
@@ -59,7 +63,7 @@ struct Runtime {
     // The tray repeats the strip's state, because the strip can be hidden.
     std::wstring tray_shown;bool tray_pending{},tray_anchored{},menu_point_known{};POINT menu_point{};
     [[nodiscard]] std::wstring tray_line() const{return tray_status(app->workflow,app->auto_refresh.enabled(),app->preparation.opened());}
-    [[nodiscard]] std::wstring tray_text() const{return tray_tip(tray_line(),app->workflow.overlay_open(),(shortcuts&1U)!=0,app->workflow.paused(),(shortcuts&(1U<<3))!=0);}
+    [[nodiscard]] std::wstring tray_text() const{return tray_tip(tray_line(),app->workflow.overlay_open(),(shortcuts&1U)!=0,app->workflow.paused(),(shortcuts&(1U<<3))!=0,app->preferences.shortcuts);}
     // Called for every new status line. It only starts a timer, so the shell is
     // never called from inside a read or its publication.
     void tray_changed(){if(tray && !tray_pending){tray_pending=true;SetTimer(root,10,300,nullptr);}}
@@ -74,7 +78,7 @@ struct Runtime {
         desktop_follower.stop();
         if(app)app->hooks={}; // No callback may outlive this runtime during HWND destruction.
         if(stop_event)SetEvent(stop_event.value);if(wake_thread.joinable())wake_thread.join();
-        remove_tray();if(!config.isolated)for(unsigned i=1;i<=shortcut_count;++i)UnregisterHotKey(root,static_cast<int>(i));if(!config.isolated && root)WTSUnRegisterSessionNotification(root);
+        remove_tray();registration.stop([this](unsigned id){release_shortcut(id);});if(!config.isolated && root)WTSUnRegisterSessionNotification(root);
         broker.reset();pacer.reset();reader.store(nullptr);
     }
     void remove_tray() noexcept{if(tray){NOTIFYICONDATAW n{sizeof(n)};n.hWnd=root;n.uID=1;Shell_NotifyIconW(NIM_DELETE,&n);tray=false;}}
@@ -86,6 +90,43 @@ struct Runtime {
         n.uCallbackMessage=tray_message;n.hIcon=app_icon(GetSystemMetrics(SM_CXSMICON),GetSystemMetrics(SM_CYSMICON));wcsncpy_s(n.szTip,text.c_str(),_TRUNCATE);
         tray=Shell_NotifyIconW(NIM_ADD,&n)!=FALSE;tray_shown=tray?text:std::wstring{};tray_anchored=false;
         if(tray){n.uVersion=NOTIFYICON_VERSION_4;tray_anchored=Shell_NotifyIconW(NIM_SETVERSION,&n)!=FALSE;}
+    }
+    static UINT modifiers(Shortcut key) noexcept {
+        using enum okuread::prototype::ShortcutModifiers;
+        switch(key.modifiers){
+        case control_alt:return MOD_CONTROL|MOD_ALT;
+        case control_alt_shift:return MOD_CONTROL|MOD_ALT|MOD_SHIFT;
+        case control_shift:return MOD_CONTROL|MOD_SHIFT;
+        }
+        return 0;
+    }
+    bool acquire_shortcut(unsigned id,Shortcut key) const noexcept {
+        if(config.isolated)return !GetPropW(root,L"OkuRead.Test.RefuseShortcut");
+        return RegisterHotKey(root,static_cast<int>(id),modifiers(key)|MOD_NOREPEAT,key.key)!=FALSE;
+    }
+    void release_shortcut(unsigned id) const noexcept {
+        if(!config.isolated)UnregisterHotKey(root,static_cast<int>(id));
+    }
+    ShortcutChange change_shortcuts(const ShortcutSet& keys,std::optional<unsigned> selected){
+        const auto result=registration.change(app->preferences.shortcuts,keys,selected,
+            [this](unsigned id,Shortcut key){return acquire_shortcut(id,key);},
+            [this](unsigned id){release_shortcut(id);},
+            [&]{
+                try{
+                    auto next=app->preferences;next.shortcuts=keys;
+                    const auto path=settings_path(config);
+                    if(path.empty())return config.isolated;
+                    return save_settings(path,next);
+                }catch(...){return false;}
+            });
+        if(result.error==okuread::prototype::ShortcutError::none){
+            app->preferences.shortcuts=keys;
+            shortcuts=result.registered;
+            SetPropW(root,L"OkuRead.App.Shortcuts",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(shortcuts)));
+            app->shortcut_hints(shortcuts);
+            tray_changed();
+        }
+        return result;
     }
     void new_reader(){const auto next=std::make_shared<Document>(root,config.isolated,document_default_points,module_directory());next->place(document_place);reader.store(next);}
     void ready(HWND window){
@@ -156,13 +197,9 @@ struct Runtime {
                 }
                 return flushed;
             },app->preferences.retention(),config.isolated?std::chrono::milliseconds(config.timeout):std::chrono::minutes(20),app->preferences.extra_models);
+        registration.start(app->preferences.shortcuts,[this](unsigned id,Shortcut key){return acquire_shortcut(id,key);});
+        shortcuts=registration.mask();
         if(!config.isolated){
-            const auto& bindings=workflow_shortcuts;
-            for(unsigned i=0;i<bindings.size();++i)if(RegisterHotKey(root,static_cast<int>(i+1),MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,bindings[i].key))shortcuts|=1U<<i;
-            for(unsigned i=0;i<toolbar_shortcuts.size();++i){
-                const auto index=static_cast<unsigned>(bindings.size())+i;
-                if(RegisterHotKey(root,static_cast<int>(index+1),MOD_CONTROL|MOD_ALT|MOD_SHIFT|MOD_NOREPEAT,toolbar_shortcuts[i].key))shortcuts|=1U<<index;
-            }
             WTSRegisterSessionNotification(root,NOTIFY_FOR_THIS_SESSION);add_tray();
             // After the tray icon: Minimize names only a way back that exists.
             app->tray_available=tray;app->shortcut_hints(shortcuts);
@@ -180,12 +217,13 @@ struct Runtime {
         wake_thread=std::thread([this,wait_event,stop]{const HANDLE events[]{stop,wait_event};while(WaitForMultipleObjects(2,events,FALSE,INFINITE)==WAIT_OBJECT_0+1)PostMessageW(root,wake_message,0,0);});
         if(!config.isolated && shortcuts!=all_shortcuts_mask){
             std::wstring unavailable;
-            const auto add=[&](unsigned index,const wchar_t* chord){if(!(shortcuts&(1U<<index))){if(!unavailable.empty())unavailable+=L", ";unavailable+=chord;}};
-            for(unsigned i=0;i<workflow_shortcuts.size();++i)add(i,workflow_shortcuts[i].chord);
-            for(unsigned i=0;i<toolbar_shortcuts.size();++i)add(static_cast<unsigned>(workflow_shortcuts.size())+i,toolbar_shortcuts[i].chord);
-            app->announce(L"Shortcut unavailable: "+unavailable+L". Use the buttons or tray menu.");
+            for(unsigned i=0;i<shortcut_count;++i)if(!(shortcuts&(1U<<i))){
+                if(!unavailable.empty())unavailable+=L", ";
+                unavailable+=app->preferences.shortcuts[i].chord();
+            }
+            app->announce(L"Shortcut unavailable: "+unavailable+L". Change it in Settings, Keyboard shortcuts.");
         }
-        if(!config.isolated && !tray)app->announce((shortcuts&(1U<<1))?L"The tray icon is unavailable. Use Ctrl+Alt+O for controls or Quit here to exit."
+        if(!config.isolated && !tray)app->announce((shortcuts&(1U<<1))?L"The tray icon is unavailable. Use "+app->preferences.shortcuts[1].chord()+L" for controls or Quit here to exit."
                                                                      :L"The tray icon is unavailable. Use Quit here to exit.");
     }
     // Auto refresh never replaces a document somebody opened to read.
@@ -314,18 +352,24 @@ struct Runtime {
         default:break;
         }
     }
-    void shortcut(WPARAM id){
-        if(id>=1 && id<=workflow_shortcuts.size()){
+    void shortcut(WPARAM id,LPARAM detail){
+        const auto bit=registration.action(static_cast<unsigned>(id));
+        if(!bit)return;
+        const auto key=app->preferences.shortcuts[*bit];
+        // An old WM_HOTKEY may still be queued after an ID has been reused.
+        const auto pressed=static_cast<UINT>(LOWORD(detail)) & ~static_cast<UINT>(MOD_NOREPEAT);
+        if((!config.isolated || detail) && (HIWORD(detail)!=key.key || pressed!=modifiers(key)))return;
+        if(*bit<workflow_shortcuts.size()){
             using enum okuread::prototype::WorkflowCommand;
-            switch(workflow_shortcuts[id-1].command){
+            switch(workflow_shortcuts[*bit]){
             case toggle_overlay:command(Menu::toggle);break;
             case show_controls:command(Menu::controls);break;
             case show_document:command(Menu::document);break;
             default:break;
             }
-        }else if(id>workflow_shortcuts.size() && id<=shortcut_count){
+        }else{
             using enum okuread::prototype::ToolbarCommand;
-            switch(toolbar_shortcuts[id-workflow_shortcuts.size()-1].command){
+            switch(toolbar_shortcuts[*bit-workflow_shortcuts.size()]){
             case pause:command(Menu::pause);break;
             case refresh:command(Menu::read);break;
             case auto_refresh:command(Menu::auto_refresh);break;
@@ -342,8 +386,7 @@ struct Runtime {
         // A shortcut is shown only when Windows registered it (round 1 audit).
         const auto keyed=[&](const wchar_t* label,unsigned index){
             std::wstring text=label;if(!(shortcuts&(1U<<index)))return text;
-            const auto count=static_cast<unsigned>(workflow_shortcuts.size());
-            text+=L"\t";text+=index<count?workflow_shortcuts[index].chord:toolbar_shortcuts[index-count].chord;return text;};
+            text+=L"\t";text+=app->preferences.shortcuts[index].chord();return text;};
         // First line: what OkuRead is doing now. It can be read but not chosen.
         AppendMenuW(popup,MF_STRING|MF_DISABLED,0,tray_menu_status(tray_line()).c_str());AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
         item(Menu::toggle,keyed(app->workflow.overlay_open()?L"Turn overlay &off":L"Turn overlay &on",0));
@@ -452,6 +495,8 @@ struct Runtime {
         // Private tests only: which shortcuts Windows registered, and whether there is a tray icon.
         if(config.isolated && message==WM_APP+168){
             shortcuts=static_cast<unsigned>(wp)&all_shortcuts_mask;app->tray_available=lp!=0;app->shortcut_hints(shortcuts);
+            registration.stop([](unsigned){});
+            registration.start(app->preferences.shortcuts,[this](unsigned id,Shortcut){return (shortcuts&(1U<<(id-1)))!=0;});
             SetPropW(root,L"OkuRead.App.Shortcuts",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(shortcuts)));return true;
         }
         if(config.isolated && message==WM_APP+169 && wp<okuread::prototype::workflow_failure_count){
@@ -471,7 +516,7 @@ struct Runtime {
             SetPropW(root,L"OkuRead.Test.FailureRows",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(rows)));return true;
         }
         if(message==wake_message){command(Menu::controls);return true;}
-        if(message==WM_HOTKEY){shortcut(wp);return true;}
+        if(message==WM_HOTKEY){shortcut(wp,lp);return true;}
         if(message==WM_TIMER && wp==10){KillTimer(root,10);tray_refresh();return true;}
         if(message==tray_message){const auto event=LOWORD(lp);
             if(event==WM_CONTEXTMENU || event==NIN_KEYSELECT || event==WM_RBUTTONUP){
@@ -569,6 +614,7 @@ struct Runtime {
         h.cancel=[this]{if(broker)broker->cancel();};h.quit=[this]{remove_tray();};h.take=[this]{return broker->take();};
         h.stop_activation=[this]{desktop_follower.cancel_commands();};
         h.document=[this]{command(Menu::document);};h.published=[this]{if(pacer)pacer->request();published();};
+        h.change_shortcuts=[this](const ShortcutSet& keys,std::optional<unsigned> selected){return change_shortcuts(keys,selected);};
         h.preferences=[this]{
             if(config.persist)(void)save_settings(settings_path(config),app->preferences);
             if(document_wanted && !app->workflow.paused() && !app->busy){

@@ -73,6 +73,12 @@ add_library(oku_read_ocr_engine STATIC
 target_include_directories(oku_read_ocr_engine PUBLIC src/prototype)
 target_include_directories(oku_read_ocr_engine SYSTEM PRIVATE "${OKUREAD_TENSORRT_DIR}/include")
 target_link_libraries(oku_read_ocr_engine PUBLIC oku_read_core oku_read_ocr_kernels CUDA::cuda_driver bcrypt shell32 ole32 d3d11 dxgi)
+# Opt-in measurement only. No CTest entry, default build or release dependency.
+add_executable(oku_read_ocr_accuracy EXCLUDE_FROM_ALL tools/bench/ocr_accuracy_main.cpp)
+target_include_directories(oku_read_ocr_accuracy PRIVATE src/native)
+target_link_libraries(oku_read_ocr_accuracy PRIVATE oku_read_ocr_engine oku_read_native_decoder)
+target_compile_definitions(oku_read_rerender_accuracy PRIVATE OKUREAD_BENCH_OCR=1)
+target_link_libraries(oku_read_rerender_accuracy PRIVATE oku_read_ocr_engine oku_read_native_decoder)
 add_executable(oku_read_prepare tools/prototype/prepare_main.cpp tools/probes/direct_capture/probe.manifest)
 target_link_libraries(oku_read_prepare PRIVATE oku_read_ocr_engine)
 add_library(oku_read_capture_runtime STATIC src/prototype/capture.cpp src/prototype/owned_frame.cpp src/prototype/gpu_copy.cpp)
@@ -108,6 +114,14 @@ endif()
 add_custom_target(oku_read_shipping DEPENDS oku_read oku_read_document oku_read_worker oku_read_snapshot_decoder)
 
 if(OKUREAD_BUILD_TESTS)
+  if(OKUREAD_ENABLE_ISOLATED_UI_TESTS)
+    # Only the app, its helpers and the private host/probe are needed. The
+    # independent Qt oracle remains preferred when installed.
+    add_custom_target(oku_read_isolated_ui DEPENDS oku_read_shipping oku_read_desktop_host oku_read_native_app_probe)
+    if(TARGET oku_read_snapshot_check)
+      add_dependencies(oku_read_isolated_ui oku_read_snapshot_check)
+    endif()
+  endif()
   # Owner-visible probes; run only with the desktop reserved.
   add_executable(oku_read_exclusion_probe EXCLUDE_FROM_ALL tools/prototype/exclusion_probe_main.cpp tools/prototype/runtime.manifest)
   target_link_libraries(oku_read_exclusion_probe PRIVATE oku_read_warnings d3d11 dxgi dwmapi windowsapp)
@@ -143,11 +157,11 @@ if(OKUREAD_BUILD_TESTS)
       ENVIRONMENT "OKUREAD_HELPER=$<TARGET_FILE:oku_read_snapshot_decoder>;OKUREAD_TEST_DICTIONARY=${OKUREAD_ASSETS_DIR}/models/rec/medium/dictionary.bin")
   endif()
 
-  # Core private-desktop end-to-end app scenarios (pruned from 131 to 14 high-signal journeys).
+  # Only generated, private-app scenarios belong to the isolated-ui selection.
   # Scheduled across CTest-allocated private desktops (1 per active journey).
-  foreach(scenario snapshot document close_paths hotkey_toggle pause_ready auto_retained auto_stops settings_persist settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225)
+  foreach(scenario snapshot document close_paths hotkey_toggle refresh_timeout pause_ready auto_retained auto_stops settings_persist settings_shortcuts settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225)
     add_test(NAME native_runtime_${scenario} COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/prototype/native_runtime_test.py" --directory "$<TARGET_FILE_DIR:oku_read>" --case ${scenario})
-    set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS headless SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_GROUPS "desktops:1")
+    set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS "headless;isolated-ui" SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_GROUPS "desktops:1")
   endforeach()
 
   # Core GPU / worker / offscreen contracts.

@@ -40,10 +40,33 @@ BF16 availability remains a per-device decision; RTX 2060 uses the existing
 FP32 path. Architecture coverage does not replace measurements on each actual
 device/VRAM variant, driver and display topology.
 
-The current GPU-resident capture path requires every enabled monitor to be
-driven by a supported NVIDIA adapter. Intel/AMD-driven hybrid-laptop displays
-are currently refused. Do not silently omit them or introduce a CPU image
-round trip to claim broader support.
+Accept an active display on integrated graphics when
+a suitable NVIDIA capture device is available. Windows identifies the
+[monitor to capture](https://learn.microsoft.com/en-us/windows/win32/api/windows.graphics.capture.interop/nf-windows-graphics-capture-interop-igraphicscaptureiteminterop-createformonitor)
+separately from the [device for the frame pool](https://learn.microsoft.com/en-us/uwp/api/windows.graphics.capture.direct3d11captureframepool.createfreethreaded).
+Prefer the display's own adapter when compatible. Otherwise use an NVIDIA
+D3D11 device with one [matching CUDA device](https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__D3D11.html).
+The NVIDIA adapter can have no outputs. Each adapter retains
+up to two owned textures under one 128 MiB limit so a laptop screen and a
+different external display can both reuse their registrations. The application
+never maps a captured image to the CPU. Enable
+[immediate context protection](https://learn.microsoft.com/en-us/windows/win32/api/d3d11_4/nn-d3d11_4-id3d11multithread)
+before starting a free-threaded pool. Reject foreign devices and surfaces
+with an unknown producer mutex.
+
+The numeric worker metrics include the count of displays whose frame adapter
+differs from the source. For recoverable capture failures they include the
+HRESULT and stage (1 item, 2 pool, 3 session, 4 first frame, 5 copy, 6 close).
+The app clears the failed read and keeps its models only after the capture
+resources are drained, subject to the residency setting. A removed device or
+topology change requires fresh inventory.
+
+Check the active path, frame adapter, CUDA ordinal and monitor metadata
+again before publishing. Windows and the graphics drivers manage any
+cross-adapter transfer before frame arrival. The recorded D3D copy time
+covers only the copy into application-owned storage. A missing or failed
+monitor still fails the full request. A live, hybrid-device capture remains
+a separate hardware qualification step.
 
 ## Model memory
 

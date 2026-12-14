@@ -1,6 +1,8 @@
 #pragma once
 #include "source_lines.hpp"
+#include "reading_order.hpp"
 #include <array>
+#include <bit>
 #include <numeric>
 #include <limits>
 #include <string_view>
@@ -136,7 +138,21 @@ inline std::vector<std::vector<SourceBox>> reading_targets(const SourceLines& so
 // A leading or trailing mark that can reach far outside the letters' band
 // ("GRAVE!", a quote, a bracket). Such a box may share a row with words of
 // a much smaller height when it covers their band.
-inline bool tall_mark(wchar_t c) { return std::wstring_view(L"!?¡¿\"'“”‘’()[]{}«»*").find(c)!=std::wstring_view::npos; }
+inline bool tall_mark(wchar_t c) { return std::wstring_view(L"!?¡¿\"'“”’()[]{}«»*").find(c)!=std::wstring_view::npos; }
+namespace detail {
+// Keep a bounded set of candidate lines in original index order. Equal
+// distances use the first index, independent of the order of the sweep.
+struct LineCandidates {
+    std::array<std::uint64_t,(maximum_source_lines+63)/64> bits{};
+    void add(std::size_t index) { bits[index/64]|=std::uint64_t{1}<<(index%64); }
+    template<class F> void each(F&& visit) const {
+        for(std::size_t i=0;i<bits.size();++i)
+            for(auto word=bits[i];word;word&=word-1)
+                visit(i*64+std::countr_zero(word));
+    }
+};
+} // namespace detail
+
 // Join nearby fragments along a row before finding the next row. The source
 // indices/word boxes are retained: only the stock Text element's Name changes.
 // Geometry remains a continuation hint, not semantic paragraph recognition.
@@ -292,6 +308,25 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         return x.xheight && x.words && y.words>=2 && boxes[shorter].height*20LL>=boxes[taller].height*9LL &&
             std::min(x.advance,y.advance)*5>=std::max(x.advance,y.advance)*4;
     };
+    std::iota(order.begin(),order.end(),0);
+    std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){
+        return boxes[a].y!=boxes[b].y?boxes[a].y<boxes[b].y:boxes[a].x<boxes[b].x;
+    });
+    // Both fragment tests need vertical overlap and a short horizontal
+    // gap. Sweep once, keeping both directions for shorter middle words.
+    std::vector<detail::LineCandidates> neighbours(size);
+    for(std::size_t i=0;i<size;++i) {
+        const auto a=order[i];if(isolated[a])continue;
+        const auto x=boxes[a];
+        for(std::size_t j=i+1;j<size;++j) {
+            const auto b=order[j];const auto y=boxes[b];
+            if(y.y>=x.bottom())break;
+            const auto gap=std::max(std::int64_t(y.x)-x.right(),std::int64_t(x.x)-y.right());
+            if(gap<0 || gap*2>std::max(x.height,y.height)*5LL || isolated[b] ||
+               !same_monitor(source.lines[a].monitor,source.lines[b].monitor))continue;
+            neighbours[a].add(b);neighbours[b].add(a);
+        }
+    }
     // A cropped x-height word can be shorter than both neighbouring words.
     // Admit that height only with independent aligned peers on BOTH sides;
     // an isolated small label or a two-font heading gets no such authority.
@@ -299,15 +334,14 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     for(std::size_t b=0;b<size;++b){
         if(isolated[b])continue;
         std::size_t prior=none,following=none;std::int64_t prior_gap=infinity,following_gap=infinity;
-        for(std::size_t a=0;a<size;++a){
-            if(a==b || isolated[a] || !same_monitor(source.lines[a].monitor,source.lines[b].monitor))continue;
+        neighbours[b].each([&](std::size_t a){
             const auto x=boxes[a],y=boxes[b];
             const auto overlap=std::min(x.bottom(),y.bottom())-std::max(x.y,y.y);
-            if(x.height*2LL<y.height*3LL || overlap*10<y.height*7LL)continue;
+            if(x.height*2LL<y.height*3LL || overlap*10<y.height*7LL)return;
             const auto before=std::int64_t(y.x)-x.right(),after=std::int64_t(x.x)-y.right();
             if(before>=0 && before*2<=x.height*5LL && before<prior_gap){prior=a;prior_gap=before;}
             if(after>=0 && after*2<=x.height*5LL && after<following_gap){following=a;following_gap=after;}
-        }
+        });
         short_fragment[b]=prior!=none && following!=none && same_row(boxes[prior],boxes[following]);
     }
     // Ink style of a set of source lines: the measured foreground covering
@@ -362,8 +396,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     };
     std::vector<RowStyle> fragment_style(size);
     for(std::size_t i=0;i<size;++i)fragment_style[i]=measure_style(std::array{i});
-    for(std::size_t a=0;a<size;++a)for(std::size_t b=0;b<size;++b) {
-        if(a==b || isolated[a] || isolated[b] || !same_monitor(source.lines[a].monitor,source.lines[b].monitor))continue;
+    for(std::size_t a=0;a<size;++a)neighbours[a].each([&](std::size_t b){
         const auto x=boxes[a],y=boxes[b];const auto gap=std::int64_t(y.x)-x.right();
         const auto h=std::max(x.height,y.height),shorter=std::min(x.height,y.height);
         // About a few character widths at the current text scale. A large
@@ -371,17 +404,27 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         // A box inflated by its own tall mark ("GRAVE!" with a raised "!" and a
         // bubble tail) may join a shorter row whose band it covers.
         const bool inflated=(marked[a] && x.height>y.height) || (marked[b] && y.height>x.height);
-        if(gap<0 || gap*2>h*5LL || !(same_row(x,y) || ((short_fragment[a] || short_fragment[b] || xheight_peer(a,b) || inflated) && common_band(x,y))))continue;
+        if(gap<0 || !(same_row(x,y) || ((short_fragment[a] || short_fragment[b] || xheight_peer(a,b) || inflated) && common_band(x,y))))return;
         // Display type in another colour beside smaller text (a thumbnail
         // title beside a recommendation title) is another item once the gap
         // is wider than the smaller text is tall: different measured ink AND
         // taller type (council round 8). Advances alone are too noisy on a
         // short word ("All" on a selected chip) to split a row.
-        if(gap>shorter && shorter*10LL<h*8LL && different_ink(fragment_style[a],fragment_style[b]))continue;
+        if(gap>shorter && shorter*10LL<h*8LL && different_ink(fragment_style[a],fragment_style[b]))return;
+        // An inflated glyph box can make a gap look small beside a taller
+        // neighbour. Do not bridge a wide gap across two contrasting panels.
+        if(gap>shorter*2LL) {
+            const auto& first=source.lines[a].words.front();
+            const auto& next=source.lines[b].words.front();
+            if(first.has_colors && next.has_colors)for(const auto shift:{0U,8U,16U}) {
+                const auto channel=[shift](std::uint32_t paper){return int((paper>>shift)&255U);};
+                if(std::abs(channel(first.background)-channel(next.background))>=64)return;
+            }
+        }
         const auto score=gap*65536+std::abs(2LL*x.y+x.height-2LL*y.y-y.height);
         if(score<right_score[a]){right_score[a]=score;right[a]=b;}
         if(score<left_score[b]){left_score[b]=score;left[b]=a;}
-    }
+    });
     // A matching empty gutter on another nearby row is evidence of columns
     // or a HUD/table grid. Resolve those barriers from the unmodified graph;
     // otherwise iteration order could erase the evidence for its neighbour.
@@ -416,10 +459,6 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         }
     }
     for(std::size_t a=0;a<size;++a)if(gutter[a]){left[right[a]]=none;right[a]=none;}
-    std::iota(order.begin(),order.end(),0);
-    std::stable_sort(order.begin(),order.end(),[&](auto a,auto b){
-        return boxes[a].y!=boxes[b].y?boxes[a].y<boxes[b].y:boxes[a].x<boxes[b].x;
-    });
     struct Row {std::vector<std::size_t> lines;SourceBox bounds,layout;};
     std::vector<Row> rows;std::vector<bool> used(size);
     for(std::size_t i=0;i<size;++i)used[i]=host[i]!=none; // silent: attached to its host's block below
@@ -450,6 +489,8 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     // transitive diagonal staircase from becoming one row.
     for(std::size_t a=0;a<rows.size();++a)for(std::size_t b=a+1;b<rows.size();){
         const auto& x=rows[a];const auto& y=rows[b];
+        if(x.bounds.y>=y.bounds.bottom() || y.bounds.y>=x.bounds.bottom() ||
+           x.bounds.x>=y.bounds.right() || y.bounds.x>=x.bounds.right()){++b;continue;}
         const auto anchor=boxes[x.lines.front()];
         // A moved word read at its source box belongs to the row whose band
         // holds its centre, whatever its (often clipped) box height.
@@ -461,7 +502,6 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         const auto holds=[](SourceBox band,SourceBox box){const auto c=2LL*box.y+box.height;return c>=2LL*band.y && c<=2LL*band.bottom();};
         const bool join=!isolated[x.lines.front()] && !isolated[y.lines.front()] &&
             same_monitor(source.lines[x.lines.front()].monitor,source.lines[y.lines.front()].monitor) &&
-            x.bounds.x<y.bounds.right() && y.bounds.x<x.bounds.right() &&
             (std::all_of(y.lines.begin(),y.lines.end(),[&](auto line){return common_band(anchor,boxes[line]);}) ||
              (holds(anchor,y.bounds) && moved(y)) || (holds(boxes[y.lines.front()],x.bounds) && moved(x)));
         if(join){
@@ -474,6 +514,8 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     // owned a word. Merely ordering line rectangles still reads "asks you a
     // are robot" when "are" sits inside a sparse line's bounding interval.
     std::vector<std::wstring> row_text(rows.size());
+    std::vector<detail::ReadingRow> positions;
+    positions.reserve(rows.size());
     for(std::size_t r=0;r<rows.size();++r){
         auto& row=rows[r];
         std::stable_sort(row.lines.begin(),row.lines.end(),[&](auto a,auto b){return boxes[a].x<boxes[b].x;});
@@ -490,15 +532,19 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         const auto height=median(heights),centre=median(centres);
         const auto difference=centre-height;
         row.layout={row.bounds.x,(difference-(difference<0 && difference%2 ? 1:0))/2,row.bounds.width,height};
+        const auto& first=*words.front();
+        positions.push_back({source.lines[row.lines.front()].monitor,row.layout,static_cast<unsigned>(words.size()),
+            first.has_colors?first.background:detail::ReadingRow::unknown});
     }
 
     const auto row_count=rows.size();
     std::vector<RowStyle> styles(row_count);
     for(std::size_t r=0;r<row_count;++r)styles[r]=measure_style(rows[r].lines);
     const auto aligned_rows=[&](std::size_t a,std::size_t b){
+        const auto x=rows[a].layout,y=rows[b].layout;
+        if(x.x>=y.right() || y.x>=x.right())return false;
         if(a==b || isolated[rows[a].lines.front()] || isolated[rows[b].lines.front()] ||
            !same_monitor(source.lines[rows[a].lines.front()].monitor,source.lines[rows[b].lines.front()].monitor))return false;
-        const auto x=rows[a].layout,y=rows[b].layout;
         const auto overlap=std::min(x.right(),y.right())-std::max(x.x,y.x);
         const auto indent=std::min({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
             std::abs(2LL*x.x+x.width-2LL*y.x-y.width)/2});
@@ -514,7 +560,12 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     std::vector<std::int64_t> before_pitch(row_count),after_pitch(row_count);
     std::vector<std::size_t> pitch_next(row_count,row_count),pitch_previous(row_count,row_count),pitch_order(row_count);
     std::vector<std::int64_t> forward_distance(row_count,infinity),backward_distance(row_count,infinity);
-    for(std::size_t a=0;a<row_count;++a)for(std::size_t b=0;b<row_count;++b)if(aligned_rows(a,b) && rows[b].layout.y>rows[a].layout.y){
+    // Keep the alignment test shared with the final continuation search.
+    // Pitch still considers distant rows. No continuation rule accepts a
+    // gap larger than the taller row.
+    std::vector<detail::LineCandidates> below(row_count);
+    for(std::size_t a=0;a<row_count;++a)for(std::size_t b=0;b<row_count;++b)if(rows[b].layout.y>rows[a].layout.y && aligned_rows(a,b)){
+        if(rows[b].layout.y-rows[a].layout.bottom()<=std::max(rows[a].layout.height,rows[b].layout.height))below[a].add(b);
         const auto distance=2LL*rows[b].layout.y+rows[b].layout.height-2LL*rows[a].layout.y-rows[a].layout.height;
         if(distance>0){
             if(distance<forward_distance[a]){forward_distance[a]=distance;pitch_next[a]=b;}
@@ -617,25 +668,32 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     };
     for(const auto a:pitch_order)confirm_pitch(a);
     for(auto at=pitch_order.rbegin();at!=pitch_order.rend();++at)confirm_pitch(*at);
-    std::vector<std::size_t> next(row_count,row_count),previous(row_count,row_count),row_order(row_count);
+    std::vector<std::size_t> next(row_count,row_count),previous(row_count,row_count);
     std::vector<std::int64_t> next_score(row_count,infinity),previous_score(row_count,infinity);
-    for(std::size_t a=0;a<row_count;++a)for(std::size_t b=0;b<row_count;++b) {
-        if(!aligned_rows(a,b))continue;
+    for(std::size_t a=0;a<row_count;++a)below[a].each([&](std::size_t b){
         const auto x=rows[a].layout,y=rows[b].layout;
         const auto shorter=std::min(x.height,y.height);
         const auto gap=std::int64_t(y.y)-x.bottom();
         const auto indent=std::min({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
             std::abs(2LL*x.x+x.width-2LL*y.x-y.width)/2});
-        if((!ordinary_rows(a,b) && !continued_pitch(a,b) && !regular_pitch(a,b)) || style_break(a,b))continue;
+        if((!ordinary_rows(a,b) && !continued_pitch(a,b) && !regular_pitch(a,b)) || style_break(a,b))return;
         const auto score=(gap+shorter)*65536+indent;
         if(score<next_score[a]){next_score[a]=score;next[a]=b;}
         if(score<previous_score[b]){previous_score[b]=score;previous[b]=a;}
-    }
+    });
+    auto row_order=std::move(pitch_order);
+    detail::PageOrder(positions).arrange(row_order);
     // Do not jump over a real intervening row merely because its smaller
     // type or indentation failed the continuation test. Check only selected
     // edges, keeping this bounded by the existing quadratic row search.
     for(std::size_t a=0;a<row_count;++a){
         const auto b=next[a];if(b==row_count || previous[b]!=a)continue;
+        // Two aligned cells should read across their rows. Linking them
+        // as a paragraph would read the column first, skipping its peers.
+        if(positions[a].cell && positions[b].cell) {
+            next[a]=row_count;previous[b]=row_count;
+            continue;
+        }
         const auto x=rows[a].layout,y=rows[b].layout;
         const auto left_edge=std::max(x.x,y.x);
         const auto right_edge=std::min(x.right(),y.right());
@@ -650,10 +708,6 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
             }
         }
     }
-    std::iota(row_order.begin(),row_order.end(),0);
-    std::stable_sort(row_order.begin(),row_order.end(),[&](auto a,auto b){
-        return rows[a].layout.y!=rows[b].layout.y?rows[a].layout.y<rows[b].layout.y:rows[a].layout.x<rows[b].layout.x;
-    });
     std::vector<bool> row_used(row_count);
     std::vector<ReadingBlock> result;std::uint64_t mask_pixels{};
     const auto finish=[&](ReadingBlock& block) {
@@ -666,7 +720,9 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         result.push_back(std::move(block));block={};
     };
     for(const auto first:row_order) {
-        if(row_used[first])continue;
+        // Only a paragraph head starts a group. Reading order never cuts an
+        // already established continuation into independent paragraphs.
+        if(row_used[first] || (previous[first]!=row_count && next[previous[first]]==first))continue;
         ReadingBlock block;
         for(auto at=first;at!=row_count && !row_used[at];) {
             const auto& row=rows[at];

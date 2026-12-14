@@ -19,6 +19,12 @@ add_library(oku_read_overlay_surface STATIC
 target_include_directories(oku_read_overlay_surface PUBLIC src/native src/reading)
 target_link_libraries(oku_read_overlay_surface PUBLIC oku_read_raster comctl32)
 
+# Standalone measurement. Known word boxes exercise the native renderer
+# without any OCR models. Prototype builds also support full-image OCR.
+add_executable(oku_read_rerender_accuracy EXCLUDE_FROM_ALL tools/bench/rerender_accuracy_main.cpp)
+target_include_directories(oku_read_rerender_accuracy PRIVATE tools/prototype)
+target_link_libraries(oku_read_rerender_accuracy PRIVATE oku_read_overlay_surface)
+
 add_library(oku_read_ui_paint STATIC src/native/toolbar_paint.cpp)
 target_include_directories(oku_read_ui_paint PUBLIC src/native src/prototype)
 target_link_libraries(oku_read_ui_paint PUBLIC oku_read_warnings gdi32 comctl32 dwmapi user32)

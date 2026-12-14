@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -228,6 +229,11 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
     counts.monitors = static_cast<unsigned>(snapshot.pages.size());
     std::vector<std::vector<SourceLine>> pages(snapshot.pages.size());
     std::vector<ApproximateCandidate> approximations;
+    if (retain_readable && best_effort) {
+        std::size_t words{};
+        for (const auto& page : snapshot.pages) words += page.words.size();
+        approximations.reserve(std::min(words, maximum_approximate_candidates));
+    }
     std::unordered_set<std::uint32_t> redundant_fragments;
     std::size_t candidates{};
     for (std::size_t page_index = 0; page_index < snapshot.pages.size(); ++page_index) {
@@ -297,7 +303,7 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
             auto approximate = retain_readable && best_effort && approximations.size() < maximum_approximate_candidates
                 ? approximate_candidate(native, monitor, word.line, word.from_curve, word.confidence)
                 : std::nullopt;
-            try { SourceLine{monitor, {native}}.validate(); }
+            try { SourceLineView{monitor, {&native, 1}}.validate(); }
             catch (const std::exception&) {
                 if (approximate) { approximate->invalid_original = true; approximations.push_back(std::move(*approximate)); }
                 ++counts.invalid_box_words;
@@ -312,22 +318,24 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
             auto& words = entry.second;
             std::stable_sort(words.begin(), words.end(),
                              [](const auto& a, const auto& b) { return a.box.x < b.box.x; });
-            SourceLine current{monitor, {}};
-            const auto commit = [&]() {
-                if (!current.words.empty()) {
-                    pages[page_index].push_back(std::move(current));
-                    ++candidates;
+            // Single words were validated above. Find the same longest valid
+            // prefixes as the greedy builder, and move each word only once.
+            auto remaining = std::span(words);
+            while (!remaining.empty()) {
+                // Every constraint is monotone for a growing prefix. Test the
+                // whole group first, then bisect only if it needs a split.
+                std::size_t count = 1;
+                auto high = std::min(remaining.size(), SourceLineView::max_words);
+                for (auto probe = high; count < high; probe = (count + high + 1) / 2) {
+                    try { SourceLineView{monitor, remaining.first(probe)}.validate(); }
+                    catch (const std::runtime_error&) { high = probe - 1; continue; }
+                    count = probe;
                 }
-                current = {monitor, {}};
-            };
-            for (auto& word : words) {
-                auto next = current;
-                next.words.push_back(word);
-                try { next.validate(); }
-                catch (const std::exception&) { commit(); next = {monitor, {word}}; }
-                current = std::move(next);
+                const auto row = remaining.first(count);
+                pages[page_index].push_back({monitor, {std::make_move_iterator(row.begin()), std::make_move_iterator(row.end())}});
+                ++candidates;
+                remaining = remaining.subspan(count);
             }
-            commit();
         }
     }
     std::vector<SourceBox> accepted_boxes;
@@ -360,6 +368,25 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
         }
     const bool all_candidates_fit = candidates <= maximum_source_lines && candidate_words <= maximum_source_batch_words &&
         candidate_pixels <= maximum_source_batch_pixels && candidate_characters <= maximum_source_batch_characters && candidate_bytes <= maximum_source_batch_bytes;
+    // Only overlapping words can compete for a target. Find those pairs in
+    // vertical bands, keeping the actual arbitration in its original order.
+    // A one-pixel trim can only shrink a previously accepted box.
+    std::vector<bool> intersects;
+    if (retain_readable && rescue_bounded && all_candidates_fit) {
+        intersects.resize(counts.recognized_words);
+        auto by_top = neighbour_words;
+        std::sort(by_top.begin(), by_top.end(), [](const auto *a, const auto *b) { return a->box.y < b->box.y; });
+        for (std::size_t i = 0; i < by_top.size(); ++i) {
+            const auto &a = *by_top[i];
+            for (auto j = i + 1; j < by_top.size() && by_top[j]->box.y < a.box.bottom(); ++j) {
+                const auto &b = *by_top[j];
+                if (source_boxes_overlap(a.box, b.box)) {
+                    intersects[a.origin] = true;
+                    intersects[b.origin] = true;
+                }
+            }
+        }
+    }
     std::uint64_t pixels{}, characters{}, packet_bytes{8};
     for (std::size_t row = 0; row < candidates; ++row) {
         bool any{};
@@ -374,26 +401,28 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
                 continue;
             }
             SourceLine selected{candidate.monitor, {}};
+            selected.words.reserve(candidate.words.size());
             std::int64_t common_top = candidate.monitor.y, common_bottom = candidate.monitor.bottom();
             for (const auto& word : candidate.words) {
                 common_top = std::max(common_top, std::int64_t(word.box.y));
                 common_bottom = std::min(common_bottom, word.box.bottom());
             }
             for (const auto& word : candidate.words) {
-                if (retain_readable && rescue_bounded && all_candidates_fit && !word.can_draw() && word.text.size() <= 2 &&
+                const bool competing = !intersects.empty() && intersects[word.origin];
+                if (competing && !word.can_draw() && word.text.size() <= 2 &&
                     reading_fixture::isolated_fitted_word_covers_reading_fragment(word, neighbour_words)) {
                     redundant_fragments.insert(word.origin);
                     ++counts.overlap_words;
                     continue;
                 }
-                if (retain_readable && rescue_bounded && all_candidates_fit && reading_fixture::fitted_partial_reading(word, neighbour_words)) {
+                if (competing && reading_fixture::fitted_partial_reading(word, neighbour_words)) {
                     redundant_fragments.insert(word.origin);
                     ++counts.overlap_words;
                     continue;
                 }
                 const auto& box = word.box;
-                const bool overlap = std::any_of(accepted_boxes.begin(), accepted_boxes.end(), [&](const auto& other) {
-                    return box.x < other.right() && other.x < box.right() && box.y < other.bottom() && other.y < box.bottom();
+                const bool overlap = (intersects.empty() || competing) && std::any_of(accepted_boxes.begin(), accepted_boxes.end(), [&](const auto& other) {
+                    return source_boxes_overlap(box, other);
                 });
                 if (overlap) {
                     if (const auto reading = retain_readable && rescue_bounded ? reading_fixture::reading_overlap_fallback(word, accepted_boxes, common_top, common_bottom, neighbour_boxes) : std::nullopt) {
@@ -523,7 +552,7 @@ EncodedAppStdout encode_app_stdout(const Snapshot& value) {
         auto& target = document_pages.emplace_back();
         target.monitor = {page.desktop.x, page.desktop.y, page.desktop.width, page.desktop.height};
         for (const auto& word : page.words) {
-            if (word.can_read()) target.words.push_back({origin, word.line, word.text});
+            if (word.can_read()) target.words.push_back({origin, word.line, word.text, word.quad});
             ++origin;
         }
     }

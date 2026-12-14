@@ -39,9 +39,13 @@ PackPolicy recognizer_pack_policy() {
     PackPolicy policy;policy.gap=recognizer_pack_gap();
     policy.row_crops=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_ROW_CROPS",0,gpu::pack_capacity);
     policy.row_columns=std::max(1,recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_ROW_COLUMNS",640,gpu::pack_width));
-    policy.dense_crops=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_DENSE_CROPS",256,32768);
+    const int density=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_DENSE_CROPS",-1,32768);
+    if(density>=0)policy.dense_crops=density;
     policy.medium=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_MEDIUM",0,1)!=0;
     policy.small_runs=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_SMALL_RUNS",0,1)!=0;
+    // Explicit private packing experiments retain their original layout.
+    policy.compact_labels=density<0 && policy.gap==32 && !policy.small_runs && !policy.medium &&
+        !policy.row_crops && policy.row_columns==640;
     return policy;
 }
 
@@ -290,8 +294,8 @@ ClockRequest& DeviceClocks::of(int device) {
 }
 DeviceClocks& device_clocks() {static DeviceClocks clocks;return clocks;}
 
-Pipeline::Pipeline(const std::filesystem::path& data,int device,const Progress& progress,PipelineSetupTiming* timing,StreamPriority priority,const Cancel& cancel,bool reuse,bool prepare_missing,const EnginePreparation& preparation,size_t residency_budget,bool extra_models)
-    :impl_(std::make_unique<Impl>(data,device,progress,timing,priority,cancel?cancel:Cancel{[]{return false;}},reuse,prepare_missing,preparation,residency_budget,extra_models && !verified::flag(L"OKUREAD_TEST_EXTRA_MODELS_OFF"))) { }
+Pipeline::Pipeline(const std::filesystem::path& data,int device,const Progress& progress,PipelineSetupTiming* timing,StreamPriority priority,const Cancel& cancel,bool reuse,bool prepare_missing,const EnginePreparation& preparation,size_t residency_budget,bool extra_models,EnginePrecision precision,EngineProfile retries)
+    :impl_(std::make_unique<Impl>(data,device,progress,timing,priority,cancel?cancel:Cancel{[]{return false;}},reuse,prepare_missing,preparation,residency_budget,extra_models && !verified::flag(L"OKUREAD_TEST_EXTRA_MODELS_OFF"),precision,retries)) { }
 Pipeline::~Pipeline()=default;
 void Pipeline::refuse_verified_cache() { clear_verified_cache();impl_->cache.enabled=false;impl_->cache.hasher.release();impl_->cache.image_hasher.release(); }
 void Pipeline::verified_cache_epoch(std::uint64_t epoch) { if(impl_->cache.epoch!=epoch){clear_verified_cache();impl_->cache.epoch=epoch;} }
@@ -304,8 +308,17 @@ void Pipeline::wait() const { impl_->stream.wait(); }
 std::uint64_t Pipeline::test_wait_count() const noexcept {return impl_->stream.wait_count();}
 bool Pipeline::detector_bf16() const noexcept { return impl_->detector.bf16(); }
 bool Pipeline::recognizer_bf16() const noexcept { return impl_->recognizer.bf16(); }
-size_t Pipeline::replay_reservation_bytes() const noexcept {return impl_->detector.replay_reservation_bytes()+impl_->recognizer.replay_reservation_bytes()+(impl_->small_recognizer?impl_->small_recognizer->replay_reservation_bytes():0)+(impl_->proposal?impl_->proposal->replay_reservation_bytes():0);}
-void Pipeline::disable_replay_before_inference(){impl_->detector.disable_replay_before_inference();impl_->recognizer.disable_replay_before_inference();if(impl_->small_recognizer)impl_->small_recognizer->disable_replay_before_inference();if(impl_->proposal)impl_->proposal->disable_replay_before_inference();}
+size_t Pipeline::replay_reservation_bytes() const noexcept {return impl_->replay_bytes();}
+void Pipeline::disable_replay_before_inference(){
+    impl_->detector.disable_replay_before_inference();
+    impl_->recognizer.disable_replay_before_inference();
+    if(impl_->small_recognizer)impl_->small_recognizer->disable_replay_before_inference();
+    if(impl_->proposal)impl_->proposal->disable_replay_before_inference();
+    if(impl_->compact_medium) {
+        impl_->compact_medium->disable_replay_before_inference();
+        impl_->compact_stats.replay_reservation_bytes=impl_->compact_medium->replay_reservation_bytes();
+    }
+}
 
 OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,unsigned scale,const Cancel& cancel,const Progress& progress,bool curved,const Observation& observe,const DetectionObservation& detect,PipelineTiming* timing,const InkObservation& ink_observe) {
     auto& p=*impl_;const auto started=std::chrono::steady_clock::now();
@@ -324,19 +337,25 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     for(const auto& mask:masks)if(mask.x<0 || mask.y<0 || mask.width<1 || mask.height<1 || mask.x>image.width-mask.width || mask.y>image.height-mask.height)
         throw std::invalid_argument("Privacy mask is outside the source.");
 
-    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v3:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam");
+    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v11:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam-label-retries-normalized-native-detail-square-labels-spacing");
     verified::u64(authority,opts.seam_windows_enabled);verified::u64(authority,opts.pack_seam_windows);
     verified::u64(authority,blank_veto_min_width);
     verified::append(authority,&blank_veto_threshold,sizeof(blank_veto_threshold));
     verified::u64(authority,opts.blank_veto);
     verified::u64(authority,opts.retry_batch);verified::u64(authority,!opts.rec_unpadded);
-    {const auto& pack=opts.pack;verified::u64(authority,static_cast<std::uint64_t>(pack.gap+1));verified::u64(authority,static_cast<std::uint64_t>(pack.row_crops));verified::u64(authority,static_cast<std::uint64_t>(pack.row_columns));verified::u64(authority,static_cast<std::uint64_t>(pack.dense_crops));verified::u64(authority,pack.medium);verified::u64(authority,pack.small_runs);}
+    {const auto& pack=opts.pack;verified::u64(authority,static_cast<std::uint64_t>(pack.gap+1));verified::u64(authority,static_cast<std::uint64_t>(pack.row_crops));verified::u64(authority,static_cast<std::uint64_t>(pack.row_columns));verified::u64(authority,static_cast<std::uint64_t>(pack.dense_crops));verified::u64(authority,pack.medium);verified::u64(authority,pack.small_runs);verified::u64(authority,pack.compact_labels);}
     {const auto& route=opts.route;verified::string(authority,"detector-scale-route-v1");verified::u64(authority,route.enabled);verified::u64(authority,static_cast<std::uint64_t>(route.rule.height));
      verified::u64(authority,static_cast<std::uint64_t>(route.rule.halo));verified::u64(authority,route.rule.tiles);verified::u64(authority,route.rule.tall_tiles);verified::u64(authority,route.rule.mixed);verified::u64(authority,static_cast<std::uint64_t>(route.rule.floor));}
     verified::u64(authority,p.extra_models_enabled);verified::u64(authority,image.width);verified::u64(authority,image.height);verified::u64(authority,image.fp16);
     verified::append(authority,&image.white_nits,sizeof(image.white_nits));verified::u64(authority,scale);verified::u64(authority,curved);
     verified::string(authority,p.proposal?p.proposal->plan_digest():"no-tiny");verified::string(authority,p.small_recognizer?p.small_recognizer->plan_digest():"no-small");
     verified::string(authority,p.detector.plan_digest());verified::string(authority,p.recognizer.plan_digest());verified::append(authority,p.cache.dictionary.data(),32);
+    if(p.compact_medium) {
+        verified::string(authority,p.compact_medium->plan_digest());
+        verified::string(authority,"short-or-full-v2-verify-blanks");
+        verified::u64(authority,compact_retries::valid_limit);
+        verified::append(authority,&compact_retries::confidence_margin,sizeof(compact_retries::confidence_margin));
+    }
     verified::u64(authority,masks.size());for(const auto& m:masks){verified::u64(authority,m.x);verified::u64(authority,m.y);verified::u64(authority,m.width);verified::u64(authority,m.height);}
     verified::Bytes domain;verified::u64(domain,p.cache.epoch);verified::u64(domain,scale);verified::u64(domain,curved);verified::u64(domain,masks.size());
     verified::u64(domain,opts.seam_windows_enabled);verified::u64(domain,opts.pack_seam_windows);
@@ -361,6 +380,22 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     p.cache.image(ctx.image,p.stream,(p.proposal || p.small_recognizer)?24:tile_screen({ctx.image.width,ctx.image.height},ctx.scale).size());
     if(ctx.cancelled())return ctx.result;
 
+    const auto trace_replay=[&] {
+        if(!verified::flag(L"OKUREAD_TEST_GRAPH_TRACE"))return;
+        // Report the same set of engines charged to the replay budget.
+        ReplayStats total{};
+        for(const auto* model:{&p.detector,&p.recognizer,p.proposal.get(),p.small_recognizer.get(),p.compact_medium.get()}) {
+            if(!model)continue;
+            const auto stats=model->replay_stats();
+            total.captures+=stats.captures;total.replays+=stats.replays;total.plain+=stats.plain;
+            total.releases+=stats.releases;total.refused+=stats.refused;
+            total.peak_observed_bytes+=stats.peak_observed_bytes;
+            total.binds+=stats.binds;total.shortcuts+=stats.shortcuts;
+        }
+        std::fprintf(stderr,"{\"event\":\"graph_replay_stats\",\"captures\":%llu,\"replays\":%llu,\"plain\":%llu,\"releases\":%llu,\"refused\":%llu,\"reservation_bytes\":%zu,\"peak_observed_bytes\":%llu,\"binds\":%llu,\"shortcuts\":%llu}\n",
+            total.captures,total.replays,total.plain,total.releases,total.refused,replay_reservation_bytes(),
+            total.peak_observed_bytes,total.binds,total.shortcuts);
+    };
     const bool cascade_reuse=p.cache.enabled && (p.proposal || p.small_recognizer);
     const bool result_cache=cascade_reuse && p.cache.source_ready && !observe && !detect && !ink_observe;
     auto retained=p.recent_results.end();
@@ -369,15 +404,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
         ctx.result=retained->result;ctx.result.detector_calls=0;ctx.result.recognizer_calls=0;ctx.result.elapsed_ms=elapsed_ms(started);
         p.cache.token_identity=retained->tokens;
         std::rotate(p.recent_results.begin(),retained,retained+1);transaction.committed=true;
-        if(verified::flag(L"OKUREAD_TEST_GRAPH_TRACE")) {
-            const auto a=p.detector.replay_stats(),b=p.recognizer.replay_stats();
-            std::fprintf(stderr,"{\"event\":\"graph_replay_stats\",\"captures\":%llu,\"replays\":%llu,\"plain\":%llu,\"releases\":%llu,\"refused\":%llu,\"reservation_bytes\":%zu,\"peak_observed_bytes\":%llu,\"binds\":%llu,\"shortcuts\":%llu}\n",
-                static_cast<unsigned long long>(a.captures+b.captures),static_cast<unsigned long long>(a.replays+b.replays),
-                static_cast<unsigned long long>(a.plain+b.plain),static_cast<unsigned long long>(a.releases+b.releases),
-                static_cast<unsigned long long>(a.refused+b.refused),replay_reservation_bytes(),
-                static_cast<unsigned long long>(a.peak_observed_bytes+b.peak_observed_bytes),
-                static_cast<unsigned long long>(a.binds+b.binds),static_cast<unsigned long long>(a.shortcuts+b.shortcuts));
-        }
+        trace_replay();
         return ctx.result;
     }
 
@@ -390,9 +417,10 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
         for(auto& buffer:p.probability_regions)buffer.reserve(8192);
     }
 
-    Impl::run_detection_stage(ctx);
+    const bool regional_reuse=result_cache && p.cache.image_hasher.spatial_layout();
+    Impl::run_detection_stage(ctx,regional_reuse);
     if(ctx.result.cancelled)return ctx.result;
-    Impl::run_recognition_stage(ctx);
+    Impl::run_recognition_stage(ctx,regional_reuse);
     if(ctx.result.cancelled)return ctx.result;
     Impl::run_appearance_stage(ctx);
     if(ctx.result.cancelled)return ctx.result;
@@ -409,15 +437,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     }
     if(ctx.cancelled())return ctx.result;
     transaction.committed=true;p.cache.previous_work=p.cache.det_new+p.cache.det_hits+p.cache.rec_new+p.cache.rec_hits;p.cache.report();
-    if(verified::flag(L"OKUREAD_TEST_GRAPH_TRACE")) {
-        const auto a=p.detector.replay_stats(),b=p.recognizer.replay_stats();
-        std::fprintf(stderr,"{\"event\":\"graph_replay_stats\",\"captures\":%llu,\"replays\":%llu,\"plain\":%llu,\"releases\":%llu,\"refused\":%llu,\"reservation_bytes\":%zu,\"peak_observed_bytes\":%llu,\"binds\":%llu,\"shortcuts\":%llu}\n",
-            static_cast<unsigned long long>(a.captures+b.captures),static_cast<unsigned long long>(a.replays+b.replays),
-            static_cast<unsigned long long>(a.plain+b.plain),static_cast<unsigned long long>(a.releases+b.releases),
-            static_cast<unsigned long long>(a.refused+b.refused),replay_reservation_bytes(),
-            static_cast<unsigned long long>(a.peak_observed_bytes+b.peak_observed_bytes),
-            static_cast<unsigned long long>(a.binds+b.binds),static_cast<unsigned long long>(a.shortcuts+b.shortcuts));
-    }
+    trace_replay();
     if(verified::flag(L"OKUREAD_TEST_REQUEST_WARMUP_AFTER_IDLE"))p.warmup_last_request=std::chrono::steady_clock::now();
     if(result_cache){
         if(p.recent_results.size()==8)p.recent_results.pop_back();
@@ -425,7 +445,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     }
     if(ctx.result.detector_calls)p.analyzed.store(true,std::memory_order_relaxed);
     ctx.result.elapsed_ms=elapsed_ms(started);
-    ctx.result.context_tensor_bytes=p.detector.memory_bytes()+p.recognizer.memory_bytes()+(p.proposal?p.proposal->memory_bytes():0)+(p.small_recognizer?p.small_recognizer->memory_bytes():0);
+    ctx.result.context_tensor_bytes=p.detector.memory_bytes()+p.medium_bytes()+(p.proposal?p.proposal->memory_bytes():0)+(p.small_recognizer?p.small_recognizer->memory_bytes():0);
     return ctx.result;
 }
 
@@ -564,4 +584,24 @@ void okuread::prototype::Pipeline::request_wake_without_models() noexcept {
 }
 okuread::prototype::ClockRequestState okuread::prototype::Pipeline::test_clock_request() const noexcept {return impl_->clock.state();}
 
-std::array<size_t,4> okuread::prototype::Pipeline::model_memory_bytes() const noexcept {const auto& p=*impl_;return {p.detector.memory_bytes(),p.recognizer.memory_bytes(),p.proposal?p.proposal->memory_bytes():0,p.small_recognizer?p.small_recognizer->memory_bytes():0};}
+std::array<size_t,4> okuread::prototype::Pipeline::model_memory_bytes() const noexcept {const auto& p=*impl_;return {p.detector.memory_bytes(),p.medium_bytes(),p.proposal?p.proposal->memory_bytes():0,p.small_recognizer?p.small_recognizer->memory_bytes():0};}
+std::array<okuread::prototype::ModelPlan, 4> okuread::prototype::Pipeline::model_plans() const {
+    const auto& p = *impl_;
+    auto medium=p.recognizer.model_plan();
+    if(p.compact_medium) {
+        const auto compact=p.compact_medium->replay_stats();
+        medium.plain+=compact.plain;
+        medium.replays+=compact.replays;
+    }
+    return {p.detector.model_plan(), std::move(medium),
+            p.proposal ? p.proposal->model_plan() : ModelPlan{},
+            p.small_recognizer ? p.small_recognizer->model_plan() : ModelPlan{}};
+}
+
+okuread::prototype::ModelPlan okuread::prototype::Pipeline::compact_retry_plan() const {
+    return impl_->compact_medium?impl_->compact_medium->model_plan():ModelPlan{};
+}
+
+okuread::prototype::CompactRetryStats okuread::prototype::Pipeline::compact_retry_stats() const noexcept {
+    return impl_->compact_stats;
+}

@@ -46,11 +46,21 @@ RTX 2060, RTX 3050 (including laptop/low-memory variants), RTX 4090 and RTX
 RTX 2060 uses the existing FP32 fallback rather than BF16. This is source-level
 coverage, not hardware qualification on those other cards.
 
-Every enabled monitor must currently be driven by a supported NVIDIA adapter.
-A hybrid laptop display driven by an Intel/AMD integrated adapter is refused
-by the current GPU-resident capture path. Reading (or optional GPU setup) must
-report this limit rather than silently exclude that monitor or copy its image
-through CPU memory.
+GPU setup and the worker select an NVIDIA device independently
+of which GPU drives each monitor. A laptop panel can stay connected to Intel
+or AMD graphics. The frame pool, owned texture and CUDA registration all use
+the selected NVIDIA device. No application-side CPU image copy is used.
+
+For hardware qualification, test the internal display on its own, an
+external NVIDIA-driven display, and both together. Verify Read and Refresh
+on each enabled display, including after unplugging the external display.
+Check that a topology change mid-read keeps the previous document and that
+a subsequent Refresh reads the new layout. This check requires the user's
+desktop to be available. Generated textures exercise GPU interop alone.
+Include a cold read and warm refreshes with SDR and, if available, HDR.
+The numeric latency report includes `HybridMonitors`, which should
+include the integrated panel. Treat time to the first Windows frame and the
+subsequent owned-image copy as separate measurements.
 
 Rollback is registered before model mutation. A prepared generation activates
 only after validation and a ready marker. Failed installs restore the previous
@@ -58,8 +68,9 @@ generation. Cleanup never follows reparse points or deletes unrecognized
 files. Major-upgrade removal must not delete the replacement's models.
 
 The runtime uses `%LOCALAPPDATA%\OkuRead\assets\active.txt`, not developer
-drive letters. The UI stores preferences in `settings.txt`: interval,
-appearance, GPU retention, RAM retention and Extra models. Capture, text and image persistence
+drive letters. The UI stores the refresh interval, appearance, GPU and RAM
+retention, Extra models, Cover original letters and customized global shortcuts
+in `settings.txt`. Capture, text and image persistence
 remain off; network code is confined to the installer custom-action DLL.
 
 Start with Windows is off by default and uses a separate per-user Run value,

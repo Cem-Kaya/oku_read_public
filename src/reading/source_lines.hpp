@@ -24,6 +24,8 @@ struct SourceLines
     {
         if (lines.empty() || lines.size() > maximum_source_lines)
             throw std::runtime_error("Invalid native line batch count.");
+        std::vector<SourceBox> bounds;
+        bounds.reserve(lines.size());
         std::uint64_t pixels{}, characters{}, words{};
         for (std::size_t i = 0; i < lines.size(); ++i)
         {
@@ -34,6 +36,13 @@ struct SourceLines
             characters += line.text().size();
             words += line.words.size();
             for (std::size_t j = 0; j < i; ++j)
+            {
+                // Disjoint lines cannot have overlapping words. Intersecting
+                // lines still need the exact check, including interior gaps.
+                const auto &other_line = bounds[j];
+                if (b.y >= other_line.bottom() || other_line.y >= b.bottom() ||
+                    b.x >= other_line.right() || other_line.x >= b.right())
+                    continue;
                 for (const auto &a : line.words)
                     for (const auto &other : lines[j].words)
                     {
@@ -41,6 +50,8 @@ struct SourceLines
                         if (a.box.x < c.right() && c.x < a.box.right() && a.box.y < c.bottom() && c.y < a.box.bottom())
                             throw std::runtime_error("Overlapping native source words.");
                     }
+            }
+            bounds.push_back(b);
         }
         if (pixels > maximum_source_batch_pixels || characters > maximum_source_batch_characters ||
             words > maximum_source_batch_words)
@@ -51,6 +62,7 @@ inline std::vector<std::byte> encode_source_lines(const SourceLines &batch)
 {
     batch.validate();
     std::vector<std::byte> bytes;
+    bytes.reserve(8 + 128 * batch.lines.size());
     const auto append = [&](const auto &value) {
         const auto *p = reinterpret_cast<const std::byte *>(&value);
         bytes.insert(bytes.end(), p, p + sizeof(value));
@@ -75,9 +87,11 @@ inline std::vector<std::byte> encode_source_lines(const SourceLines &batch)
     append(static_cast<std::uint32_t>(batch.lines.size()));
     for (const auto &line : batch.lines)
     {
-        const auto encoded = encode_source_line(line);
-        append(static_cast<std::uint32_t>(encoded.size()));
-        bytes.insert(bytes.end(), encoded.begin(), encoded.end());
+        const auto offset = bytes.size();
+        append(std::uint32_t{});
+        detail::append_valid_source_line(bytes, line);
+        const auto length = static_cast<std::uint32_t>(bytes.size() - offset - sizeof(std::uint32_t));
+        std::memcpy(bytes.data() + offset, &length, sizeof(length));
         for (const auto &word : line.words)
         {
             append((word.has_colors ? 1U : 0U) | (word.flat_paper ? 2U : 0U));

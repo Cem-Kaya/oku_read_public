@@ -4,6 +4,7 @@
 #include "retained_overlay.hpp"
 #include <cstdio>
 #include <cstring>
+#include <numeric>
 #include <set>
 #include <source_location>
 using namespace okuread::reading_fixture;
@@ -24,6 +25,17 @@ int main()
     };
     try
     {
+        {
+            // Two tall boxes can span separate panels even when their
+            // horizontal gap passes the initial neighbour search.
+            SourceLines pair{{line(-1770,-901,42,10,L"Cabin"), line(-1706,-902,44,10,L"Stop")}};
+            for(auto& entry:pair.lines)entry.words.front().has_colors=true;
+            check(reading_blocks(pair).size()==1);
+            pair.lines[1].words.front().background=0x14171a;
+            check(reading_blocks(pair).size()==2);
+            pair.lines[1].words.front().box.x=-1724;
+            check(reading_blocks(pair).size()==1);
+        }
         SourceLines text{{line(-1800, -900, 300, 20, L"First"), line(-1800, -870, 290, 20, L"Second"),
                           line(-1790, -840, 270, 20, L"Third")}};
         auto blocks = reading_blocks(text);
@@ -42,6 +54,246 @@ int main()
         SourceLines displays{{line(-1800, -900, 300, 20, L"One"), line(-1800, -870, 300, 20, L"Two")}};
         displays.lines[1].monitor = {-2000, -1080, 2000, 1080};
         check(reading_blocks(displays).size() == 2);
+        // Ink tops and descenders vary across one line. Separate cells
+        // keep their targets and read in x order, even on a left monitor.
+        {
+            SourceLines cells{{line(-1100, -903, 30, 22, L"Right"), line(-1800, -900, 30, 18, L"Left"),
+                               line(-1450, -902, 30, 20, L"Middle"), line(-1800, -840, 30, 18, L"Next")}};
+            const auto ordered=reading_blocks(cells);
+            check(ordered.size()==4 && ordered[0].text==L"Left" && ordered[1].text==L"Middle" &&
+                  ordered[2].text==L"Right" && ordered[3].text==L"Next");
+            check(ordered[0].lines.front()==1 && ordered[0].targets.front().x==-1800);
+            // Consecutive near matches cannot pull the bottom row into
+            // the first band's sort. The third cell starts a new band.
+            SourceLines stairs{{line(-1100,-900,30,20,L"A"),line(-1300,-892,30,20,L"B"),
+                                line(-1500,-884,30,20,L"C")}};
+            const auto anchored=reading_blocks(stairs);
+            check(anchored.size()==3 && anchored[0].text==L"B" && anchored[1].text==L"A" && anchored[2].text==L"C");
+            SourceLines badges{{line(-1100,-906,30,20,L"D"),line(-1700,-901,30,10,L"A"),
+                                line(-1300,-902,30,10,L"C"),line(-1500,-900,30,10,L"B")}};
+            const auto aligned=reading_blocks(badges);
+            check(aligned.size()==4 && aligned.front().text==L"A" && aligned.back().text==L"D");
+            // All four boxes share a three-pixel strip despite the mixed
+            // sizes. A fifth box below the smallest has no common strip.
+            SourceLines sizes{{line(-1100,-906,30,6,L"D"),line(-1700,-903,30,18,L"A"),
+                               line(-1300,-904,30,13,L"C"),line(-1500,-905,30,9,L"B"),
+                               line(-1810,-896,30,10,L"E")}};
+            const auto sizes_order=reading_blocks(sizes);
+            check(sizes_order.size()==5);
+            for(unsigned i=0;i<5;++i)check(sizes_order[i].text.front()==L'A'+i);
+        }
+        {
+            // Repeated label/value lists with common baselines. Each list
+            // is read from the top before moving across the next gutter.
+            SourceLines board;
+            for(int row=0;row<6;++row)for(int col=0;col<6;++col) {
+                board.lines.push_back(line(-1830+col*300,-950+row*104,60,20,L"Name"));
+                auto& w=board.lines.back().words.front();
+                w.has_colors=true;
+                w.background=(col/2)%2?0x203050:0xf4f4f4;
+                w.foreground=(col/2)%2?0xffffff:0;
+            }
+            const auto grouped=reading_blocks(board);
+            check(grouped.size()==36);
+            for(unsigned i=0;i<36;++i)check(grouped[i].lines.front()==(i/12)*2+((i%12)/2)*6+i%2);
+            // A striped table and plain paper still read row by row.
+            for(bool striped:{true,false}) {
+                for(unsigned i=0;i<36;++i) {
+                    auto& w=board.lines[i].words.front();
+                    w.background=striped && i%2?0x203050:0xf4f4f4;
+                    w.foreground=striped && i%2?0xffffff:0;
+                }
+                const auto across=reading_blocks(board);
+                check(across.size()==36);
+                for(unsigned i=0;i<36;++i)check(across[i].lines.front()==i);
+            }
+        }
+        {
+            // Distinct panes have unlike baselines and measured backgrounds.
+            // Alternating column colours alone must not split a table.
+            SourceLines panes;
+            for(int i=0;i<4;++i) {
+                panes.lines.push_back(line(-1750,-950+i*80,60,20,L"Name"));
+                panes.lines.push_back(line(-1400,-920+i*80,60,20,L"Value"));
+                for(auto j:{2*i,2*i+1}) {
+                    auto& w=panes.lines[j].words.front();
+                    w.has_colors=true;
+                    w.background=j%2?0x181818:0xf4f4f4;
+                    w.foreground=j%2?0xffffff:0;
+                }
+            }
+            const auto streams=reading_blocks(panes);
+            check(streams.size()==8);
+            for(unsigned i=0;i<8;++i)check(streams[i].lines.front()==2*(i%4)+i/4);
+            auto grazing=panes;
+            for(int i=1;i<8;i+=2)grazing.lines[i].words.front().box.x=-1640;
+            grazing.lines[0].words.front().box.width=115;
+            const auto apart=reading_blocks(grazing);
+            check(apart.size()==8);
+            for(unsigned i=0;i<8;++i)check(apart[i].lines.front()==2*(i%4)+i/4);
+            grazing.lines[2].words.front().box.width=115;
+            const auto joined=reading_blocks(grazing);
+            check(joined.size()==8);
+            for(unsigned i=0;i<8;++i)check(joined[i].lines.front()==i);
+            auto marked=panes;
+            for(int i=0;i<3;++i)marked.lines.push_back(line(-1500,-969+i*108,15,14,L"+"));
+            const auto marked_order=reading_blocks(marked);
+            size_t seen{};
+            for(const auto& block:marked_order) {
+                if(block.text==L"+")continue;
+                check(block.text==(seen<4?L"Name":L"Value"));
+                ++seen;
+            }
+            check(seen==8);
+            for(int i=1;i<8;i+=2)panes.lines[i].words.front().box.y-=32;
+            const auto table=reading_blocks(panes);
+            check(table.size()==8);
+            for(unsigned i=0;i<8;++i)check(table[i].lines.front()==i);
+            // A spanning label closes the gutter. It cannot be cut
+            // into two pieces or force the lower pane to read first.
+            for(int i=1;i<8;i+=2)panes.lines[i].words.front().box.y+=32;
+            panes.lines.push_back(line(-1750,-1040,500,20,L"Overview"));
+            const auto spanning=reading_blocks(panes);
+            check(spanning.size()==9 && spanning[0].text==L"Overview");
+            for(unsigned i=0;i<8;++i)check(spanning[i+1].lines.front()==i);
+        }
+        {
+            // An aligned column is also a plausible continuation at this
+            // pitch. Supported cells read across, individual paragraphs down.
+            SourceLines table;
+            for(int row=0;row<3;++row)
+                for(int column=0;column<4;++column)
+                    table.lines.push_back(line(-1850+column*210,-980+row*26,72,20,L"Entry"));
+            const auto cells=reading_blocks(table);
+            check(cells.size()==12);
+            for(std::size_t j=0;j<cells.size();++j)
+                check(cells[j].lines.size()==1 && cells[j].lines.front()==j);
+            SourceLines paragraph{{table.lines[0],table.lines[4],table.lines[8]}};
+            check(reading_blocks(paragraph).size()==1);
+        }
+        {
+            // One long cell spans three columns. Its neighbours keep their
+            // shared baselines even where the background changes colour.
+            std::vector<detail::ReadingRow> labels;
+            for(int row=0;row<8;++row) {
+                labels.push_back({monitor,{-1830,-930+row*44,54,14},1,0x182040});
+                labels.push_back({monitor,{-1630,-930+row*44,row==0?438:54,14},1,0x1b3355});
+                if(row!=0) {
+                    labels.push_back({monitor,{-1430,-930+row*44,52,14},1,0x1b3355});
+                    labels.push_back({monitor,{-1230,-930+row*44,54,14},1,0x1b3355});
+                }
+                labels.push_back({monitor,{-1030,-930+row*44,54,14},1,0x1b3355});
+            }
+            std::vector<std::size_t> order(labels.size());
+            std::iota(order.begin(),order.end(),std::size_t{});
+            detail::PageOrder(labels).arrange(order);
+            check(std::is_sorted(order.begin(),order.end()));
+            check(!labels[0].cell && labels[3].cell);
+            order.resize(4);
+            detail::PageOrder(labels).arrange(order);
+            check(!labels[3].cell);
+        }
+        {
+            // One badge and three small characters on the same visual
+            // row. A second row below the shared strip stays separate.
+            std::vector<detail::ReadingRow> labels{
+                {monitor,{-1410,-980,22,28},1}, {monitor,{-1750,-969,8,4},1},
+                {monitor,{-1640,-968,8,4},1}, {monitor,{-1530,-968,8,4},1},
+                {monitor,{-1820,-956,8,4},1}};
+            std::array<std::size_t,5> order{0,1,2,3,4};
+            detail::PageOrder(labels).arrange(order);
+            check(order==std::array<std::size_t,5>{1,2,3,0,4});
+            check(labels[0].cell && !labels.back().cell);
+            labels[0].words=3;
+            order={0,1,2,3,4};
+            detail::PageOrder(labels).arrange(order);
+            check(order.front()==0 && order.back()==4);
+        }
+        {
+            // The icon in the third column has a short mark above its
+            // caption. It belongs with that caption on both rows.
+            SourceLines icons;
+            for(int y:{-940,-790}) {
+                icons.lines.push_back(line(-1560,y,24,16,L"HD"));
+                for(int x:{-1800,-1680,-1560,-1440})
+                    icons.lines.push_back(line(x,y+44,24,9,L"App"));
+            }
+            for(auto& item:icons.lines) {
+                auto& word=item.words.front();
+                word.has_colors=true;
+                word.background=word.text==L"HD"?0x2162ab:0x18203c;
+            }
+            const auto ordered=reading_blocks(icons);
+            check(ordered.size()==10);
+            for(unsigned i=0;i<10;++i) {
+                const unsigned sequence[]{1,2,0,3,4,6,7,5,8,9};
+                check(ordered[i].lines.front()==sequence[i]);
+                check(ordered[i].bounds.x==icons.lines[sequence[i]].words.front().box.x);
+            }
+            auto header=icons;
+            header.lines[5].words.front().background=0x18203c;
+            check(reading_blocks(header).front().lines.front()==0);
+            header=icons;
+            header.lines[5].words.front().box.x+=40;
+            check(reading_blocks(header).front().lines.front()==0);
+            icons.lines.resize(5);
+            check(reading_blocks(icons).front().lines.front()==0);
+        }
+        {
+            // Two centred headings over groups of three columns. The
+            // headers can be read separately only while the gutter is clear.
+            SourceLines grids;
+            for(int x:{-1750,-1200})grids.lines.push_back(line(x+60,-980,100,20,L"Group"));
+            for(int row=0;row<3;++row)for(int x:{-1750,-1200})
+                for(int col=0;col<3;++col)
+                    grids.lines.push_back(line(x+100*col,-900+row*80,20,14,L"4"));
+            const auto grouped=reading_blocks(grids);
+            check(grouped.size()==20 && grouped.front().lines.front()==0 && grouped[10].lines.front()==1);
+            for(unsigned i=0;i<9;++i) {
+                check(grouped[1+i].lines.front()==2+i+3*(i/3));
+                check(grouped[11+i].lines.front()==5+i+3*(i/3));
+            }
+            grids.lines[4].words.front().box.width=280;
+            const auto crossed=reading_blocks(grids);
+            check(crossed[0].lines.front()==0 && crossed[1].lines.front()==1);
+        }
+        {
+            // Two text columns can share both paper and baselines.
+            SourceLines columns;
+            for(int i=0;i<4;++i)for(int x:{-1750,-1200}) {
+                const auto y=-940+i*75;
+                columns.lines.push_back({monitor,{{{x,y,50,18},L"Read"},{{x+60,y,50,18},L"this"},
+                                                   {{x+120,y,50,18},L"line"}}});
+            }
+            const auto prose=reading_blocks(columns);
+            check(prose.size()==8);
+            for(unsigned i=0;i<8;++i)check(prose[i].lines.front()==2*(i%4)+i/4);
+            auto shorter=columns;
+            shorter.lines.resize(6);
+            const auto six=reading_blocks(shorter);
+            check(six.size()==6 && six[1].lines.front()==2 && six[3].lines.front()==1);
+            for(unsigned i=1;i<8;i+=2)columns.lines[i].monitor=displays.lines[1].monitor;
+            const auto separate=reading_blocks(columns);
+            check(separate.size()==8);
+            for(unsigned i=0;i<8;++i)check(separate[i].lines.front()==i);
+        }
+        {
+            // A second line can occupy the gap between two words on the
+            // first. Touching edges are fine, even on negative coordinates.
+            auto outer = line(-1800, -900, 60, 20, L"Left");
+            outer.words.push_back({{-1680, -900, 60, 20}, L"Right"});
+            SourceLines nested{{outer, line(-1740, -900, 60, 20, L"Middle"),
+                                line(-1800, -880, 180, 20, L"Below")}};
+            nested.validate();
+            for (const auto offset : {-1, 1}) {
+                auto collision = nested;
+                collision.lines[1].words.front().box.x += offset;
+                bool rejected{};
+                try { collision.validate(); }
+                catch (const std::runtime_error&) { rejected = true; }
+                check(rejected);
+            }
+        }
         for(bool nearby:{false,true}) {
             SourceWord old{{100,100,100,20},L"Original"};old.origin=0;
             auto missing=old;missing.origin=1;missing.text=L"Additional";
@@ -541,6 +793,28 @@ int main()
             const std::vector<DocumentPage> pages{{monitor, {{0, 4, L"First"}, {1, 5, L"Second"}, {2, 7, L"Kept"}, {3, 8, L"Elsewhere"}}}};
             check(block_reading_text(batch, pages) == L"Monitor 1\nFirst Second\nElsewhere\nKept\n\n");
             check(block_reading_text({}, pages) == L"Monitor 1\nFirst\nSecond\nKept\nElsewhere\n\n");
+            // A document-only word with a usable detection goes between the
+            // paragraphs. It never splits, replaces or duplicates a group.
+            auto located=pages;
+            auto& q=located.front().words[2].quad;
+            q={120,315,166,315,166,337,120,337};
+            check(block_reading_text(batch,located)==L"Monitor 1\nFirst Second\nKept\nElsewhere\n\n");
+            check(batch.lines.size()==3 && reading_blocks(batch).size()==2);
+            // Fully unplaced rows can still be ordered on their own
+            // monitor. Keep same-line spaces, then the geometry-free tail.
+            located.push_back({{0,0,1920,1080},{{4,7,L"right",{620,60,680,60,680,80,620,80}},
+                                               {5,7,L"left",{200,62,240,62,240,80,200,80}},
+                                               {6,8,L"tail"}}});
+            check(block_reading_text(batch,located)==L"Monitor 1\nFirst Second\nKept\nElsewhere\n\n"
+                                                       L"Monitor 2\nleft right\ntail\n\n");
+            located.resize(1);
+            for(float invalid:{-1.F,1921.F,std::numeric_limits<float>::quiet_NaN(),
+                              std::numeric_limits<float>::infinity()}) {
+                q[0]=invalid;
+                check(block_reading_text(batch,located)==block_reading_text(batch,pages));
+            }
+            q.fill(15.5F);
+            check(block_reading_text(batch,located)==block_reading_text(batch,pages));
         }
         SourceLines many;
         for (unsigned i = 0; i < 512; ++i)

@@ -38,7 +38,12 @@ void Broker::scheduled_hint(){
     std::lock_guard lock(mutex_);if(hint_allowed_ && !pending_)test_hint_=RequestToken{};wake_.notify_one();
 }
 void Broker::read(RequestToken token,HWND){
-    std::lock_guard lock(mutex_);require(!pending_,"A worker request is already queued.");pending_=Request{token,epoch_.load(),Clock::now()};wake_.notify_one();
+    std::lock_guard lock(mutex_);
+    const auto epoch=epoch_.load();
+    // A UI timeout can retire a cancelled request before the broker has
+    // picked it up. It has no GPU work to drain and its UI token is retired.
+    require(!pending_ || pending_->epoch!=epoch,"A worker request is already queued.");
+    pending_=Request{token,epoch,Clock::now()};wake_.notify_one();
 }
 std::optional<reading_fixture::RefreshUpdate> Broker::take(){
     std::lock_guard lock(mutex_);if(results_.empty())return {};auto value=std::move(results_.front());results_.pop_front();return value;
@@ -215,7 +220,7 @@ void Broker::run() noexcept {
             latency(L"OkuRead.Latency.ReadQueueUs",ticket.queued);
             const auto cancelled=[&](){return stopping_ || epoch_.load()!=ticket.epoch;};
             reading_fixture::RefreshUpdate output;output.header={reading_fixture::refresh_magic,2,0,0,ticket.token.session,ticket.token.request};
-            bool sent{},worker_completed{},wake_hint_sent{};Clock::time_point wake_started{};
+            bool sent{},worker_completed{},wake_hint_sent{},capture_unwound{};Clock::time_point wake_started{};
             // Why this read failed, when the worker says or its exit shows (Opus, UI round 5).
             std::optional<WorkflowFailure> cause;const auto terminations=deadline_.terminations();
             Clock::time_point decoded_at{};
@@ -326,6 +331,9 @@ void Broker::run() noexcept {
                             static_assert(std::size(phases)==ipc::WorkerTiming::phase_count);
                             for(unsigned k=0;k<std::size(phases);++k){const auto name=std::wstring(L"OkuRead.Latency.")+phases[k];SetPropW(owner_,name.c_str(),reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.milliseconds[k]*1000)));}
                             SetPropW(owner_,L"OkuRead.Latency.Monitors",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.monitors)));
+                            SetPropW(owner_,L"OkuRead.Latency.HybridMonitors",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.hybrid_monitors)));
+                            SetPropW(owner_,L"OkuRead.Latency.CaptureFailureStage",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.capture_failure_stage)));
+                            SetPropW(owner_,L"OkuRead.Latency.CaptureHresult",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.capture_hresult)));
                             SetPropW(owner_,L"OkuRead.Latency.DetectorCalls",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.detector_calls)));
                             SetPropW(owner_,L"OkuRead.Latency.RecognizerCalls",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.recognizer_calls)));
                             SetPropW(owner_,L"OkuRead.Latency.WorkerMetricsGeneration",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(token.request)));continue;
@@ -336,7 +344,11 @@ void Broker::run() noexcept {
                         // cancel may then acknowledge that retired request
                         // before the next read. It must not fail the new read.
                         if(retired && token==*retired && (value->kind==ipc::Kind::cancelled || value->kind==ipc::Kind::status))continue;
-                        if(value->kind==ipc::Kind::failure && token==ticket.token){ipc::Reader r{value->bytes};(void)r.token();cause=failure_from_worker_message(r.text());}
+                        if(value->kind==ipc::Kind::failure && token==ticket.token){
+                            ipc::Reader r{value->bytes};(void)r.token();const auto message=r.text();r.end();
+                            cause=failure_from_worker_message(message);
+                            capture_unwound=worker_message::recoverable_capture(message);
+                        }
                         require(value->kind==ipc::Kind::status && (token==RequestToken{} || token==ticket.token),"Worker read failed.");
                     }else worker->wait_output(10);
                 }
@@ -363,7 +375,12 @@ void Broker::run() noexcept {
                         if(const auto exit=failure_from_worker_exit(worker->exit_code()))cause=*exit;
                     if(cause)output.failure=static_cast<std::uint8_t>(*cause);
                 }
-                if(worker && cancelled() && worker_ready && ((!sent && !wake_hint_sent) || worker_completed)){
+                if(capture_unwound && worker && worker_ready && sent && !cancelled() &&
+                   deadline_.terminations()==terminations && worker->running()){
+                    // The worker has drained capture, cleared inference results
+                    // and sent a terminal reply. Keep the verified models ready.
+                    retired.reset();capture_targets=false;
+                }else if(worker && cancelled() && worker_ready && ((!sent && !wake_hint_sent) || worker_completed)){
                     // An idle real worker has no cancellation to acknowledge.
                     // Preserve its models rather than waiting five seconds for
                     // a reply that cannot arrive, then killing it needlessly.

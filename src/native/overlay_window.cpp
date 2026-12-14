@@ -85,9 +85,7 @@ void Application::close_overlay(bool quit)
         SetPropW(root, L"OkuRead.Test.CloseDuringPublication", reinterpret_cast<HANDLE>(1));
     (void)workflow.dispatch(quit ? okuread::prototype::WorkflowCommand::quit : okuread::prototype::WorkflowCommand::close_overlay);
     busy = false;
-    KillTimer(root, 1);
-    KillTimer(root, 7);
-    slow_read_token.reset();
+    stop_refresh_timers();
     auto_request = false;
     auto_refresh.request_abandoned();
     const bool auto_was_on = auto_refresh.enabled();
@@ -145,9 +143,7 @@ bool Application::leave_virtual_desktop()
     busy = false;
     auto_request = false;
     read_clock = {};
-    KillTimer(root, 1);
-    KillTimer(root, 7);
-    slow_read_token.reset();
+    stop_refresh_timers();
     auto_refresh.request_abandoned();
     end_preparation();
     close_settings(false);
@@ -196,7 +192,7 @@ void Application::minimize_controls()
     controls_minimized = true;
     exclusions();
     SetPropW(root, L"OkuRead.App.ControlsMinimized", reinterpret_cast<HANDLE>(1));
-    announce(okuread::prototype::minimized_line((shortcut_mask & (1U << 1)) != 0, tray_available));
+    announce(okuread::prototype::minimized_line((shortcut_mask & (1U << 1)) != 0, tray_available, preferences.shortcuts));
     ShowWindow(root, SW_HIDE);
 }
 
@@ -337,13 +333,11 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
                 }
                 return 0;
             }
-            if (wp == 1 && self->busy)
+            if (self->busy && !self->publishing && !self->closing)
             {
-                if (self->publishing)
-                    return 0;
-                if (const auto active = self->workflow.active_request())
-                    (void)self->workflow.failed(*active, self->preparation.opened() ? okuread::prototype::WorkflowFailure::setup : okuread::prototype::WorkflowFailure::timed_out);
-                self->finish_refresh(true);
+                if (const auto token = self->refresh_deadline.expired(wp, self->workflow.active_request()))
+                    self->fail_refresh(*token, self->preparation.opened() ? okuread::prototype::WorkflowFailure::setup
+                                                                         : okuread::prototype::WorkflowFailure::timed_out, true);
             }
             return 0;
         case WM_COMMAND:

@@ -324,7 +324,7 @@ void report_reading_document(const FilePixels& input,const OcrResult& result,con
     std::vector<rf::DocumentPage> pages;std::uint32_t origin{};
     for(const auto& page:snapshot.pages){
         auto& target=pages.emplace_back();target.monitor={page.desktop.x,page.desktop.y,page.desktop.width,page.desktop.height};
-        for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString()});++origin;}
+        for(const auto& word:page.words){if(word.can_read())target.words.push_back({origin,word.line,word.text.toStdWString(),word.quad});++origin;}
     }
     if(pages.front().words.empty())return;
     const auto document=rf::block_reading_text(batch,pages);

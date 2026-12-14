@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Qualify','Launch')][string]$Mode='Qualify',
+    [ValidateSet('Qualify','Launch','Isolated')][string]$Mode='Qualify',
     [ValidateSet('msvc-prototype','msvc-prototype-dev')][string]$Preset='msvc-prototype-dev',
     [string]$BuildDirectory='',
     [string]$WorkDirectory=$env:OKUREAD_WORK_DIR,
@@ -15,7 +15,11 @@ param(
 $ErrorActionPreference='Stop'
 $repo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
 $storage=if($WorkDirectory){[IO.Path]::GetFullPath($WorkDirectory)}else{Join-Path $repo '.work'}
-if(-not $BuildDirectory){$BuildDirectory=Join-Path $storage 'build\msvc-native-app'}
+$isolated=$Mode -eq 'Isolated'
+$allCreatedIsolated=$false
+$ended=$null
+if($isolated -and -not $PSBoundParameters.ContainsKey('Desktops')){$Desktops=1}
+if(-not $BuildDirectory){$BuildDirectory=Join-Path $storage $(if($isolated){'build\msvc-isolated-ui'}else{'build\msvc-native-app'})}
 $build=[IO.Path]::GetFullPath($BuildDirectory).TrimEnd('\')
 if(-not $build.StartsWith((Join-Path $storage 'build\'),[StringComparison]::OrdinalIgnoreCase)) { throw "Use a private OkuRead build directory under $storage\build\." }
 foreach($path in @($repo,$build,$PSScriptRoot)) { if($path -match '["%&|<>^\r\n]') { throw 'Unsupported shell metacharacter in a build path.' } }
@@ -51,7 +55,7 @@ if($Mode -eq 'Launch') {
     $start.FileName=Join-Path $build 'oku_read.exe';$start.WorkingDirectory=$build;$start.UseShellExecute=$false;$start.CreateNoWindow=$true
     $start.Arguments=@($(if($AllowScreenshots){'--allow-screenshots'}),$(if($Diagnostics){'--diagnostics'})) -join ' '
     $app=[Diagnostics.Process]::Start($start)
-    Write-Host "OkuRead started (PID $($app.Id)). Ctrl+Alt+G turns the overlay on/off; Refresh takes a new snapshot. Close keeps the tray, Quit exits."
+    Write-Host "OkuRead started (PID $($app.Id)). Settings > Keyboard shortcuts shows your keys. Ctrl+Alt+G is the default overlay toggle. Refresh takes a new snapshot. Close keeps the tray, Quit exits."
     $app.Dispose();exit 0
 }
 if($QualifiedEvidence -or $DesktopReserved -or $AllowScreenshots -or $Diagnostics) { throw 'Visible-launch options apply only to -Mode Launch.' }
@@ -59,13 +63,18 @@ if(-not $PythonExecutable){$PythonExecutable=(Get-Command python -ErrorAction St
 $testPython=[IO.Path]::GetFullPath($PythonExecutable)
 $cmakePython=$testPython.Replace('\','/')
 if(-not (Test-Path -LiteralPath $testPython -PathType Leaf) -or $testPython -match '["%&|<>^\r\n]'){throw 'Provide a valid test Python executable.'}
-& $testPython -c 'import sys; assert sys.version_info >= (3,11), "Python 3.11 or newer is required"; from PIL import Image, ImageDraw, ImageFont'
-if($LASTEXITCODE){throw 'Test Python must be 3.11 or newer with Pillow available.'}
+$prerequisites='import sys; sys.exit(sys.version_info < (3,11) or not __debug__)'
+if(-not $isolated){$prerequisites='from PIL import Image, ImageDraw, ImageFont; '+$prerequisites}
+& $testPython -B -c $prerequisites
+if($LASTEXITCODE){throw 'Use Python 3.11 or newer with assertions enabled. Full qualification also needs Pillow.'}
 $run=Join-Path (Join-Path $storage 'evidence') ('native-app-'+[guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $run | Out-Null
 $started=[DateTime]::UtcNow;$code=1;$qualified=$false;$process=$null;$sources=Source-Identity;$binaries=@();$testCount=0;$passedCount=0;$failedCount=0;$skippedCount=0;$executedTests=@();$qtOracleIncluded=$false
 $fullFilter='^(core|model_residency_process|prototype_native_workflow|native_snapshot_wire|native_capture_exposure|native_process_transport|native_drawing_plan|native_reading_blocks|native_control_placement|independence_guard|independence_negative_fixtures|prototype_ocr_codegen|prototype_recognition_words|prototype_file_image_decode|prototype_native_snapshot_decode|prototype_native_snapshot_decoder_self_test|native_snapshot_decoder_.*|verified_asset_files|prototype_gpu_algorithms|prototype_runtime_offscreen|prototype_binary_independence|native_runtime_.*)$'
 $selection=if($TestFilter){$TestFilter}else{$fullFilter}
+$windowTests=if($isolated){'OFF'}else{'ON'}
+$isolatedTests=if($isolated){'ON'}else{'OFF'}
+$buildTarget=if($isolated){' --target oku_read_isolated_ui'}else{''}
 try {
     $vswhere='C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe'
     $vs=& $vswhere -version '[17.0,)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -latest -property installationPath | Select-Object -First 1
@@ -88,9 +97,9 @@ call "$vs\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
 set "PATH=$cmakeBin;$ninjaBin;$cudaBinPath;%PATH%"
 set "CUDA_PATH=$cuda"
-cmake --preset $Preset -S "$repo" -B "$build" "-DOKUREAD_WORK_DIR=$workCmake" -DOKUREAD_ENABLE_WINDOW_TESTS=ON "-DPython3_EXECUTABLE=$cmakePython" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe"
+cmake --preset $Preset -S "$repo" -B "$build" "-DOKUREAD_WORK_DIR=$workCmake" -DOKUREAD_ENABLE_WINDOW_TESTS=$windowTests -DOKUREAD_ENABLE_ISOLATED_UI_TESTS=$isolatedTests "-DPython3_EXECUTABLE=$cmakePython" "-DCUDAToolkit_ROOT=$cuda" "-DCMAKE_CUDA_COMPILER=$cuda\bin\nvcc.exe"
 if errorlevel 1 exit /b 1
-cmake --build "$build"
+cmake --build "$build"$buildTarget
 exit /b %errorlevel%
 "@ | Set-Content -LiteralPath $script -Encoding ascii
     & $script *> (Join-Path $run 'build.log')
@@ -101,17 +110,42 @@ exit /b %errorlevel%
     if($LASTEXITCODE) { throw 'Cannot read test catalogue.' }
     $nativeCatalog=$catalogText | ConvertFrom-Json
     . (Join-Path $repo 'tools\test_catalog.ps1')
-    Assert-WindowFreeCatalog -Value $nativeCatalog -AllowWindowTests | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'catalog-audit.json')
-    $selected=@($nativeCatalog.tests | Where-Object { $_.name -match $selection })
+    $audit=Assert-WindowFreeCatalog -Value $nativeCatalog -AllowWindowTests:(-not $isolated) -AllowIsolatedUiTests:$isolated
+    $audit | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $run 'catalog-audit.json')
+    if($isolated){
+        # A caller's filter can narrow the audited set only. Give the host an
+        # anchored list of exact test names, never the caller's expression.
+        $selected=@($nativeCatalog.tests | Where-Object {
+            $_.name -cin $audit.isolated_ui_tests -and (!$TestFilter -or $_.name -match $TestFilter)
+        })
+        $fixture=Join-Path $repo 'tools\prototype\native_runtime_test.py'
+        foreach($test in $selected){
+            $cmd=$test.command
+            $groups=@(($test.properties | Where-Object name -eq 'RESOURCE_GROUPS').value)
+            $unexpected=@($test.properties | Where-Object name -NotIn 'LABELS','RESOURCE_GROUPS','SKIP_RETURN_CODE','TIMEOUT','WORKING_DIRECTORY')
+            if($test.name -cnotmatch '^native_runtime_[a-z0-9_]+$' -or $cmd.Count -ne 7 -or
+               $unexpected.Count -or $groups.Count -ne 1 -or $groups[0].requirements.Count -ne 1 -or
+               $groups[0].requirements[0].'.type' -cne 'desktops' -or $groups[0].requirements[0].slots -ne 1 -or
+               [IO.Path]::GetFullPath($cmd[0]) -ne $testPython -or $cmd[1] -cne '-B' -or
+               [IO.Path]::GetFullPath($cmd[2]) -ne $fixture -or $cmd[3] -cne '--directory' -or
+               [IO.Path]::GetFullPath($cmd[4]) -ne $build -or $cmd[5] -cne '--case' -or
+               'native_runtime_'+$cmd[6] -cne $test.name){throw 'Unexpected isolated UI test command.'}
+        }
+        $selection='^('+($selected.name -join '|')+')$'
+    }else{
+        $selected=@($nativeCatalog.tests | Where-Object { $_.name -match $selection })
+    }
     if(-not $selected.Count -or @($selected | Where-Object { ($_.properties | Where-Object name -eq 'DISABLED').value }).Count) { throw 'The selection is empty or contains disabled tests.' }
     if(@($selected | Where-Object { $_.name -notmatch $fullFilter }).Count) { throw 'The selection includes an unaudited or owner-desktop fixture.' }
     $testCount=$selected.Count
     $selected.name | Set-Content -LiteralPath (Join-Path $run 'selected-tests.txt')
-    # Negative control: private mode must refuse before creating any caller-desktop HWND.
-    $guard=New-Object Diagnostics.ProcessStartInfo
-    $guard.FileName=Join-Path $build 'oku_read.exe';$guard.Arguments='--private-app';$guard.UseShellExecute=$false;$guard.CreateNoWindow=$true
-    $refusal=[Diagnostics.Process]::Start($guard)
-    try { if(-not $refusal.WaitForExit(3000)) { $refusal.Kill();$refusal.WaitForExit();throw 'Private-mode refusal exceeded its bound.' };if($refusal.ExitCode -ne 77) { throw 'Private mode accepted the caller desktop.' } } finally { $refusal.Dispose() }
+    if(-not $isolated){
+        # Negative control for qualification only. Isolated runs start the app exclusively inside the job.
+        $guard=New-Object Diagnostics.ProcessStartInfo
+        $guard.FileName=Join-Path $build 'oku_read.exe';$guard.Arguments='--private-app';$guard.UseShellExecute=$false;$guard.CreateNoWindow=$true
+        $refusal=[Diagnostics.Process]::Start($guard)
+        try { if(-not $refusal.WaitForExit(3000)) { $refusal.Kill();$refusal.WaitForExit();throw 'Private-mode refusal exceeded its bound.' };if($refusal.ExitCode -ne 77) { throw 'Private mode accepted the caller desktop.' } } finally { $refusal.Dispose() }
+    }
     $start=New-Object Diagnostics.ProcessStartInfo
     # Whole-selection hang guard; measured/projected runtime is recorded in
     # docs/reviews/2026-11-12-release-phase4.md. Per-case CTest bounds are unchanged.
@@ -123,6 +157,18 @@ exit /b %errorlevel%
     if(-not (Test-Path -LiteralPath (Join-Path $compilerBin 'dumpbin.exe'))) { throw 'The binary-import auditor is unavailable.' }
     $start.EnvironmentVariables['PATH']=$compilerBin+';'+$cmakeBin+';'+$cudaBinPath+';'+$env:PATH
     $start.EnvironmentVariables['OKUREAD_WORK_DIR']=$storage
+    if($isolated){
+        foreach($name in @($start.EnvironmentVariables.Keys)){
+            if($name -like 'OKUREAD_TEST_*' -or $name -in 'OKUREAD_UI_IMAGES','OKUREAD_DESKTOP_RELAUNCHED','OKUREAD_OWNER_LATENCY_RUN'){
+                $start.EnvironmentVariables.Remove($name)
+            }
+        }
+        # For generated UI checks only, the fixture's own known text can
+        # check native output on a machine without the optional Qt oracle.
+        if($nativeCatalog.tests.name -notcontains 'native_snapshot_decoder_differential'){
+            $start.EnvironmentVariables['OKUREAD_ISOLATED_NATIVE_ORACLE']='1'
+        }else{$start.EnvironmentVariables.Remove('OKUREAD_ISOLATED_NATIVE_ORACLE')}
+    }else{$start.EnvironmentVariables.Remove('OKUREAD_ISOLATED_NATIVE_ORACLE')}
     $trtRoot=if($env:TENSORRT_ROOT){$env:TENSORRT_ROOT}else{[Environment]::GetEnvironmentVariable('TENSORRT_ROOT','User')}
     if(-not $trtRoot){$trtRoot=[Environment]::GetEnvironmentVariable('TENSORRT_ROOT','Machine')}
     if($trtRoot){$start.EnvironmentVariables['TENSORRT_ROOT']=$trtRoot}
@@ -135,7 +181,9 @@ exit /b %errorlevel%
     $output.Result.TrimEnd() | Write-Host
     $events=@(Get-Content -LiteralPath (Join-Path $run 'host.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
     $created=@($events | Where-Object event -eq 'desktop_created')
-    $allCreatedIsolated=($created.Count -eq $Desktops) -and (@($created | Where-Object { -not $_.isolated -or $_.private_receives_input }).Count -eq 0)
+    $allCreatedIsolated=($created.Count -eq $Desktops) -and (@($created | Where-Object {
+        $_.isolated -ne $true -or $_.private_receives_input -ne $false -or $_.switch_access_requested -ne $false
+    }).Count -eq 0)
     $ended=$events | Where-Object event -eq 'host_result' | Select-Object -Last 1
     $junitPath=Join-Path $run 'ctest-results.xml'
     if(-not (Test-Path -LiteralPath $junitPath -PathType Leaf)) { throw 'Structured CTest JUnit report is missing.' }
@@ -150,13 +198,29 @@ exit /b %errorlevel%
     $expectedNames=@($selected.name | Sort-Object)
     $inventoryMatches=($executedTests.Count -eq $expectedNames.Count) -and (@(Compare-Object $expectedNames $executedTests).Count -eq 0)
     $qtOracleIncluded=$executedTests -contains 'native_snapshot_decoder_differential'
-    $releaseOracleOk=(-not ($Preset -eq 'msvc-prototype' -and -not $TestFilter)) -or $qtOracleIncluded
-    $qualified=$process.ExitCode -eq 0 -and $allCreatedIsolated -and $ended.passed -and -not $ended.host_desktop_leaks -and -not $ended.residual_processes -and -not $ended.private_windows_after_exit -and $ended.desktop_closed -and $ended.desktop_destroyed -and $failedCount -eq 0 -and $skippedCount -eq 0 -and $inventoryMatches -and $releaseOracleOk
+    $releaseOracleOk=$isolated -or (-not ($Preset -eq 'msvc-prototype' -and -not $TestFilter)) -or $qtOracleIncluded
+    $clean=$ended.passed -and $ended.host_desktop_leaks -eq 0 -and $ended.residual_processes -eq 0 -and
+        $ended.private_windows_after_exit -eq 0 -and $ended.desktop_closed -and $ended.desktop_destroyed
+    $qualified=$process.ExitCode -eq 0 -and $allCreatedIsolated -and $clean -and $failedCount -eq 0 -and $skippedCount -eq 0 -and $inventoryMatches -and $releaseOracleOk
     if(-not $qualified) { throw "Native qualification failed: exit=$($process.ExitCode) passed=$passedCount failed=$failedCount skipped=$skippedCount inventory_match=$inventoryMatches qt_oracle=$qtOracleIncluded" }
     Assert-Identity $sources (Source-Identity);Assert-Identity $binaries (Binary-Identity)
     $code=0
 } finally {
     if($process) { if(-not $process.HasExited) { $process.Kill();$process.WaitForExit() };$process.Dispose() }
-    [ordered]@{schema=1;started_utc=$started.ToString('o');ended_utc=[DateTime]::UtcNow.ToString('o');exit_code=$code;private_qualified=[bool]($qualified -and $code -eq 0);complete=[bool](-not $TestFilter -and $qualified -and $code -eq 0 -and $failedCount -eq 0 -and $skippedCount -eq 0);build_directory=$build;preset=$Preset;test_filter=$selection;test_count=$testCount;passed=$passedCount;failed=$failedCount;skipped=$skippedCount;qt_oracle_included=$qtOracleIncluded;executed_tests=$executedTests;sources=$sources;binaries=$binaries;generated_only=$true;capture_used=$false;input_desktop_switch_requested=$false;windows_settings_changed=$false;physical_input_sent=$false;images_saved=$false;recognized_text_saved=$false;product_logs_enabled=$false;actual_speech_accepted=$false;visible_scanout_accepted=$false;os=[Environment]::OSVersion.VersionString;gpu=@(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)} | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $run 'manifest.json') -Encoding utf8
+    $complete=[bool](-not $isolated -and -not $TestFilter -and $qualified -and $code -eq 0 -and $failedCount -eq 0 -and $skippedCount -eq 0)
+    [ordered]@{
+        schema=1;mode=$Mode;started_utc=$started.ToString('o');ended_utc=[DateTime]::UtcNow.ToString('o')
+        exit_code=$code;private_qualified=[bool]($qualified -and $code -eq 0);complete=$complete
+        build_directory=$build;preset=$Preset;test_filter=$selection;test_count=$testCount
+        passed=$passedCount;failed=$failedCount;skipped=$skippedCount;qt_oracle_included=$qtOracleIncluded
+        executed_tests=$executedTests;sources=$sources;binaries=$binaries
+        isolation_verified=[bool]($allCreatedIsolated -and $clean);host_result=$ended
+        generated_only=$true;capture_used=$false;input_desktop_switch_requested=$false
+        windows_settings_changed=$false;physical_input_sent=$false;images_saved=$false
+        recognized_text_saved=$false;product_logs_enabled=$false
+        actual_speech_accepted=$false;visible_scanout_accepted=$false
+        os=[Environment]::OSVersion.VersionString
+        gpu=@(& nvidia-smi --query-gpu=name,driver_version --format=csv,noheader)
+    } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $run 'manifest.json') -Encoding utf8
     Write-Host "Native app evidence: $run"
 }

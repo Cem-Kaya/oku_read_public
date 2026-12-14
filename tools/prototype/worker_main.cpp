@@ -100,7 +100,20 @@ void load_models(Models& model,int device,const Cancel& cancel,const Progress& p
     if(cancel())throw std::runtime_error("Model loading cancelled.");
     progress("Loading GPU models");size_t before{},total{};check(cudaMemGetInfo(&before,&total),"model_budget_before");
     if(before<1024ULL*1024*1024)throw std::runtime_error(okuread::prototype::worker_message::gpu_memory_low);
-    auto pipeline=std::make_unique<Pipeline>(model_data(),device,progress,nullptr,StreamPriority::normal,cancel,true,prepare_missing,preparation,residency_budget,extra_models);
+    auto retries=EngineProfile::standard;
+#ifndef OKUREAD_INSTALLED_LAYOUT
+    // Development sessions can opt in after the standalone benchmark
+    // prepares and verifies the specialization. No saved setting changes.
+    wchar_t compact[2]{};
+    if(extra_models && GetEnvironmentVariableW(L"OKUREAD_COMPACT_RETRIES",compact,2)==1 && compact[0]==L'1')
+        retries=EngineProfile::compact_retry;
+#endif
+    auto pipeline=std::make_unique<Pipeline>(model_data(),device,progress,nullptr,StreamPriority::normal,
+        cancel,true,prepare_missing,preparation,residency_budget,extra_models,EnginePrecision::preferred,retries);
+    if(retries==EngineProfile::compact_retry && !cancel())
+        progress(pipeline->compact_retry_plan().precision==PlanPrecision::absent
+            ?"Compact recognition unavailable. Using standard recognition."
+            :"Compact recognition is ready.");
     size_t after{};check(cudaMemGetInfo(&after,&total),"model_budget_after");
     if(after<512ULL*1024*1024)throw std::runtime_error(okuread::prototype::worker_message::gpu_headroom_low);
     if(cancel())throw std::runtime_error("Model loading cancelled.");
@@ -176,7 +189,7 @@ int serve(DWORD,bool generated_capture=false) {
                     return entry.second.observed_bytes+capture->retained_image_bytes(entry.first)>cap;
                 })))capture->release_owned_buffers();
                 if(!commands.keep || std::any_of(models.begin(),models.end(),[&](const auto& entry) { return entry.second.observed_bytes>cap; })) {
-                    clear_models(models);channel.message(ipc::Kind::status,{},"GPU models released. No background OCR is running.");
+                    clear_models(models);capture.reset();channel.message(ipc::Kind::status,{},"GPU models released. No background OCR is running.");
                 }
                 if(commands.residency_token.session==0 && commands.residency_token.request!=0){
                     const auto devices=std::count_if(models.begin(),models.end(),[](const auto& entry){return static_cast<bool>(entry.second.pipeline);});
@@ -188,8 +201,9 @@ int serve(DWORD,bool generated_capture=false) {
         }
         const Cancel cancel=[&] { return commands.quit || commands.generation!=generation; };
         const Progress progress=[&](const std::string& status) { if(!cancel())channel.message(ipc::Kind::status,command.token,status); };
+        ipc::WorkerTiming timing;
         try {
-            const auto began=std::chrono::steady_clock::now();auto phase=began;ipc::WorkerTiming timing;
+            const auto began=std::chrono::steady_clock::now();auto phase=began;
             const auto mark=[&](ipc::WorkerTiming::Phase part){timing.milliseconds[part]+=elapsed_ms(phase);phase=std::chrono::steady_clock::now();};
             if(command.kind==ipc::Kind::preload && command.parameter==0xf100){
                 finish_wake();wake_stop=false;
@@ -216,14 +230,15 @@ int serve(DWORD,bool generated_capture=false) {
             timing.milliseconds[ipc::WorkerTiming::inventory_first]+=elapsed_ms(first_inventory);
             if(command.kind==ipc::Kind::read)scope_targets(command.token.session);
             mark(ipc::WorkerTiming::inventory);timing.monitors=static_cast<unsigned>(monitors.size());
+            if(!generated_capture)for(const auto& m:monitors)if(m.route.hybrid())++timing.hybrid_monitors;
             if(cancel())throw std::runtime_error("Request cancelled.");
             if(command.kind==ipc::Kind::preload) {
                 finish_wake();
                 const Cancel cancelled=[&]{return cancel() || !commands.keep.load();};
                 if(cancelled())throw std::runtime_error("Model preload cancelled.");
                 std::set<int> loaded;
-                for(const auto& monitor:monitors)if(loaded.insert(monitor.cuda_device).second)
-                    load_models(models[monitor.cuda_device],monitor.cuda_device,cancelled,progress,
+                for(const auto& monitor:monitors)if(loaded.insert(monitor.route.cuda_device).second)
+                    load_models(models[monitor.route.cuda_device],monitor.route.cuda_device,cancelled,progress,
                                 static_cast<size_t>(commands.budget_mib)*1024*1024,false,{},commands.extra_models);
                 const auto cap=static_cast<std::uint64_t>(commands.budget_mib)*1024*1024;
                 if(cancelled() || std::any_of(models.begin(),models.end(),[&](const auto& entry){return entry.second.observed_bytes>cap;})) {
@@ -237,27 +252,27 @@ int serve(DWORD,bool generated_capture=false) {
             if(command.kind==ipc::Kind::prepare) {
                 finish_wake();
                 std::set<int> prepared;
-                for(const auto& monitor:monitors)if(prepared.insert(monitor.cuda_device).second) {
-                    select_device(monitor.cuda_device);Stream stream;
-                    { Engine detector(model_data(),true,monitor.cuda_device,stream.get(),true,cancel,progress);stream.wait(); }
+                for(const auto& monitor:monitors)if(prepared.insert(monitor.route.cuda_device).second) {
+                    select_device(monitor.route.cuda_device);Stream stream;
+                    { Engine detector(model_data(),true,monitor.route.cuda_device,stream.get(),true,cancel,progress);stream.wait(); }
                     if(cancel())break;
-                    { Engine recognizer(model_data(),false,monitor.cuda_device,stream.get(),true,cancel,progress);stream.wait(); }
+                    { Engine recognizer(model_data(),false,monitor.route.cuda_device,stream.get(),true,cancel,progress);stream.wait(); }
                 }
                 channel.message(cancel()?ipc::Kind::cancelled:ipc::Kind::prepared,command.token,cancel()?"Preparation cancelled.":"Models prepared. Press Refresh to read the screen.");
                 continue;
             }
             std::vector<int> devices;for(const auto& monitor:monitors)
-                if(std::find(devices.begin(),devices.end(),monitor.cuda_device)==devices.end())devices.push_back(monitor.cuda_device);
+                if(std::find(devices.begin(),devices.end(),monitor.route.cuda_device)==devices.end())devices.push_back(monitor.route.cuda_device);
             std::set<int> notified;bool preparation_visible{};unsigned preparation_component=1;
             struct Page { Rect desktop;OcrResult result; };
             std::vector<Page> pages;std::uint64_t copies{};double copy_ms{},receipt_ms{};bool timestamps=true;
             for(size_t i=0;i<monitors.size();++i) {
-                if(cancel())break;const auto& monitor=monitors[i];select_device(monitor.cuda_device);
+                if(cancel())break;const auto& monitor=monitors[i];select_device(monitor.route.cuda_device);
                 phase=std::chrono::steady_clock::now();
-                auto& model=models[monitor.cuda_device];
-                const bool first_device=notified.insert(monitor.cuda_device).second;
+                auto& model=models[monitor.route.cuda_device];
+                const bool first_device=notified.insert(monitor.route.cuda_device).second;
                 preparation_component=1;
-                const EnginePreparation preparation=[&,device=monitor.cuda_device](bool,PreparationPhase stage){
+                const EnginePreparation preparation=[&,device=monitor.route.cuda_device](bool,PreparationPhase stage){
                     const auto component=preparation_component;if(stage==PreparationPhase::ready)++preparation_component;
                     if(cancel() || !first_device || !(command.parameter&2U))return;
                     if(stage==PreparationPhase::optimizing)preparation_visible=true;
@@ -266,7 +281,7 @@ int serve(DWORD,bool generated_capture=false) {
                     channel.send(ipc::Kind::preparation_progress,ipc::encode_preparation(command.token,
                         {stage,index*4+component,static_cast<unsigned>(devices.size()*4)}));
                 };
-                load_models(model,monitor.cuda_device,cancel,progress,
+                load_models(model,monitor.route.cuda_device,cancel,progress,
                             static_cast<size_t>(commands.budget_mib)*1024*1024,
 #ifdef OKUREAD_INSTALLED_LAYOUT
                             true
@@ -278,7 +293,7 @@ int serve(DWORD,bool generated_capture=false) {
                 mark(ipc::WorkerTiming::models);
                 size_t free{},total{};check(cudaMemGetInfo(&free,&total),"frame_budget");
                 const auto image_bytes=static_cast<std::uint64_t>(monitor.desktop.width)*monitor.desktop.height*(monitor.hdr?8:4);
-                if(image_bytes*3+512ULL*1024*1024>free && capture->retained_image_bytes(monitor.cuda_device)) {
+                if(image_bytes*3+512ULL*1024*1024>free && capture->retained_image_bytes(monitor.route.cuda_device)) {
                     capture->release_owned_buffers();check(cudaMemGetInfo(&free,&total),"frame_budget_after_cache_trim");
                 }
                 if(image_bytes*3+512ULL*1024*1024>free)throw std::runtime_error(okuread::prototype::worker_message::monitor_memory);
@@ -314,9 +329,7 @@ int serve(DWORD,bool generated_capture=false) {
                 const auto second_inventory=std::chrono::steady_clock::now();const auto current=capture->inventory();
                 timing.milliseconds[ipc::WorkerTiming::inventory_second]+=elapsed_ms(second_inventory);
                 if(current.size()!=monitors.size())throw std::runtime_error(okuread::prototype::worker_message::displays_changed);
-                for(size_t i=0;i<current.size();++i)if(current[i].handle!=monitors[i].handle || current[i].desktop!=monitors[i].desktop ||
-                    current[i].hdr!=monitors[i].hdr || current[i].white_nits!=monitors[i].white_nits || current[i].rotation!=monitors[i].rotation || current[i].cuda_device!=monitors[i].cuda_device)
-                    throw std::runtime_error(okuread::prototype::worker_message::display_configuration_changed);
+                if(current!=monitors)throw std::runtime_error(okuread::prototype::worker_message::display_configuration_changed);
                 mark(ipc::WorkerTiming::topology);
                 ipc::Writer result;result.token(command.token);result.value(static_cast<std::uint32_t>(pages.size()));
                 for(const auto& page:pages) {
@@ -332,11 +345,21 @@ int serve(DWORD,bool generated_capture=false) {
                 mark(ipc::WorkerTiming::encode);
                 if(!cancel()){if(command.parameter&1)channel.send(ipc::Kind::metrics,timing.encode_for(command.token));channel.send(ipc::Kind::result,result);}
             }
+        } catch(const CaptureFailure& error) {
+            finish_wake();
+            clear_inference_results(models);
+            if(capture){capture->release_targets();capture->release_owned_buffers();}
+            if(!cancel() && (command.parameter&1) && command.kind==ipc::Kind::read && timing.monitors){
+                timing.capture_failure_stage=1U+error.stage;
+                timing.capture_hresult=static_cast<std::uint32_t>(error.code);
+                channel.send(ipc::Kind::metrics,timing.encode_for(command.token));
+            }
+            channel.message(cancel()?ipc::Kind::cancelled:ipc::Kind::failure,command.token,cancel()?"Request cancelled.":error.what());
         } catch(const winrt::hresult_error&) {
             finish_wake();
             clear_inference_results(models);
             channel.message(cancel()?ipc::Kind::cancelled:ipc::Kind::failure,command.token,
-                cancel()?"Request cancelled.":"Windows capture or graphics access failed. Close the overlay, then Refresh to retry.");
+                cancel()?"Request cancelled.":worker_message::monitor_interop);
             capture.reset();clear_models(models);
         } catch(const std::exception& error) {
             finish_wake();
@@ -354,7 +377,7 @@ int serve(DWORD,bool generated_capture=false) {
             return entry.second.observed_bytes+capture->retained_image_bytes(entry.first)>budget;
         })))capture->release_owned_buffers();
         if(!commands.keep || std::any_of(models.begin(),models.end(),[&](const auto& entry) { return entry.second.observed_bytes>budget; })) {
-            clear_models(models);channel.message(ipc::Kind::status,{},"GPU models released under the residency preference. No background OCR is running.");
+            clear_models(models);capture.reset();channel.message(ipc::Kind::status,{},"GPU models released under the residency preference. No background OCR is running.");
         }
     }
     return 0;
@@ -362,9 +385,16 @@ int serve(DWORD,bool generated_capture=false) {
 int offscreen_self_test() {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);Capture capture;const auto monitors=capture.inventory();
     for(const auto& monitor:monitors) {
-        select_device(monitor.cuda_device);Stream stream;DeviceBuffer<float> tensor;
+        select_device(monitor.route.cuda_device);Stream stream;DeviceBuffer<float> tensor;
         for(int pass=0;pass<6;++pass) {
-            const bool fp16=pass%2!=0;auto frame=capture.generated_test(monitor,stream.get(),fp16);const auto view=frame->view();
+            CaptureTiming detail;
+            const bool fp16=pass%2!=0;auto frame=capture.generated_test(monitor,stream.get(),fp16,&detail);const auto view=frame->view();
+            if(pass<2 && detail.storage_reused)throw std::runtime_error("Different formats shared an owned texture.");
+            if(pass==1 && capture.retained_image_bytes(monitor.route.cuda_device)) {
+                bool guarded=false;
+                try{capture.release_owned_buffers();}catch(const std::logic_error&){guarded=true;}
+                if(!guarded)throw std::runtime_error("A live generated reader was released.");
+            }
             gpu::Normalize(view,{{0,0,37,23},1},tensor.reserve(3*64*32),64,32,stream.get());
             std::vector<float> numbers(3*64*32);check(cudaMemcpyAsync(numbers.data(),tensor.get(),numbers.size()*sizeof(float),cudaMemcpyDeviceToHost,stream.get()),"generated_capture_reference");stream.wait();
             const auto pixel=fp16?color::canonical_scrgb({1,.5F,.25F,1},{}):color::Bgra{86,52,18,255};
@@ -372,9 +402,9 @@ int offscreen_self_test() {
             for(int c=0;c<3;++c)if(std::abs(numbers[c*64*32]-(code[c]/255-means[c])/dev[c])>1e-5F)throw std::runtime_error("Owned D3D11/CUDA generated pixels differ.");
             frame.reset();
         }
-        if(!capture.retained_image_bytes(monitor.cuda_device))throw std::runtime_error("Generated owned-image residency was not accounted.");
+        if(!capture.retained_image_bytes(monitor.route.cuda_device))throw std::runtime_error("Generated owned-image residency was not accounted.");
         capture.release_owned_buffers();
-        if(capture.retained_image_bytes(monitor.cuda_device))throw std::runtime_error("Owned image buffers survived explicit residency release.");
+        if(capture.retained_image_bytes(monitor.route.cuda_device))throw std::runtime_error("Owned image buffers survived explicit residency release.");
     }
     std::cout << "{\"event\":\"prototype_runtime_offscreen\",\"passed\":true,\"os_capture_used\":false,\"windows_shown\":false,\"input\":\"generated_only\"}\n";return 0;
 }
@@ -525,7 +555,7 @@ int protocol_fixture(bool stall,bool chatty=false,bool invalid_result=false,bool
         // worker's own messages, or exit as a worker without the NVIDIA driver.
         if(command.parameter&0x40000000U){
             const auto reason=(command.parameter>>24)&0xFU;
-            constexpr const char* messages[]{worker_message::no_nvidia_gpu,worker_message::monitor_not_nvidia,
+            constexpr const char* messages[]{worker_message::no_nvidia_gpu,worker_message::monitor_interop,
                 worker_message::gpu_memory_low,worker_message::displays_changed};
             if(reason>=1 && reason<=4){channel.message(ipc::Kind::failure,last,messages[reason-1]);continue;}
             if(reason==5)ExitProcess(worker_exit_dll_not_found);

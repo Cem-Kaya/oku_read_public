@@ -78,17 +78,39 @@ void SettingsFlyout::open(Input input)
     startup_hint_ = text(startup_help, startup_hint_id, SS_NOPREFIX);
     shortcuts_ = button(L"&Keyboard shortcuts", shortcuts_control_id, ControlKind::quiet);
     set_control_icon(shortcuts_, L'\xE70D');
-    shortcuts_note_ = text(prototype::shortcut_note(input_.shortcuts).c_str(), shortcuts_note_id, SS_NOPREFIX);
+    shortcuts_note_ = text(L"", shortcuts_note_id, SS_NOPREFIX);
+    shortcut_labels_[0] = text(L"Acti&on");
+    shortcut_combos_[0] = combo(shortcut_action_id);
+    shortcut_labels_[1] = text(L"Modi&fiers");
+    shortcut_combos_[1] = combo(shortcut_modifiers_id);
+    shortcut_labels_[2] = text(L"Ke&y");
+    shortcut_combos_[2] = combo(shortcut_key_id);
+    shortcut_apply_ = button(L"Apply shortc&ut", shortcut_apply_id, ControlKind::primary);
+    shortcut_reset_ = button(L"Reset all shor&tcuts", shortcut_reset_id);
+    shortcut_status_ = text(L"", shortcut_status_id, SS_NOPREFIX);
+    for (const auto &row : prototype::shortcut_rows)
+        SendMessageW(shortcut_combos_[0], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.action));
+    for (const auto name : prototype::modifier_names)
+        SendMessageW(shortcut_combos_[1], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.data()));
+    for (const auto key : prototype::shortcut_keys)
+        SendMessageW(shortcut_combos_[2], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(prototype::key_name(key).c_str()));
+    // Start on the first unavailable action in the same order as the tray menu.
+    unsigned first = 0;
+    for (unsigned i = 0; i < prototype::shortcut_count; ++i)
+        if (!(input_.shortcuts & (1U << prototype::shortcut_rows[i].bit)))
+        {
+            first = i;
+            break;
+        }
+    SendMessageW(shortcut_combos_[0], CB_SETCURSEL, first, 0);
     for (unsigned i = 0; i < shortcut_rows_.size(); ++i)
-        shortcut_rows_[i] = text(prototype::shortcut_line(i, input_.shortcuts).c_str(), shortcut_first_id + i, SS_NOPREFIX);
+        shortcut_rows_[i] = text(L"", shortcut_first_id + i, SS_NOPREFIX);
     document_keys_note_ = text(prototype::document_keys_note, document_keys_note_id, SS_NOPREFIX);
     for (unsigned i = 0; i < document_key_rows_.size(); ++i)
         document_key_rows_[i] = text(prototype::document_key_line(i).c_str(), document_key_first_id + i, SS_NOPREFIX);
     advanced_ = button(L"Ad&vanced", advanced_control_id, ControlKind::quiet);
     set_control_icon(advanced_, L'\xE70D');
-    advanced_hint_ = text(input_.document_shortcut_available ? L"Read document (Ctrl+Alt+T), model memory, screenshots"
-                                                             : L"Read document, model memory, screenshots",
-                          advanced_hint_id, SS_NOPREFIX);
+    advanced_hint_ = text(L"", advanced_hint_id, SS_NOPREFIX);
     document_ = button(prototype::workflow_labels::read_document.text, advanced_document_id);
     model_state_ = text((L"Models: " + input_.model_location).c_str(), advanced_models_id, SS_NOPREFIX);
     groups_[1] = text(L"Model memory", 0, SS_NOPREFIX);
@@ -118,26 +140,19 @@ void SettingsFlyout::open(Input input)
     SendMessageW(combos_[1], CB_SETCURSEL, static_cast<unsigned>(input_.settings.appearance), 0);
     fill(combos_[2], prototype::gpu_choices, input_.settings.gpu_ms);
     fill(combos_[3], prototype::memory_choices, input_.settings.memory_ms);
+    update_shortcut_text();
+    select_shortcut();
     if (input_.properties)
     {
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
             (void)input_.properties->SetHwndPropStr(startup_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, startup_help);
-        const auto *advanced_help = input_.document_shortcut_available
-                                        ? L"Show or hide Read document, model memory and the screenshot option. Ctrl+Alt+T opens the document directly."
-                                        : L"Show or hide Read document, model memory and the screenshot option.";
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
-            (void)input_.properties->SetHwndPropStr(advanced_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
-                                                    property, advanced_help);
-        const auto shortcuts_help = prototype::shortcuts_help(input_.shortcuts);
-        for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
-            (void)input_.properties->SetHwndPropStr(shortcuts_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
-                                                    property, shortcuts_help.c_str());
-        (void)input_.properties->SetHwndPropStr(document_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
-                                                PROPID_ACC_DESCRIPTION, input_.document_description.c_str());
-        (void)input_.properties->SetHwndPropStr(document_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
-                                                HelpText_Property_GUID, input_.document_help.c_str());
-        (void)input_.properties->SetHwndPropStr(document_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
-                                                AcceleratorKey_Property_GUID, input_.document_shortcut_available ? L"Ctrl+Alt+T" : L"");
+        {
+            (void)input_.properties->SetHwndPropStr(shortcut_apply_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
+                property, L"Save the selected shortcut. If it is unavailable, the previous shortcut stays in place.");
+            (void)input_.properties->SetHwndPropStr(shortcut_reset_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
+                property, L"Restore all nine global shortcuts to their defaults.");
+        }
         (void)input_.properties->SetHwndPropStr(combos_[0], static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
                                                 PROPID_ACC_DESCRIPTION, L"FPS is the maximum refresh rate. Actual speed depends on the screen and GPU.");
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
@@ -150,7 +165,7 @@ void SettingsFlyout::open(Input input)
         VARIANT polite{};
         polite.vt = VT_I4;
         polite.lVal = 1;
-        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_})
+        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_, shortcut_status_})
             (void)input_.properties->SetHwndProp(status, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
                                                  LiveSetting_Property_GUID, polite);
     }
@@ -196,7 +211,7 @@ bool SettingsFlyout::route(MSG &message)
     if (!popup_ || (message.hwnd != popup_ && !IsChild(popup_, message.hwnd)))
         return false;
     const auto focus = GetFocus();
-    const bool combo = std::find(combos_.begin(), combos_.end(), focus) != combos_.end();
+    const bool combo = is_combo(focus);
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE)
     {
         if (combo && SendMessageW(focus, CB_GETDROPPEDSTATE, 0, 0))
@@ -209,7 +224,7 @@ bool SettingsFlyout::route(MSG &message)
         return true;
     }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == screenshots_ || focus == cover_))
+        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == shortcut_apply_ || focus == shortcut_reset_ || focus == screenshots_ || focus == cover_))
     {
         SendMessageW(focus, BM_CLICK, 0, 0);
         return true;
@@ -294,8 +309,14 @@ void SettingsFlyout::toggle_shortcuts()
 {
     shortcuts_open_ = !shortcuts_open_;
     if (!shortcuts_open_)
+    {
         for (const auto item : shortcut_items())
             ShowWindow(item, SW_HIDE);
+        if (GetFocus() && IsChild(popup_, GetFocus()) && !IsWindowVisible(GetFocus()))
+            SetFocus(shortcuts_);
+    }
+    else
+        select_shortcut();
     SetWindowTextW(shortcuts_, shortcuts_open_ ? L"Hide &keyboard shortcuts" : L"&Keyboard shortcuts");
     set_control_icon(shortcuts_, shortcuts_open_ ? L'\xE70E' : L'\xE70D');
     arrange();
@@ -311,10 +332,143 @@ void SettingsFlyout::toggle_shortcuts()
 std::vector<HWND> SettingsFlyout::shortcut_items() const
 {
     std::vector<HWND> items{shortcuts_note_};
+    for (unsigned i = 0; i < shortcut_combos_.size(); ++i)
+    {
+        items.push_back(shortcut_labels_[i]);
+        items.push_back(shortcut_combos_[i]);
+    }
+    items.insert(items.end(), {shortcut_apply_, shortcut_reset_, shortcut_status_});
     items.insert(items.end(), shortcut_rows_.begin(), shortcut_rows_.end());
     items.push_back(document_keys_note_);
     items.insert(items.end(), document_key_rows_.begin(), document_key_rows_.end());
     return items;
+}
+
+bool SettingsFlyout::is_combo(HWND item) const noexcept
+{
+    return std::find(combos_.begin(), combos_.end(), item) != combos_.end() ||
+           std::find(shortcut_combos_.begin(), shortcut_combos_.end(), item) != shortcut_combos_.end();
+}
+
+void SettingsFlyout::update_shortcut_text()
+{
+    using namespace prototype;
+    const auto &keys = input_.settings.shortcuts;
+    const bool available = (input_.shortcuts & (1U << 2)) != 0;
+    const auto chord = keys[2].chord();
+    const auto hint = available ? L"Read document (" + chord + L"), model memory, screenshots"
+                                : L"Read document, model memory, screenshots";
+    SetWindowTextW(advanced_hint_, hint.c_str());
+    SetWindowTextW(shortcuts_note_, shortcut_note(input_.shortcuts).c_str());
+    for (unsigned i = 0; i < shortcut_rows_.size(); ++i)
+        SetWindowTextW(shortcut_rows_[i], shortcut_line(i, input_.shortcuts, keys).c_str());
+    if (!input_.properties) return;
+    const auto set = [&](HWND item, const MSAAPROPID &property, const std::wstring &text) {
+        (void)input_.properties->SetHwndPropStr(item, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, text.c_str());
+    };
+    std::wstring help = L"Show or hide Read document, model memory and the screenshot option.";
+    if (available) help += L" " + chord + L" opens the document directly.";
+    for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
+    {
+        set(advanced_, property, help);
+        set(shortcuts_, property, shortcuts_help(input_.shortcuts));
+    }
+    set(document_, PROPID_ACC_DESCRIPTION, control_help(workflow_labels::read_document, chord, available, HelpFor::description));
+    set(document_, HelpText_Property_GUID, control_help(workflow_labels::read_document, chord, available, HelpFor::help_text));
+    set(document_, AcceleratorKey_Property_GUID, available ? chord : L"");
+}
+
+void SettingsFlyout::shortcut_status(const std::wstring &message, bool speak)
+{
+    SetWindowTextW(shortcut_status_, message.c_str());
+    if (!IsWindowVisible(shortcut_status_)) return;
+    arrange();
+    if (const auto focus = GetFocus(); focus && IsChild(popup_, focus))
+        ensure_visible(focus, shortcut_status_);
+    if (speak)
+    {
+        NotifyWinEvent(EVENT_OBJECT_NAMECHANGE, shortcut_status_, OBJID_CLIENT, CHILDID_SELF);
+        NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, shortcut_status_, OBJID_CLIENT, CHILDID_SELF);
+    }
+}
+
+std::optional<prototype::Shortcut> SettingsFlyout::selected_chord() const
+{
+    using namespace prototype;
+    const auto mods = static_cast<unsigned>(SendMessageW(shortcut_combos_[1], CB_GETCURSEL, 0, 0));
+    const auto key = static_cast<unsigned>(SendMessageW(shortcut_combos_[2], CB_GETCURSEL, 0, 0));
+    if (mods >= modifier_names.size() || key >= shortcut_keys.size()) return {};
+    return Shortcut{shortcut_keys[key], static_cast<ShortcutModifiers>(mods)};
+}
+
+void SettingsFlyout::shortcut_edited()
+{
+    using namespace prototype;
+    const auto row = static_cast<unsigned>(SendMessageW(shortcut_combos_[0], CB_GETCURSEL, 0, 0));
+    if (row >= shortcut_count) return;
+    // Escape in a dropped list also sends CBN_CLOSEUP. Preserve any pending
+    // edit when the action didn't change, and show the active key on undo.
+    if (row != shortcut_row_)
+        select_shortcut();
+    else if (const auto key = selected_chord())
+    {
+        const auto &keys = input_.settings.shortcuts;
+        shortcut_status(*key == keys[shortcut_rows[row].bit] ? shortcut_line(row, input_.shortcuts, keys)
+                                                            : key->chord() + L". Choose Apply shortcut to save.", false);
+    }
+}
+
+void SettingsFlyout::select_shortcut(bool show_status)
+{
+    using namespace prototype;
+    const auto row = static_cast<unsigned>(SendMessageW(shortcut_combos_[0], CB_GETCURSEL, 0, 0));
+    if (row >= shortcut_count) return;
+    shortcut_row_ = row;
+    const auto key = input_.settings.shortcuts[shortcut_rows[row].bit];
+    const auto index = std::find(shortcut_keys.begin(), shortcut_keys.end(), key.key) - shortcut_keys.begin();
+    SendMessageW(shortcut_combos_[1], CB_SETCURSEL, static_cast<unsigned>(key.modifiers), 0);
+    SendMessageW(shortcut_combos_[2], CB_SETCURSEL, static_cast<WPARAM>(index), 0);
+    if (show_status)
+        shortcut_status(shortcut_line(row, input_.shortcuts, input_.settings.shortcuts), true);
+}
+
+void SettingsFlyout::apply_shortcut(bool reset)
+{
+    using namespace prototype;
+    const auto row = shortcut_row_;
+    const auto key = selected_chord();
+    if (!key || !input_.change_shortcuts) return;
+    const auto bit = shortcut_rows[row].bit;
+    auto next = reset ? default_shortcuts : input_.settings.shortcuts;
+    if (!reset) next[bit] = *key;
+    const auto result = input_.change_shortcuts(next, reset ? std::nullopt : std::optional{bit});
+    std::wstring message;
+    switch (result.error)
+    {
+    case ShortcutError::none:
+        input_.settings.shortcuts = next;
+        input_.shortcuts = result.registered;
+        update_shortcut_text();
+        if (reset) select_shortcut(false);
+        message = reset ? L"All shortcuts restored to defaults." : L"Saved. " + shortcut_line(row, input_.shortcuts, next);
+        break;
+    case ShortcutError::invalid:
+        message = next[result.bit].chord() + L" is reserved. Choose another key.";
+        break;
+    case ShortcutError::duplicate:
+        for (const auto &action : shortcut_rows)
+            if (action.bit == result.bit)
+                message = next[bit].chord() + L" is assigned to " + action.action + L". Choose another key.";
+        break;
+    case ShortcutError::unavailable:
+        message = L"Windows could not register " + next[result.bit].chord() + L". It may be in use.";
+        break;
+    case ShortcutError::save_failed:
+        message = L"OkuRead could not save the settings file.";
+        break;
+    }
+    if (result.error != ShortcutError::none) message += L" Shortcuts unchanged.";
+    shortcut_status(message, true);
 }
 
 void SettingsFlyout::selection_changed()
@@ -390,8 +544,32 @@ void SettingsFlyout::arrange()
             add(shortcuts_, pad, content, button_height(dc, style, control_text(shortcuts_), content, true));
             if (!shortcuts_open_)
                 return;
-            const auto rows = [&](HWND note, std::span<const HWND> lines) {
-                add(note, pad, content, text_extent(dc, control_text(note), content).cy);
+            const auto paragraph = [&](HWND item) {
+                add(item, pad, content, text_extent(dc, control_text(item), content).cy);
+            };
+            paragraph(shortcuts_note_);
+            // Use full rows when the selected action or its modifiers need
+            // the width. Tab order stays the same in either arrangement.
+            for (unsigned i = 0; i < shortcut_combos_.size(); ++i)
+            {
+                const auto label = shortcut_labels_[i];
+                const auto field = shortcut_combos_[i];
+                if (!i || stacked)
+                {
+                    paragraph(label);
+                    add(field, pad, content, row);
+                }
+                else
+                {
+                    placed.push_back({label, {pad, y + (row - line) / 2, label_width, line}});
+                    add(field, pad + content - combo_width, combo_width, row);
+                }
+            }
+            for (const auto item : {shortcut_apply_, shortcut_reset_})
+                add(item, pad, content, button_height(dc, style, control_text(item), content, false));
+            paragraph(shortcut_status_);
+            y += gap;
+            const auto rows = [&](std::span<const HWND> lines) {
                 for (const auto r : lines)
                 {
                     add(r, pad, content, text_extent(dc, control_text(r), content).cy);
@@ -399,9 +577,10 @@ void SettingsFlyout::arrange()
                 }
                 y += gap / 2;
             };
-            rows(shortcuts_note_, shortcut_rows_);
+            rows(shortcut_rows_);
             y += gap / 2;
-            rows(document_keys_note_, document_key_rows_);
+            paragraph(document_keys_note_);
+            rows(document_key_rows_);
         };
         add(heading_, pad, content, line * 5 / 4 + style.scale(2));
         for (std::size_t i = 0; i < (advanced_open_ ? labels_.size() : 2); ++i)
@@ -505,6 +684,8 @@ void SettingsFlyout::arrange()
         round_window(popup_, style.scale(44));
     for (const auto item : combos_)
         SendMessageW(item, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), std::max(1, row - style.scale(6)));
+    for (const auto item : shortcut_combos_)
+        SendMessageW(item, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), std::max(1, row - style.scale(6)));
     move_children();
     SetPropW(popup_, L"OkuRead.Settings.ShortcutsRule", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(shortcuts_rule_ + 1)));
     SetPropW(popup_, L"OkuRead.Settings.RuleHeight", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(rule_height())));
@@ -528,8 +709,7 @@ void SettingsFlyout::move_children()
 {
     for (const auto &[item, box] : placed_)
     {
-        const bool combo = std::find(combos_.begin(), combos_.end(), item) != combos_.end();
-        MoveWindow(item, box.x, box.y - offset_, box.width, combo ? box.height * 8 : box.height, TRUE);
+        MoveWindow(item, box.x, box.y - offset_, box.width, is_combo(item) ? box.height * 8 : box.height, TRUE);
     }
 }
 
@@ -549,7 +729,7 @@ void SettingsFlyout::ensure_visible(HWND item, HWND following)
     GetClientRect(popup_, &area);
     GetWindowRect(item, &box);
     MapWindowPoints(nullptr, popup_, reinterpret_cast<POINT *>(&box), 2);
-    if (std::find(combos_.begin(), combos_.end(), item) != combos_.end())
+    if (is_combo(item))
         box.bottom = box.top + std::max<LONG>(1, static_cast<LONG>(SendMessageW(item, CB_GETITEMHEIGHT, static_cast<WPARAM>(-1), 0)) + 6);
     if (following)
     {
@@ -566,6 +746,8 @@ void SettingsFlyout::ensure_visible(HWND item, HWND following)
 
 HWND SettingsFlyout::line_under(HWND item) const noexcept
 {
+    if (item == shortcut_apply_ || item == shortcut_reset_)
+        return shortcut_status_;
     return item == cover_ ? cover_hint_ : item == extra_models_ ? extra_hint_ : item == startup_ ? startup_hint_
            : item == screenshots_ ? screenshots_hint_ : nullptr;
 }
@@ -579,6 +761,9 @@ void SettingsFlyout::destroy() noexcept
     native_app::capture_exposure().note(native_app::CaptureExposure::settings_close);
     heading_ = help_ = help_button_ = notice_ = quit_ = close_ = extra_models_ = extra_hint_ = startup_ = startup_hint_ = advanced_ = advanced_hint_ = document_ = model_state_ = shortcuts_ = shortcuts_note_ = document_keys_note_ = screenshots_ = screenshots_hint_ = cover_ = cover_hint_ = nullptr;
     groups_.fill(nullptr);
+    shortcut_apply_ = shortcut_reset_ = shortcut_status_ = nullptr;
+    shortcut_labels_.fill(nullptr);
+    shortcut_combos_.fill(nullptr);
     shortcut_rows_.fill(nullptr);
     document_key_rows_.fill(nullptr);
     help_open_ = false;
@@ -660,6 +845,20 @@ LRESULT CALLBACK SettingsFlyout::procedure(HWND window, UINT message, WPARAM wp,
             const auto id = LOWORD(wp), code = HIWORD(wp);
             if (id == advanced_control_id) { if (code == BN_CLICKED) self->toggle_advanced(); return 0; }
             if (id == shortcuts_control_id) { if (code == BN_CLICKED) self->toggle_shortcuts(); return 0; }
+            if (id == shortcut_apply_id || id == shortcut_reset_id)
+            {
+                if (code == BN_CLICKED && self->shortcuts_open_) self->apply_shortcut(id == shortcut_reset_id);
+                return 0;
+            }
+            if (id >= shortcut_action_id && id <= shortcut_key_id && (code == CBN_SELCHANGE || code == CBN_CLOSEUP))
+            {
+                // Moving a dropped list while updating the status can dismiss
+                // it mid-selection. Wait until Windows settles Enter or Escape.
+                if (code == CBN_SELCHANGE && SendMessageW(self->shortcut_combos_[id - shortcut_action_id], CB_GETDROPPEDSTATE, 0, 0))
+                    return 0;
+                self->shortcut_edited();
+                return 0;
+            }
             if (id == advanced_document_id) { PostMessageW(self->input_.owner, WM_COMMAND, advanced_document_id, reinterpret_cast<LPARAM>(window)); return 0; }
             if (code == CBN_SELCHANGE)
                 self->selection_changed();

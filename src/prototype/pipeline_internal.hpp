@@ -5,6 +5,7 @@
 // pipeline_appearance.cpp while preserving single-stream ordering and fixed
 // CUDA graph buffer addresses.
 #include "pipeline.hpp"
+#include "compact_retries.hpp"
 #include "reading_geometry.hpp"
 #include "clock_request.hpp"
 #include "proposal_bound.hpp"
@@ -13,6 +14,7 @@
 #include "peripheral_ink.hpp"
 #include <okuread/prototype/text_style.hpp>
 #include "verified_cache.hpp"
+#include "verified_proposals.hpp"
 #include "detection_merge.hpp"
 #include "isolated_desktop.hpp"
 #include <okuread/ocr/install_paths.hpp>
@@ -51,8 +53,8 @@ inline constexpr std::array<float, 8> probability_thresholds{
 };
 
 struct PackPolicy {
-    int gap{-1}, row_crops{}, row_columns{640}, dense_crops{256};
-    bool medium{}, small_runs{};
+    int gap{-1}, row_crops{}, row_columns{640}, dense_crops{dense_run_minimum};
+    bool medium{}, small_runs{}, compact_labels{};
 };
 struct RoutePolicy {
     bool enabled{};
@@ -153,19 +155,30 @@ struct Pipeline::Impl {
     // engine loads, so CPU hashing overlaps serial GPU loading. The engines
     // consume these; the GPU order, admission and outputs are unchanged.
     struct PrefetchedFiles {
-        std::array<std::unique_ptr<EngineFiles>,4> files;
-        PrefetchedFiles(const std::filesystem::path& data,int device,const Cancel& cancel,bool proposal,bool routed) {
+        std::array<std::unique_ptr<EngineFiles>,5> files;
+        PrefetchedFiles(const std::filesystem::path& data,int device,const Cancel& cancel,bool proposal,bool routed,EnginePrecision precision,EngineProfile retries) {
             if(verified::flag(L"OKUREAD_TEST_SERIAL_ENGINE_FILES"))return;
             files[0]=std::make_unique<EngineFiles>(data,true,cancel);
             files[1]=std::make_unique<EngineFiles>(data,false,cancel);
             if(proposal)files[2]=std::make_unique<EngineFiles>(data,true,cancel,true,false);
             if(routed)files[3]=std::make_unique<EngineFiles>(data,false,cancel,false,true);
-            for(auto& entry:files)if(entry)entry->prefetch_plan(device);
+            if(routed && retries==EngineProfile::compact_retry)
+                files[4]=std::make_unique<EngineFiles>(data,false,cancel,false,false,retries);
+            for(auto& entry:files)if(entry)entry->prefetch_plan(device,precision);
         }
         EngineFiles* operator[](size_t index) const noexcept {return files[index].get();}
     } prefetched;
     Engine detector,recognizer;
-    std::unique_ptr<Engine> proposal,small_recognizer;
+    std::unique_ptr<Engine> proposal,small_recognizer,compact_medium;
+    CompactRetryStats compact_stats;
+    size_t medium_bytes() const noexcept {
+        return recognizer.memory_bytes()+(compact_medium?compact_medium->memory_bytes():0);
+    }
+    size_t replay_bytes() const noexcept {
+        return detector.replay_reservation_bytes()+recognizer.replay_reservation_bytes()+
+            (proposal?proposal->replay_reservation_bytes():0)+(small_recognizer?small_recognizer->replay_reservation_bytes():0)+
+            (compact_medium?compact_medium->replay_reservation_bytes():0);
+    }
     cudaEvent_t warmup_begin{},warmup_end{};
     std::chrono::steady_clock::time_point warmup_last_request{};bool warmup_active{};
     // Full GPU clocks from the request hint until this read's analysis ends
@@ -212,13 +225,13 @@ struct Pipeline::Impl {
     DeviceBuffer<int> ink_fill_offsets;
     HostBuffer<unsigned char> host_ink_fill_packed;
     HostBuffer<int> host_ink_fill_offsets;
-    Impl(const std::filesystem::path& data,int device,const Progress& progress,PipelineSetupTiming* timing,StreamPriority priority,const Cancel& cancel,bool reuse,bool prepare_missing,const EnginePreparation& preparation,size_t residency_budget,bool extra_models):
+    Impl(const std::filesystem::path& data,int device,const Progress& progress,PipelineSetupTiming* timing,StreamPriority priority,const Cancel& cancel,bool reuse,bool prepare_missing,const EnginePreparation& preparation,size_t residency_budget,bool extra_models,EnginePrecision precision,EngineProfile retries):
         stream(priority),
         initial_free([&]{size_t free{},total{};check(cudaMemGetInfo(&free,&total),"mandatory_budget_before");return free;}()),extra_models_enabled(extra_models),
         workspace(stream.get()),stage_scratch(stream.get(),960*960*sizeof(gpu::Component)),
-        prefetched(data,device,cancel,extra_models && !verified::flag(L"OKUREAD_TEST_ATLAS_OFF"),extra_models && !verified::flag(L"OKUREAD_TEST_RECOGNIZER_OFF")),
-        detector(data,true,device,stream.get(),false,cancel,progress,EnginePrecision::preferred,timing?&timing->engines[0]:nullptr,prepare_missing,preparation,false,false,&workspace,nullptr,prefetched[0]),
-        recognizer(data,false,device,stream.get(),false,cancel,progress,EnginePrecision::preferred,timing?&timing->engines[1]:nullptr,prepare_missing,preparation,false,false,&workspace,&stage_scratch,prefetched[1]),
+        prefetched(data,device,cancel,extra_models && !verified::flag(L"OKUREAD_TEST_ATLAS_OFF"),extra_models && !verified::flag(L"OKUREAD_TEST_RECOGNIZER_OFF"),precision,retries),
+        detector(data,true,device,stream.get(),false,cancel,progress,precision,timing?&timing->engines[0]:nullptr,prepare_missing,preparation,false,false,&workspace,nullptr,prefetched[0]),
+        recognizer(data,false,device,stream.get(),false,cancel,progress,precision,timing?&timing->engines[1]:nullptr,prepare_missing,preparation,false,false,&workspace,&stage_scratch,prefetched[1]),
         clock(device_clocks().of(device)) {
         if(cancel())throw std::runtime_error("Model loading cancelled.");
         auto phase=std::chrono::steady_clock::now();dictionary=load_dictionary(data);
@@ -253,6 +266,11 @@ struct Pipeline::Impl {
         size_t optional_before{},optional_total{};
         check(cudaMemGetInfo(&optional_before,&optional_total),"optional_budget_before");
         size_t admitted=initial_free>optional_before?initial_free-optional_before:0;
+        struct OptionalAllocation {
+            bool old=optional_model_allocation;
+            OptionalAllocation(){optional_model_allocation=true;}
+            ~OptionalAllocation(){optional_model_allocation=old;}
+        };
         const auto optional=[&](bool tiny,std::unique_ptr<Engine>& target){
             if(cancel())throw std::runtime_error("Model loading cancelled.");
             // Sharing scratch lowers the allocation, but admitting Small at
@@ -260,8 +278,8 @@ struct Pipeline::Impl {
             const bool preserve_medium_route=!tiny && residency_budget<=640ULL*1024*1024;
             if(!extra_models_enabled || preserve_medium_route || verified::flag(tiny?L"OKUREAD_TEST_ATLAS_OFF":L"OKUREAD_TEST_RECOGNIZER_OFF")){if(preparation)preparation(tiny,PreparationPhase::ready);return;}
             try {
-                struct OptionalAllocation {bool old=optional_model_allocation;OptionalAllocation(){optional_model_allocation=true;}~OptionalAllocation(){optional_model_allocation=old;}} allocation_scope;
-                auto engine=std::make_unique<Engine>(data,tiny,device,stream.get(),false,cancel,Progress{[](const std::string&){}},EnginePrecision::preferred,nullptr,prepare_missing,[&](bool d,PreparationPhase phase){if(preparation && phase!=PreparationPhase::ready)preparation(d,phase);},tiny,!tiny,&workspace,tiny?nullptr:&stage_scratch,prefetched[tiny?2:3]);
+                OptionalAllocation allocation_scope;
+                auto engine=std::make_unique<Engine>(data,tiny,device,stream.get(),false,cancel,Progress{[](const std::string&){}},precision,nullptr,prepare_missing,[&](bool d,PreparationPhase phase){if(preparation && phase!=PreparationPhase::ready)preparation(d,phase);},tiny,!tiny,&workspace,tiny?nullptr:&stage_scratch,prefetched[tiny?2:3]);
                 if(tiny)(void)engine->bind(det_shape,true);else (void)engine->bind(rec_shape);
                 size_t free{},total{};check(cudaMemGetInfo(&free,&total),"optional_budget_after");
                 const auto charge=(optional_before>free?optional_before-free:0)+engine->replay_reservation_bytes();
@@ -274,21 +292,59 @@ struct Pipeline::Impl {
             if(preparation)preparation(tiny,PreparationPhase::ready);
         };
         optional(true,proposal);optional(false,small_recognizer);
-        (void)host_proposal_counts.reserve(2);
+        (void)host_proposal_counts.reserve(2+2*verified::ProposalLevel::max_tiles);
         for(int b=0;b<2;++b){(void)host_slot_touched[b].reserve(gpu::slot_border_capacity);(void)host_slot_requests[b].reserve(gpu::slot_border_capacity);
             (void)host_atlas_requests[b].reserve(gpu::slot_border_capacity);check(cudaEventCreateWithFlags(&packet_ready[b],cudaEventDisableTiming|cudaEventBlockingSync),"create_packet_event");}
         (void)host_proposal_regions.reserve(8192);(void)host_tall_regions.reserve(8192);
-        (void)host_route_heights.reserve(240*135); // 32-px route cells of a 7680x4320 screen; larger screens grow once.
+        (void)host_route_heights.reserve(32768+1); // Shared by route heights and the bounded edge-cell list.
         verified::Bytes dict;for(const auto& value:dictionary)verified::string(dict,value);cache.dictionary=verified::sha(dict);
         // Itemized allocated CUDA buffers plus engine-reported context/tensors.
         // This is not a device-global delta or an exclusive process measurement.
-        size_t known=detector.memory_bytes()+recognizer.memory_bytes()+(proposal?proposal->memory_bytes():0)+(small_recognizer?small_recognizer->memory_bytes():0);
+        size_t known=detector.memory_bytes()+medium_bytes()+(proposal?proposal->memory_bytes():0)+(small_recognizer?small_recognizer->memory_bytes():0);
         known+=ahead_detection.bytes()+ahead_recognition.bytes();
         known+=labels.bytes()+detector_packet.bytes()+ribbon_offsets.bytes()+crops.bytes()+privacy.bytes()+searches.bytes()+colors.bytes()+fits.bytes()+ids.bytes()+scores.bytes()+tokens.bytes()+counts.bytes();
         // Reserve optional graph metadata before verified-cache admission.
         // This is a policy charge, separate from allocated context/tensors.
-        cache.configure(known+detector.replay_reservation_bytes()+recognizer.replay_reservation_bytes()+(small_recognizer?small_recognizer->replay_reservation_bytes():0)+(proposal?proposal->replay_reservation_bytes():0),reuse);
+        cache.configure(known+replay_bytes(),reuse);
 
+        // This is an optional, prebuilt specialization. Never invoke the
+        // builder or add another setup step to a live read. Keep all four
+        // ordinary plans if the file is missing or the extra plan cannot fit.
+        if(retries==EngineProfile::compact_retry && proposal && small_recognizer) {
+            if(cancel())throw std::runtime_error("Model loading cancelled.");
+            // Charge the verified cache and reservations for the four
+            // ordinary plans first. An extra plan must not evict either.
+            check(cudaMemGetInfo(&optional_before,&optional_total),"compact_retry_before");
+            const auto start=std::chrono::steady_clock::now();
+            try {
+                OptionalAllocation allocation_scope;
+                auto engine=std::make_unique<Engine>(data,false,device,stream.get(),false,cancel,
+                    Progress{[](const std::string&){}},precision,timing?&timing->compact_retry:nullptr,
+                    false,EnginePreparation{},false,false,&workspace,&stage_scratch,prefetched[4],retries);
+                if(engine->model_plan().precision!=recognizer.model_plan().precision)
+                    throw std::runtime_error("Compact and full Medium precision do not match.");
+                const std::array<std::int64_t,4> shape{compact_retries::batch,3,48,compact_retries::input_width};
+                (void)engine->bind(shape);
+                size_t free{},total{};
+                check(cudaMemGetInfo(&free,&total),"compact_retry_admission");
+                const auto observed=initial_free>free?initial_free-free:0;
+                const auto reservation=engine->replay_reservation_bytes();
+                const auto reserved=replay_bytes()+reservation;
+                const auto charge=observed+reserved;
+                const bool fits_cache=!cache.enabled ||
+                    verified::State::fits_budget(std::max(observed,known+engine->memory_bytes())+reserved);
+                if(fits_cache && charge<=residency_budget && free>=640ULL*1024*1024) {
+                    compact_stats.setup_ns=std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now()-start).count();
+                    compact_stats.observed_bytes=optional_before>free?optional_before-free:0;
+                    compact_stats.replay_reservation_bytes=reservation;
+                    compact_medium=std::move(engine);
+                }
+            } catch(const std::exception&) {
+                stream.wait();
+            }
+            if(cancel())throw std::runtime_error("Model loading cancelled.");
+        }
 
         prefetched.files={};
         if(timing)timing->buffers_ms=elapsed_ms(phase);
@@ -363,8 +419,8 @@ struct Pipeline::Impl {
         }
     };
 
-    static void run_detection_stage(AnalyzeContext& ctx);
-    static void run_recognition_stage(AnalyzeContext& ctx);
+    static void run_detection_stage(AnalyzeContext& ctx, bool regional_reuse);
+    static void run_recognition_stage(AnalyzeContext& ctx, bool regional_reuse);
     static void run_appearance_stage(AnalyzeContext& ctx);
 };
 

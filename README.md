@@ -47,17 +47,21 @@ retain their own license terms, which are included in the installation.
 ## Requirements and current limits
 
 - 64-bit Windows and a supported NVIDIA RTX GPU with a compatible CUDA 12.9+ driver.
-- Every enabled display must currently be driven by a supported NVIDIA GPU.
-  Displays driven by an Intel or AMD integrated GPU are not yet supported.
+- Hybrid laptop support is experimental in 0.2.31. The built-in panel can
+  stay connected to Intel or AMD graphics. OkuRead asks Windows to deliver
+  the screen image to the NVIDIA GPU for recognition. This still needs a
+  live check on a laptop with both GPUs. If any enabled display fails,
+  OkuRead reports the failure and preserves the last completed snapshot.
 - Device preparation covers the RTX 2060, RTX 3050 family, RTX 4090 and RTX 5070 Ti
   architectures. Actual hardware qualification has so far been on an RTX 4090;
   this does not establish successful OCR use or performance on the other GPUs.
 
 ## Use
 
-- **Ctrl+Alt+G:** open a new snapshot, or close the current overlay.
+- **Ctrl+Alt+G** opens a new snapshot or closes the current overlay by default.
 - **Refresh:** take a whole-screen snapshot without selecting an app. With Auto
-  off this runs once; with Auto on the configured timer continues.
+  off this runs once. With Auto on, the configured timer continues. If a
+  read times out, the most recent queued Refresh can still run.
 - **Pause / Resume:** remove or restore the snapshot's visual and accessible text.
 - **Settings → Advanced → Read document:** open the snapshot as a reading
   document, or use Ctrl+Alt+T.
@@ -86,8 +90,16 @@ separate so text can be read even when it cannot be drawn precisely.
 The installer creates desktop and Start menu shortcuts. The app, notification
 area, taskbar, executables and installer use the same OkuRead icon.
 
-| Action | Shortcut |
+Use **Settings → Keyboard shortcuts** to reassign a shortcut. Choose the
+action, modifiers and key, then activate **Apply shortcut**. If another app
+has the new shortcut, OkuRead keeps the previous assignment. **Reset all
+shortcuts** restores the defaults together. Read document navigation keys
+remain fixed.
+
+| Action | Default shortcut |
 | --- | --- |
+| Toggle overlay | Ctrl+Alt+G |
+| Read document | Ctrl+Alt+T |
 | Refresh | Ctrl+Alt+Shift+R |
 | Pause / Resume | Ctrl+Alt+Shift+P |
 | Auto on / off | Ctrl+Alt+Shift+A |
@@ -130,6 +142,11 @@ cmake --preset msvc-cpu
 cmake --build .work/build/msvc-cpu
 ctest --test-dir .work/build/msvc-cpu -L '^window-free$' --output-on-failure
 ```
+
+Two independent benchmarks measure [word recognition, reading order and
+latency](tools/bench/README.md) and [how accurately replacement letters fit
+the original text](tools/bench/RERENDER.md). Both use generated images and run
+without desktop capture. They run separately from the release checks.
 
 Design notes are in [docs](docs/core-implementation.md) and the
 [decision records](docs/decisions). Installer packaging and publication are

@@ -17,7 +17,16 @@ struct ReplayStats {
     std::uint64_t captures{},replays{},plain{},releases{},refused{},peak_observed_bytes{},nodes{},binds{},shortcuts{};
     std::array<std::uint64_t,6> reasons{};
 };
-enum class EnginePrecision { preferred,diagnostic_fp32 };
+// Diagnostic graphs keep FLOAT operators, with TF32 explicitly off or allowed.
+// Neither diagnostic plan is eligible for the ordinary model fallback.
+enum class EnginePrecision { preferred,diagnostic_fp32,diagnostic_tf32 };
+enum class EngineProfile { standard, compact_retry };
+enum class PlanPrecision : std::uint8_t { absent, fallback_float, native_fp16, strict_fp32, tf32_allowed };
+struct ModelPlan {
+    std::string sha256;
+    PlanPrecision precision{PlanPrecision::absent};
+    std::uint64_t plain{}, replays{};
+};
 // Opt-in setup measurements. No model bytes or text leave the process.
 struct EngineLoadTiming {
     // Asset verification runs concurrently with runtime loading. These phase
@@ -75,12 +84,13 @@ private:
 class EngineFiles {
 public:
     // Starts verifying the pinned model and configuration files.
-    EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny=false,bool recognizer_small=false);
+    EngineFiles(const std::filesystem::path& data,bool detection,const Cancel& cancel,bool proposal_tiny=false,bool recognizer_small=false,
+                EngineProfile profile=EngineProfile::standard);
     ~EngineFiles();
     EngineFiles(const EngineFiles&)=delete;EngineFiles& operator=(const EngineFiles&)=delete;
     // Loads the TensorRT runtime on the calling thread if needed, then starts
     // verifying the cached plan for ordinary (non-preparing) inference.
-    void prefetch_plan(int device);
+    void prefetch_plan(int device,EnginePrecision precision=EnginePrecision::preferred);
 private:
     friend class Engine;
     struct State;std::unique_ptr<State> state_;
@@ -90,7 +100,8 @@ public:
     Engine(const std::filesystem::path& data,bool detection,int device,cudaStream_t stream,
         bool allow_preparation,const Cancel& cancel,const Progress& progress,EnginePrecision precision=EnginePrecision::preferred,
         EngineLoadTiming* timing=nullptr,bool prepare_missing=false,const EnginePreparation& preparation={},bool proposal_tiny=false,bool recognizer_small=false,
-        EngineWorkspace* workspace=nullptr,EngineOutputScratch* shared_output=nullptr,EngineFiles* files=nullptr);
+        EngineWorkspace* workspace=nullptr,EngineOutputScratch* shared_output=nullptr,EngineFiles* files=nullptr,
+        EngineProfile profile=EngineProfile::standard);
     ~Engine();
     Engine(const Engine&)=delete;Engine& operator=(const Engine&)=delete;
     // scratch: a preload or wake binding that analyses no screen. It never
@@ -99,6 +110,7 @@ public:
     void enqueue(cudaStream_t stream,unsigned same_shape_upcoming=0);
     [[nodiscard]] bool bf16() const noexcept;
     [[nodiscard]] const std::string& plan_digest() const noexcept;
+    [[nodiscard]] ModelPlan model_plan() const;
     // Counts shared activation and output allocations once, against their first owner.
     [[nodiscard]] size_t memory_bytes() const noexcept;
     // Upfront policy charge for optional, lazily-created graph metadata.

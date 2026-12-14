@@ -6,6 +6,7 @@
 #include "toolbar_layout.hpp"
 #include "toolbar_paint.hpp"
 #include "native_workflow.hpp"
+#include "shortcut_registration.hpp"
 #include <oleacc.h>
 #include <array>
 #include <functional>
@@ -22,6 +23,8 @@ inline constexpr unsigned interval_control_id = 1101, appearance_control_id = 11
                           startup_hint_id = 1111, advanced_hint_id = 1112, advanced_document_id = 1006, advanced_models_id = 1011,
                           shortcuts_control_id = 1113, shortcuts_note_id = 1114, shortcut_first_id = 1120,
                           document_keys_note_id = 1129, document_key_first_id = 1130,
+                          shortcut_action_id = 1140, shortcut_modifiers_id = 1141, shortcut_key_id = 1142,
+                          shortcut_apply_id = 1143, shortcut_reset_id = 1144, shortcut_status_id = 1145,
                           screenshots_control_id = 1117, screenshots_hint_id = 1118,
                           cover_control_id = 1115, cover_hint_id = 1116;
 
@@ -63,9 +66,9 @@ class SettingsFlyout
         DWORD affinity{};
         IAccPropServices *properties{};
         std::wstring notice;
-        std::wstring model_location, document_description, document_help;
-        bool document_shortcut_available{true};
+        std::wstring model_location;
         unsigned shortcuts{prototype::all_shortcuts_mask};
+        std::function<prototype::ShortcutChange(const prototype::ShortcutSet &, std::optional<unsigned>)> change_shortcuts;
         bool startup_enabled{};
         std::function<bool(bool)> startup_changed;
         bool screenshots{};
@@ -86,6 +89,13 @@ class SettingsFlyout
 
   private:
     [[nodiscard]] std::vector<HWND> shortcut_items() const;
+    [[nodiscard]] bool is_combo(HWND item) const noexcept;
+    void update_shortcut_text();
+    [[nodiscard]] std::optional<prototype::Shortcut> selected_chord() const;
+    void shortcut_edited();
+    void select_shortcut(bool show_status = true);
+    void apply_shortcut(bool reset);
+    void shortcut_status(const std::wstring &message, bool speak);
     template <std::size_t N>
     void fill(HWND combo, const std::array<prototype::UiChoice, N> &choices, std::int64_t value)
     {
@@ -120,6 +130,9 @@ class SettingsFlyout
     HWND popup_{}, heading_{}, help_{}, help_button_{}, notice_{}, quit_{}, close_{}, extra_models_{}, extra_hint_{}, startup_{}, startup_hint_{}, advanced_{}, advanced_hint_{}, document_{}, model_state_{};
     std::array<HWND, 3> groups_{};
     HWND shortcuts_{}, shortcuts_note_{}, document_keys_note_{}, screenshots_{}, screenshots_hint_{}, cover_{}, cover_hint_{};
+    HWND shortcut_apply_{}, shortcut_reset_{}, shortcut_status_{};
+    unsigned shortcut_row_{};
+    std::array<HWND, 3> shortcut_labels_{}, shortcut_combos_{};
     std::array<HWND, prototype::shortcut_count> shortcut_rows_{};
     std::array<HWND, prototype::document_keys.size()> document_key_rows_{};
     bool help_open_{}, advanced_open_{}, shortcuts_open_{};
