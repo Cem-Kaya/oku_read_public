@@ -150,11 +150,11 @@ snapshots; a normal focus change is not an exclusion-policy change.
 Routine power-status/settings notifications do not revoke a held snapshot or
 clear rendering caches.
 
-The following password-query policy is historical, superseded on 2026-11-08
-by the owner's [decision 0019](0019-visible-pixels-without-password-queries.md).
-The runtime now reads visible pixels without password queries or masks.
+The following capture policy was superseded on 2026-11-08
+by the owner's [decision 0019](0019-visible-pixels.md).
+OCR now uses the visible pixels on each enabled display.
 
-Before each monitor capture, a bounded isolated helper queried password state.
+An isolated helper checked the foreground window before each monitor capture.
 After the GPU handoff copy, and before any OCR/color/source-pixel sampling, the
 worker rechecks the original source window. If the foreground changed during
 capture, it also checks the new foreground. It applies the union of protected
@@ -163,7 +163,7 @@ Missing rectangle/identity refuses processing; an unknown/unresponsive provider
 with a valid rectangle remains masked. Checks remain sequential. The native
 worker may retain the isolated UI Automation helper between requests, but it
 does not retain target elements or decisions: each check obtains a fresh root
-and evaluates the current password condition. A request/reply identifier and
+and evaluates the current control state. A request/reply identifier and
 process identity prevent a stale reply from authorizing another target. Any
 timeout, broken pipe or invalid reply kills and reaps the helper before a
 replacement starts. No foreign names, values or text are read.

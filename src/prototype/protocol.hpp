@@ -48,8 +48,7 @@ struct Reader {
 // Numeric in-memory telemetry, requested by read.parameter bit 0. It never
 // contains source titles, OCR strings or image data and does not save a log.
 struct WorkerTiming {
-    // privacy_before/privacy_after are retained as zero-valued wire slots;
-    // the runtime no longer performs password queries (decision 0019).
+    // Keep privacy_before and privacy_after at zero for wire compatibility (decision 0019).
     enum Phase:unsigned{inventory,models,privacy_before,capture,privacy_after,ocr,frame_release,topology,encode,capture_item,capture_pool,capture_session,capture_first_frame,capture_copy,capture_close,inventory_first,inventory_second,capture_device,capture_target,phase_count};
     std::array<double,phase_count> milliseconds{};
     std::uint32_t monitors{},detector_calls{},recognizer_calls{};

@@ -1156,19 +1156,17 @@ required for this interaction and grants no Game Bar window privileges.
 
 ## 14. Security and privacy
 
-Owner update, 2026-11-08: [decision 0019](decisions/0019-visible-pixels-without-password-queries.md)
-removes automatic password queries, foreground-provider requirements and
-password/unknown-window masks from all runtime OCR. The password-mask and
-foreign-UIA designs below are historical, superseded design material. Runtime
-processing remains local; our own capture exclusion and session/Close authority
-remain in force.
+Owner update, 2026-11-08: [decision 0019](decisions/0019-visible-pixels.md)
+supersedes the foreground checks and masking design below. OCR reads the
+visible pixels on every enabled display. Local processing, exclusion of
+OkuRead windows from capture and session/Close authority remain in force.
 
 Runtime capture/OCR is local and network-free. Explicit model installation
 downloads pinned artifacts outside the live processing path. Debug persistence
 is opt-in with a visible indicator, under `%LOCALAPPDATA%\OkuRead\debug\`;
 development test evidence stays under the private Z: work-data root.
 
-The privacy policy owns user app/region exclusions and focused password masks.
+The earlier design covered app and region exclusions and focused controls.
 The following WinEvent/live-revocation design is for continuous mode. The
 one-shot prototype instead brackets each capture with bounded privacy checks,
 rechecks both original and changed foreground windows, and masks their protected
@@ -1181,8 +1179,7 @@ never on capture/scene/presenter. One outstanding call maximum; timeout does
 not terminate a foreign process or spawn unbounded replacement threads. Until
 a trustworthy rectangle/identity arrives, mask the focused foreground window
 (or suspend publication if unknown). Discard late results with obsolete focus
-authority. Password-manager/credential-process exclusions are configurable;
-do not claim reliable detection of every banking/password UI or canvas secret.
+authority. The design allowed configurable app exclusions.
 
 Apply masks before OCR dispatch/cache insertion and at the scene publication
 choke point for overlay, UIA and speech. In continuous mode a focus/exclusion change immediately

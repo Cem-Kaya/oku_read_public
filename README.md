@@ -120,9 +120,8 @@ makes no network requests and does not save captured images, recognized text or
 product logs by default. Setup downloads the model files. See the
 [privacy policy](PRIVACY.md) for details, including how to control screenshots.
 
-Recognition reads visible screen pixels without querying password fields or
-masking applications whose accessibility providers do not respond. OkuRead's
-own windows are excluded from capture before each read to avoid OCR feedback.
+OkuRead reads the text visible on every enabled display.
+It excludes its own windows from capture to avoid reading its previous output.
 OkuRead waits for Windows to compose the screen before a read only on its first
 read and when one of its own menus, Settings or reading document may have been
 visible without that exclusion.

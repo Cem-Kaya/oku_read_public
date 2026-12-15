@@ -254,8 +254,8 @@ void Broker::run() noexcept {
                 SetPropW(owner_,L"OkuRead.Latency.CaptureBarrierPassed",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(composed)));
                 require(composed,"Reading windows did not leave the capture composition.");
                 require(!cancelled(),"Read cancelled at the capture barrier.");
-                // Whole-screen reads have no app-selection or password-query
-                // prerequisite. The legacy foreground wire slot stays empty.
+                // Whole-screen reads need no app selection.
+                // The legacy foreground wire slot stays empty.
                 const auto request_start=Clock::now();auto end=request_start+request_budget_;bool preparing{};PreparationSequence preparation_sequence;
                 latency(L"OkuRead.Latency.BeforeReadUs",phase);phase=Clock::now();
                 start_worker(end,cancelled,request_budget_);

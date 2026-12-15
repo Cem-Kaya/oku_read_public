@@ -311,8 +311,7 @@ int serve(DWORD,bool generated_capture=false) {
                 copies+=frame->copy_bytes;copy_ms+=frame->copy_gpu_ms;receipt_ms+=frame->copy_receipt_ms;timestamps=timestamps && frame->copy_timestamp_valid;
                 if(cancel())break;
                 model.pipeline->verified_cache_epoch(command.token.session);
-                // Visible pixels are read without password/UIA queries or
-                // foreground-dependent masks (owner decision 0019).
+                // Analyze the captured frame independently of foreground focus (decision 0019).
                 auto result=model.pipeline->analyze(frame->view(),{},2,cancel,progress);mark(ipc::WorkerTiming::ocr);
                 timing.detector_calls+=result.detector_calls;timing.recognizer_calls+=result.recognizer_calls;
                 frame.reset();mark(ipc::WorkerTiming::frame_release);

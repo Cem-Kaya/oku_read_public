@@ -7,13 +7,11 @@ screen images, recognized text or usage data to the developer.
 
 ## What OkuRead can see
 
-A read covers every enabled display, including
-private messages and any password shown as plain text. OkuRead does not
-query password fields or reveal text behind dots.
+OkuRead reads the text visible on every enabled display.
 
-Screen readers can access the snapshot until you
-refresh or close it. Auto refresh starts off. Pause hides the text but
-keeps the snapshot. Close the overlay to clear it.
+Screen readers can access the snapshot until you refresh or close it.
+Auto refresh starts off. Pause hides the text and keeps the snapshot.
+Close the overlay to clear it.
 
 ## What stays on your PC
 
