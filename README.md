@@ -9,6 +9,8 @@ positions. Reading text remains available when replacement text is hidden.
 [Download the Windows installer](https://github.com/Cem-Kaya/oku_read_public/releases)
 or [report a problem](https://github.com/Cem-Kaya/oku_read_public/issues).
 
+[Website](https://okuread.okuflow.com/) · [Privacy](https://okuread.okuflow.com/privacy/) · [License](https://okuread.okuflow.com/license/)
+
 The WinGet package is submitted as **CemKaya.OkuRead**. Follow the
 [community submission](https://github.com/microsoft/winget-pkgs/pull/470112)
 for its review and availability in the WinGet catalog.
@@ -47,7 +49,7 @@ retain their own license terms, which are included in the installation.
 ## Requirements and current limits
 
 - 64-bit Windows and a supported NVIDIA RTX GPU with a compatible CUDA 12.9+ driver.
-- Hybrid laptop support is experimental in 0.2.31. The built-in panel can
+- Hybrid laptop support remains experimental. The built-in panel can
   stay connected to Intel or AMD graphics. OkuRead asks Windows to deliver
   the screen image to the NVIDIA GPU for recognition. This still needs a
   live check on a laptop with both GPUs. If any enabled display fails,
@@ -115,8 +117,8 @@ For a reading check, keep one snapshot unchanged for at least 60 seconds.
 
 Screen capture and OCR processing stay on the computer. The application runtime
 makes no network requests and does not save captured images, recognized text or
-product logs by default. Setup alone downloads model files. See the
-[privacy details](PRIVACY.md).
+product logs by default. Setup downloads the model files. See the
+[privacy policy](PRIVACY.md) for details, including how to control screenshots.
 
 Recognition reads visible screen pixels without querying password fields or
 masking applications whose accessibility providers do not respond. OkuRead's
@@ -158,7 +160,7 @@ described in [installer/README.md](installer/README.md) and the
 ## License
 
 OkuRead is free software under GPL-3.0-only with an additional permission for
-linking NVIDIA runtime components; see [LICENSE](LICENSE). A commercial license
+linking NVIDIA runtime components. See the [full terms](LICENSE). A commercial license
 and support are also available; see [COMMERCIAL.md](COMMERCIAL.md).
 Contributions are accepted under the [contributor license agreement](CLA.md).
 Third-party components keep their own license terms.

@@ -1,24 +1,39 @@
-# OkuRead privacy
+# OkuRead privacy policy
 
-OkuRead captures screen pixels and recognizes text locally to make that text
-available through Windows accessibility and optional visual replacement.
+Cem Kaya · 15 December 2026
 
-- Captured screen images and recognized text stay on the computer.
-- The application runtime has no network download, telemetry or upload path.
-- Captured images, recognized text and product logs are not saved by default.
-- OCR reads visible screen pixels without querying password fields or applying
-  password-field or unresponsive-application masks. Characters concealed by an
-  application's own password dots remain concealed in the captured pixels.
-- Setup uses the network to download pinned OCR models. It checks their sizes
-  and SHA-256 hashes. Missing device-specific engines are prepared locally and
-  offline on the first requested read. Setup does not capture the screen or
-  start OCR. Optional setup-time GPU preparation is available to advanced users.
-- Optional screenshot testing is an explicit diagnostic mode. It makes OkuRead's
-  own windows capturable and indicates that state visibly. It saves nothing
-  itself. Capture exclusion is re-established before a new OCR request.
-- Start with Windows is off by default. When enabled, sign-in startup stays in
-  the tray with models on disk until the user starts a read.
+OkuRead reads your screen on your PC. The app runs offline and sends no
+screen images, recognized text or usage data to the developer.
 
-Application preferences, installed models and locally prepared engines are
-stored in the current user's application-data folders. Do not include private
-screen content in a public issue unless you intend to share it.
+## What OkuRead can see
+
+A read covers every enabled display, including
+private messages and any password shown as plain text. OkuRead does not
+query password fields or reveal text behind dots.
+
+Screen readers can access the snapshot until you
+refresh or close it. Auto refresh starts off. Pause hides the text but
+keeps the snapshot. Close the overlay to clear it.
+
+## What stays on your PC
+
+By default, OkuRead saves no screen images, recognized text or app logs.
+Settings, models and GPU files stay in your Windows user profile. Optional
+sign-in startup opens the tray app without reading the screen.
+
+In **Settings → Advanced**, **Include OkuRead text in screenshots** lets
+other apps capture the text in screenshots, recordings or screen shares.
+It resets when you quit. The separate screenshot testing mode shows an
+indicator. Neither option saves a picture. OkuRead excludes its own windows
+before each read.
+
+## When setup goes online
+
+Setup contacts Hugging Face for OCR models and checks their sizes and
+SHA-256 hashes. The download service receives your IP address and the
+requested file names. Setup does not capture your screen. GPU preparation
+runs locally, usually on the first read.
+
+[Read the policy online](https://okuread.okuflow.com/privacy/) or email
+[info@okuflow.com](mailto:info@okuflow.com). Keep private screen content
+out of public issues.

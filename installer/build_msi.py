@@ -117,7 +117,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.31")
+    p.add_argument("--version", default="0.2.32")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v2.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
@@ -169,7 +169,12 @@ def main():
     copy(a.model_license, "licenses/Medium-model-LICENSE.txt", pins.get("models/MODEL_LICENSES.txt"))
     copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
     notice = payload / "licenses/NOTICE.txt"
-    notice.write_text("OkuRead prototype\nLocal whole-screen OCR using PaddleOCR PP-OCRv6 Medium with optional Tiny/Small accelerators.\n"
+    product_links = ("Privacy: https://okuread.okuflow.com/privacy/\n"
+                     "License: https://okuread.okuflow.com/license/\n")
+    notice.write_text("OkuRead\n"
+                      "GPL-3.0-only with an NVIDIA linking exception or a separate commercial license.\n"
+                      f"{product_links}\n"
+                      "Local whole-screen OCR using PaddleOCR PP-OCRv6 Medium with optional Tiny/Small accelerators.\n"
                       "NVIDIA TensorRT and CUDA are distributed under the included NVIDIA agreements, not the OkuFlow or model license.\n"
                       "Microsoft Visual C++ runtime terms are included separately.\n"
                       "Setup downloads pinned models; first read prepares device-specific engines offline.\n"
@@ -179,8 +184,9 @@ def main():
     vendor = "".join(parser.text)
     if "license grant" not in vendor.lower() or "TensorRT SUPPLEMENT" not in vendor:
         raise ValueError("TensorRT license article is incomplete.")
-    terms = ("OkuRead prototype setup\n\nThis per-user installer downloads the Medium models and optional Tiny detector / Small recognizer. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
+    terms = ("OkuRead setup\n\nThis per-user installer downloads the Medium models and optional Tiny detector / Small recognizer. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
              "Internet is needed during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
+             f"{product_links}\n"
              "Included NVIDIA components are subject to the following NVIDIA agreement and the CUDA terms installed in licenses. "
              "Other included component notices are installed in licenses.\n\n" + vendor)
     license_rtf = out / "SetupLicense.rtf"

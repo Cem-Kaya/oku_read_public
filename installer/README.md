@@ -1,5 +1,10 @@
 # OkuRead direct MSI
 
+The setup terms and installed `licenses/NOTICE.txt` link to the
+[privacy policy](https://okuread.okuflow.com/privacy/) and
+[license](https://okuread.okuflow.com/license/). Keep both URLs accessible
+without signing in or running JavaScript.
+
 Build `msvc-prototype` in a Release build directory under `.work\build\` (or
 `OKUREAD_WORK_DIR\build\`) with `OKUREAD_INSTALLED_LAYOUT=ON` and
 `OKUREAD_BUILD_INSTALLER=ON`. Build `--target oku_read_shipping` (the five
