@@ -8,6 +8,9 @@
     <Media Id="3" Cabinet="trt_ptx.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
     <Media Id="4" Cabinet="trt_sm89.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
     <Media Id="5" Cabinet="cuda_nvrtc.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="6" Cabinet="trt_sm75.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="7" Cabinet="trt_sm86.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
+    <Media Id="8" Cabinet="trt_sm120.cab" EmbedCab="yes" CompressionLevel="$(var.CompressionLevel)" />
     <Launch Condition="Installed OR VersionNT64" Message="OkuRead requires 64-bit Windows and a supported NVIDIA RTX GPU." />
     <!-- Keep Restart Manager disabled: setup closes only verified current-user
          processes inside INSTALLFOLDER, without OS-wide restart participation.

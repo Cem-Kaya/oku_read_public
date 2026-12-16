@@ -54,9 +54,9 @@ retain their own license terms, which are included in the installation.
   the screen image to the NVIDIA GPU for recognition. This still needs a
   live check on a laptop with both GPUs. If any enabled display fails,
   OkuRead reports the failure and preserves the last completed snapshot.
-- Device preparation covers the RTX 2060, RTX 3050 family, RTX 4090 and RTX 5070 Ti
-  architectures. Actual hardware qualification has so far been on an RTX 4090;
-  this does not establish successful OCR use or performance on the other GPUs.
+- Starting with 0.2.33, the installer includes the native TensorRT files
+  for RTX 20, 30, 40 and 50 series GPUs, including the RTX 5070 Ti.
+  Hardware testing so far covers the RTX 4090.
 
 ## Use
 

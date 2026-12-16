@@ -45,11 +45,20 @@ startup or diagnostic flags. Uninstall removes these shortcuts; it does not
 remove the desktop folder or other desktop files.
 
 Plans belong to their GPU, runtime, driver, model, precision and profile recipe.
-No developer-machine plan is bundled. The CUDA build includes SM75/86/89/120:
-RTX 2060, RTX 3050 (including laptop/low-memory variants), RTX 4090 and RTX
-5070 Ti are intended targets, subject to actual driver and free-memory checks.
-RTX 2060 uses the existing FP32 fallback rather than BF16. This is source-level
-coverage, not hardware qualification on those other cards.
+No developer-machine plan is bundled. The Windows x64 installer targets RTX
+desktop, laptop and workstation GPUs. Each native CUDA target (SM75, SM86,
+SM89 and SM120) needs its own TensorRT 11.4 builder DLL in `runtime` for
+offline first-read preparation. Loading the PTX resource alone can succeed
+even when builder creation fails. A missing native file now leads to the
+repair instruction. SM75 uses FP32. Driver and free-memory checks still apply.
+
+Keep the release preset, `packaged_gpu`, builder cabinets and MSI validation
+in sync. Run `tools/setup_local.py` to generate the expanded
+`local-assets-v3.json` when using the pinned SDK archive. The older inventory
+only covered SM89 and PTX. Verify each new package with `verify_msi.ps1`.
+Test first-read preparation with an empty plan cache and no SDK on PATH,
+then reload the plans in a fresh process. Record actual hardware coverage
+separately from the set of packaged architectures.
 
 GPU setup and the worker select an NVIDIA device independently
 of which GPU drives each monitor. A laptop panel can stay connected to Intel

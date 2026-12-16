@@ -42,6 +42,12 @@ def main() -> None:
     if digest(archive) != pins["tensorrt"]["sha256"]:
         raise RuntimeError("Pinned TensorRT archive digest mismatch.")
     sdk = args.tensorrt_root
+    presets = json.loads((ROOT / "CMakePresets.json").read_text())["configurePresets"]
+    release = next(p for p in presets if p["name"] == "msvc-cuda-release")
+    targets = release["cacheVariables"]["CMAKE_CUDA_ARCHITECTURES"].split(";")
+    builders = {f"nvinfer_builder_resource_sm{target.removesuffix('-real')}_11.dll"
+                for target in targets if not target.endswith("-virtual")}
+    builders.add("nvinfer_builder_resource_ptx_11.dll")
     manifest = {"schema": 1, "tensorrt_archive_sha256": pins["tensorrt"]["sha256"], "files": {}}
     with zipfile.ZipFile(archive) as bundle:
         for entry in bundle.infolist():
@@ -53,19 +59,18 @@ def main() -> None:
             relative = pathlib.PurePosixPath(*parts[1:])
             if ".." in relative.parts or relative.is_absolute():
                 raise RuntimeError("Unsafe SDK archive path.")
-            # Keep headers/libs and the runtime, plus this machine's preparation
-            # resources and PTX fallback. Other GPU builders are installed later
-            # only if that hardware is separately qualified.
-            builder = relative.name.startswith("nvinfer_builder_resource_")
-            wanted_builder = relative.name in ("nvinfer_builder_resource_sm89_11.dll", "nvinfer_builder_resource_ptx_11.dll")
+            # Stage every shipping GPU's builder even on a single-GPU host.
             if relative.parts[0] not in ("include", "lib", "bin") and not any(word in relative.name.lower() for word in ("license", "notice", "sla")):
                 continue
-            if builder and not wanted_builder:
+            if relative.name.startswith("nvinfer_builder_resource_") and relative.name not in builders:
                 continue
             payload = bundle.read(entry)
             target = sdk / pathlib.Path(*relative.parts)
             store(target, payload)
             manifest["files"][str(relative)] = hashlib.sha256(payload).hexdigest()
+    missing = sorted(name for name in builders if "bin/" + name not in manifest["files"])
+    if missing:
+        raise RuntimeError(f"TensorRT archive lacks required builders: {missing}")
     for pin in pins["models"]:
         if pin["tier"] != "medium":
             continue
@@ -114,7 +119,8 @@ def main() -> None:
     store(DATA / "models/rec/medium/dictionary.bin",payload)
     dictionary_digest=hashlib.sha256(payload).hexdigest()
     manifest["files"]["models/rec/medium/dictionary.bin"]=dictionary_digest
-    store(DATA / "sdks" / "local-assets-v2.json", (json.dumps(manifest, indent=2) + "\n").encode())
+    # The v2 inventory only pinned a single native builder. Preserve it.
+    store(DATA / "sdks" / "local-assets-v3.json", (json.dumps(manifest, indent=2) + "\n").encode())
     print(json.dumps({"event": "local_assets_prepared", "files": len(manifest["files"]),
                       "models": "medium detector + medium recognizer", "network_used": False,
                       "dictionary_entries": len(dictionary), "dictionary_sha256": dictionary_digest}))

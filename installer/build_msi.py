@@ -25,8 +25,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
 PROGRAMS = ("oku_read.exe", "oku_read_worker.exe", "oku_read_document.exe",
             "oku_read_snapshot_decoder.exe", "oku_read_setup_gpu.exe")
-TRT = ("nvinfer_11.dll", "nvonnxparser_11.dll", "nvinfer_builder_resource_ptx_11.dll",
-       "nvinfer_builder_resource_sm89_11.dll")
+# One cabinet per large builder resource, matching Package.wxs. PTX is
+# supplemental. First-read preparation needs the native DLL for each SM.
+BUILDER_DISKS = {"ptx": "3", "sm89": "4", "sm75": "6", "sm86": "7", "sm120": "8"}
+BUILDER_FILES = {f"nvinfer_builder_resource_{target}_11.dll": disk for target, disk in BUILDER_DISKS.items()}
+TRT = ("nvinfer_11.dll", "nvonnxparser_11.dll", *BUILDER_FILES)
 CRT = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
 
@@ -117,8 +120,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.32")
-    p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v2.json pin file")
+    p.add_argument("--version", default="0.2.33")
+    p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v3.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
     a = p.parse_args()
@@ -127,6 +130,11 @@ def main():
     cache = (a.build / "CMakeCache.txt").read_text()
     if "OKUREAD_INSTALLED_LAYOUT:BOOL=ON" not in cache or "OKUREAD_BUILD_INSTALLER:BOOL=ON" not in cache:
         raise ValueError("Package only a build explicitly configured for installed layout and installer helpers.")
+    architectures = re.search(r"^CMAKE_CUDA_ARCHITECTURES:[^=]+=(.+)$", cache, re.MULTILINE)
+    targets = architectures[1].split(";") if architectures else []
+    native = {"sm" + target.removesuffix("-real") for target in targets if not target.endswith("-virtual")}
+    if native != BUILDER_DISKS.keys() - {"ptx"}:
+        raise ValueError("Shipping CUDA architectures must match the native TensorRT builders. Use msvc-prototype.")
     out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
     payload = out / "payload"; payload.mkdir()
     identities = []
@@ -146,12 +154,17 @@ def main():
     for name in CRT: copy(a.crt / name, name)
     pins_path = a.pins
     if pins_path is None:
-        for candidate in (a.sdk.parent / "local-assets-v2.json", STORAGE / "local-assets-v2.json"):
+        for candidate in (STORAGE / "sdks/local-assets-v3.json", a.sdk.parent / "local-assets-v3.json",
+                          STORAGE / "local-assets-v3.json", a.sdk.parent / "local-assets-v2.json", STORAGE / "local-assets-v2.json"):
             if candidate.is_file():
                 pins_path = candidate
                 break
     pins = json.loads(pins_path.read_text())["files"] if pins_path else {}
-    for name in TRT: copy(a.sdk / "bin" / name, "runtime/" + name, pins.get("bin/" + name))
+    for name in TRT:
+        expected = pins.get("bin/" + name)
+        if pins_path and not expected:
+            raise ValueError(f"TensorRT pin missing for {name}. Regenerate the SDK manifest.")
+        copy(a.sdk / "bin" / name, "runtime/" + name, expected)
     cuda_bin = a.cuda / "bin" / "x64"
     if not cuda_bin.is_dir():
         cuda_bin = a.cuda / "bin"
@@ -203,12 +216,8 @@ def main():
     def disk_id_for(relative):
         if relative == "runtime/nvinfer_11.dll":
             return "2"
-        if relative == "runtime/nvinfer_builder_resource_ptx_11.dll":
-            return "3"
-        if relative == "runtime/nvinfer_builder_resource_sm89_11.dll":
-            return "4"
         if relative.startswith("runtime/"):
-            return "5"
+            return BUILDER_FILES.get(relative.removeprefix("runtime/"), "5")
         return "1"
 
     runtime_hasher = hashlib.sha256()

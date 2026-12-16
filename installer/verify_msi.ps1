@@ -36,7 +36,25 @@ Check (-not @($admin | Where-Object {$_[0] -in 'InstallModels','RemoveModels','S
 $files=@(Read-Rows 'SELECT `FileName`,`FileSize` FROM `File`' 2)
 Check (-not @($files | Where-Object {$_[0] -match '\.(onnx|plan|png|bmp|jpg)$'}).Count) 'MSI bundles weights, plans or images'
 Check (@($files | Where-Object {$_[0] -match 'oku_read_setup_gpu\.exe$'}).Count -eq 1) 'GPU preparation helper missing'
-Check (@($files | Where-Object {$_[0] -match 'nvinfer_builder_resource_ptx_11\.dll$'}).Count -eq 1) 'Portable builder resource missing'
+# Inspect the final database independently of staging. A builder must be
+# installed under runtime by the default feature even on a different GPU.
+$runtime=@(Read-Rows 'SELECT `Directory`,`Directory_Parent`,`DefaultDir` FROM `Directory`' 3 | Where-Object {
+    $_[1] -eq 'INSTALLFOLDER' -and $_[2] -match '(^|\|)runtime$'
+})
+Check ($runtime.Count -eq 1) 'Runtime directory missing'
+$payloadComponents=@(Read-Rows 'SELECT `Feature_`,`Component_` FROM `FeatureComponents`' 2 | Where-Object {
+    $_[0] -eq 'OkuReadProduct'
+} | ForEach-Object { $_[1] })
+$runtimeComponents=@(Read-Rows 'SELECT `Component`,`Directory_` FROM `Component`' 2 | Where-Object {
+    $_[1] -eq $runtime[0][0] -and $_[0] -in $payloadComponents
+} | ForEach-Object { $_[0] })
+$runtimeFiles=@(Read-Rows 'SELECT `FileName`,`FileSize`,`Component_` FROM `File`' 3 | Where-Object {
+    $_[2] -in $runtimeComponents -and [long]$_[1] -gt 0
+} | ForEach-Object { ($_[0] -split '\|')[-1] })
+foreach($target in 'ptx','sm75','sm86','sm89','sm120'){
+    $builder="nvinfer_builder_resource_${target}_11.dll"
+    Check (@($runtimeFiles | Where-Object { $_ -eq $builder }).Count -eq 1) ("Missing or duplicate TensorRT builder in runtime: "+$builder)
+}
 Check (@($files | Where-Object {$_[0] -match 'dictionary\.bin$'}).Count -eq 1) 'Pinned dictionary missing'
 # Windows Installer keeps an installed file whose version is equal or newer, so
 # a stale numeric VERSIONINFO silently leaves old binaries after an upgrade.

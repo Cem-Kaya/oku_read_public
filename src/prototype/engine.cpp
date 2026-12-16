@@ -140,7 +140,8 @@ private:std::mutex mutex_;std::string error_;
 struct Libraries {
     using Factory=void*(*)(void*,int);
     using ParserFactory=void*(*)(void*,void*,int);
-    HMODULE infer{},parser{},builder_resource{};
+    HMODULE infer{},parser{};
+    std::map<int,HMODULE> builder_resources;
     Factory runtime{},builder{};ParserFactory parse{};
     std::string version,inference_digest;
     double verification_ms{}, loading_ms{};
@@ -174,16 +175,24 @@ struct Libraries {
         loading_ms=elapsed_ms(phase);
     }
     void prepare_builder(int device) {
-        if(builder && parse)return;
-        parser=LoadLibraryExW((bin/"nvonnxparser_11.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        // Called under build_mutex. The parser and factory are shared, but
+        // every GPU architecture needs its own native TensorRT builder.
         cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"builder_device");
-        auto resource=bin/std::format("nvinfer_builder_resource_sm{}_11.dll",properties.major*10+properties.minor);
-        if(!std::filesystem::is_regular_file(resource))resource=bin/"nvinfer_builder_resource_ptx_11.dll";
-        builder_resource=LoadLibraryExW(resource.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
-        if(!parser || !builder_resource)throw std::runtime_error(worker_message::preparation_unavailable);
+        const int sm=properties.major*10+properties.minor;
+        if(!builder_resources.contains(sm)) {
+            // TensorRT 11.4 can load its PTX DLL alone and still fail to
+            // create a builder. Report a missing native file as repairable.
+            const auto resource=bin/std::format("nvinfer_builder_resource_sm{}_11.dll",sm);
+            const auto module=LoadLibraryExW(resource.c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+            if(!module)throw std::runtime_error(worker_message::preparation_unavailable);
+            builder_resources.emplace(sm,module);
+        }
+        if(builder && parse)return;
+        if(!parser)parser=LoadLibraryExW((bin/"nvonnxparser_11.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if(!parser)throw std::runtime_error(worker_message::preparation_unavailable);
         builder=reinterpret_cast<Factory>(GetProcAddress(infer,"createInferBuilder_INTERNAL"));
         parse=reinterpret_cast<ParserFactory>(GetProcAddress(parser,"createNvOnnxParser_INTERNAL"));
-        if(!builder || !parse)throw std::runtime_error("TensorRT model-preparation factories are unavailable.");
+        if(!builder || !parse)throw std::runtime_error(worker_message::preparation_unavailable);
     }
     // Keep exact vendor modules and private search cookies loaded until process
     // exit, including any vendor-owned worker/tactic resources.
