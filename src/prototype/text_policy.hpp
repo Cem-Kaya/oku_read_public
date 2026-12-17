@@ -2,6 +2,7 @@
 // See third_party/okuflow/excerpts/provenance.json and LICENSE.
 #pragma once
 #include <QString>
+#include "printed_alternatives.hpp"
 namespace okuread::prototype {
 inline bool high_risk_token(const QString& text)
 {
@@ -36,7 +37,11 @@ inline bool high_risk_token(const QString& text)
             continue;
         }
         // A bare vertical stroke remains ambiguous with I/l/1 in notation.
-        if (ch == QChar('|')) return true;
+        if (ch == QChar('|')) {
+            if (!printed_alternation(static_cast<std::size_t>(token.size()), static_cast<std::size_t>(i),
+                    [&](auto k) { return token[static_cast<qsizetype>(k)].unicode(); })) return true;
+            continue;
+        }
         // A recognized mathematical glyph is not a layout reconstruction.
         // Keep its literal character; source geometry, font support and pixel
         // proof still decide whether it can be shown. In particular, Unicode

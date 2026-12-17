@@ -402,6 +402,45 @@ def small_desktops(*, renderer=False):
                    ink_mask=mask, ink_regions=tuple(regions))
 
 
+def long_words():
+    """One unbroken target per image, plus ordinary spaced prose as a control."""
+    payload = '{"layout":{"spacing":8},"style":"paper.dark","requestId":"sample","mode":"read"}'
+    url = 'https://archive.example.org/guide/documents/reading-options.html?mode=compact&region=GB'
+    for group, text, target in (
+        ('json', payload, payload),
+        ('url', url, url),
+        ('mixed', 'Details ' + payload + ' Close', payload),
+        ('prose', 'Open the reading panel to see your saved documents and choose a new font.', ''),
+    ):
+        for px in (12, 16, 20, 30):
+            paper, ink = ('#2c2c2c', '#dedede') if px in (12, 30) else ('#f8f8f8', '#202020')
+            width = math.ceil(font(px).getlength(text)) + 4 * px
+            row = Row(2 * px, 2 * px, px, text, ink, paper)
+            case = labelled(f'{group}_{px}px', group, Image.new('RGB', (width, 5 * px), paper), [row])
+            yield replace(case, long_word=target)
+
+    for group, target in (
+        ('path', r'C:\Projects\Reader\Resources\Localization\English\Documents\Templates\ReportPreview.xaml'),
+        ('identifier', 'archive::documents::preview::layout::PageRenderer::calculateVisibleParagraphBounds'),
+        ('repeated_json', '[{"page":11,"range":[120,125]},{"page":12,"range":[125,130]},'
+                          '{"page":13,"range":[130,135]},{"page":14,"range":[135,140]}]'),
+        ('dialog', '{"options":{"columns":3},"command":"preview.open","requestId":"item-27"}'),
+    ):
+        for px in (11, 14, 22):
+            paper, ink = ('#2c2c2c', '#dedede') if px != 14 else ('#fafafa', '#202020')
+            width = math.ceil(font(px).getlength(target)) + 4 * px
+            dialog = group == 'dialog'
+            image = Image.new('RGB', (width, (11 if dialog else 5) * px), paper)
+            rows = [Row(2 * px, (5 if dialog else 2) * px, px, target, ink, paper)]
+            if dialog:
+                # A visible heading and footer can hide a lost middle line in page-level scores.
+                ImageDraw.Draw(image).rounded_rectangle((px, 4 * px, width - px, 7 * px),
+                                                        radius=px // 3, outline='#808080')
+                rows.insert(0, Row(2 * px, px, px + 3, 'Review changes', ink, paper, True))
+                rows.append(Row(2 * px, 8 * px, px + 2, 'Apply or cancel', ink, paper))
+            yield replace(labelled(f'{group}_{px}px', group, image, rows), long_word=target)
+
+
 def recognition_scenes():
     """Many short independent labels, longer phrases and tiny resampled type."""
     # The calendars have the same six-month structure at four scales. Keep the
@@ -818,6 +857,54 @@ def refreshes(scenario='refresh'):
         yield Case(name, 'refresh', image, '\n'.join(r.text for r in rows), tuple(rows))
 
 
+def angle_labels(*, short=False, inverted=False):
+    """Hold type and placement constant while varying the reading direction."""
+    for px, text in ((20, 'Net revenue'), (14, 'December'), (25, 'Sales by region')):
+        if short and px != 25:
+            continue
+        mask = Image.new('L', (320, 320))
+        ImageDraw.Draw(mask).text((160, 160), text, fill=255, font=font(px), anchor='mm')
+        angles = (45, -45, 90, -90) if short else (0, 20, -20, 35, -35, 45, -45, 55, -55,
+                                                   70, -70, 80, -80, 87, -87, 90, -90)
+        if inverted:
+            angles = (95, -95, 110, -110, 135, -135, 160, -160, 180)
+        for angle in angles:
+            ink = mask.rotate(angle, resample=Image.Resampling.BICUBIC)
+            image = Image.new('RGB', ink.size, '#fafafa')
+            image.paste('#222222', (0, 0, *ink.size), ink)
+            group = 'inverted' if inverted else 'angle_labels'
+            yield Case(f'axis_{px}_{angle}', group, image, text, ink_mask=ink)
+
+
+def typography():
+    from accuracy_diagrams import column_controls, stacks
+    from accuracy_typography import contrast_cases, spaced_labels, spaced_signs
+    from accuracy_headers import rotated_headers
+
+    yield from stacks()
+    yield from spaced_labels()
+    yield from contrast_cases()
+    yield from rotated_headers()
+    yield from column_controls()
+    yield from spaced_signs()
+
+
+STRESS_SUITES = ('stress', 'stress-1', 'stress-2', 'stress-3', 'stress-4', 'stress-5')
+
+
+def stress(name):
+    """Keep each round independently runnable, including the last evaluation set."""
+    import accuracy_games
+    import accuracy_office
+    import accuracy_plots
+
+    for index, subset in enumerate(STRESS_SUITES[1:], 1):
+        if name in ('stress', subset):
+            for module in (accuracy_office, accuracy_plots, accuracy_games):
+                for case in getattr(module, f'round{index}')():
+                    yield replace(case, literal_labels=True)
+
+
 def suite(name, *, renderer=False):
     if name == 'screens':
         yield from screens()
@@ -829,6 +916,28 @@ def suite(name, *, renderer=False):
         yield from number_tables()
     elif name == 'density':
         yield from density_scenes()
+    elif name == 'long-words':
+        yield from long_words()
+    elif name == 'separators':
+        from accuracy_typography import separate_words
+        yield from separate_words()
+    elif name == 'typography':
+        yield from typography()
+    elif name == 'inverted':
+        yield from angle_labels(inverted=True)
+    elif name in STRESS_SUITES:
+        yield from stress(name)
+    elif name in ('charts', 'challenges', 'challenges-83'):
+        from accuracy_charts import cases as charts
+        yield from charts()
+        if name != 'charts':
+            from accuracy_diagrams import cases as diagrams
+            from accuracy_interfaces import cases as interfaces
+            yield from diagrams()
+            yield from interfaces()
+            yield from angle_labels()
+            if name == 'challenges':
+                yield from typography()
     elif name == 'recognition' and not renderer:
         yield from recognition_scenes()
     elif name == 'list-order' and not renderer:
@@ -845,11 +954,15 @@ def suite(name, *, renderer=False):
         yield from refreshes(name)
     elif name == 'core':
         yield from scenes() if renderer else generated()
-    elif name == 'expanded':
+    elif name in ('expanded', 'expanded-220', 'expanded-192'):
         yield from scenes()
         yield from small_text()
         yield from panels()
         yield from transformed()
         yield from negatives()
+        if name != 'expanded-192':
+            yield from long_words()
+        if name == 'expanded':
+            yield from angle_labels(short=True)
     else:
         raise ValueError('Unknown suite')

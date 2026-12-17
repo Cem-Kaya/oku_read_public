@@ -120,7 +120,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.33")
+    p.add_argument("--version", default="0.2.34")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v3.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")

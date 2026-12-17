@@ -128,7 +128,9 @@ void collect(std::vector<Candidate>& output,Index& index,Candidate candidate,boo
         const bool closed_gap=join_seam_pieces &&
             ((previous.edge && !candidate.edge && closed_tile_gap(previous.quad,previous.tile_ends,candidate.quad)) ||
              (candidate.edge && !previous.edge && closed_tile_gap(candidate.quad,candidate.tile_ends,previous.quad)));
-        if(compatible_detection_frames(previous.quad,previous.edge,candidate.quad,candidate.edge,!closed_gap)) {
+        const bool opposite_cuts=((previous.cut&seam_cut_top) && (candidate.cut&seam_cut_bottom)) ||
+                                 ((previous.cut&seam_cut_bottom) && (candidate.cut&seam_cut_top));
+        if(compatible_detection_frames(previous.quad,previous.edge,candidate.quad,candidate.edge,!closed_gap,opposite_cuts)) {
             if(complete_detection_covers_fragment(candidate.quad,candidate.edge,previous.quad,previous.edge)) {
                 previous.quad=candidate.quad;previous.edge=false;previous.reframed=candidate.reframed;previous.clipped=false;previous.cut=0;
             }else if(!complete_detection_covers_fragment(previous.quad,previous.edge,candidate.quad,candidate.edge)) {
@@ -337,7 +339,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     for(const auto& mask:masks)if(mask.x<0 || mask.y<0 || mask.width<1 || mask.height<1 || mask.x>image.width-mask.width || mask.y>image.height-mask.height)
         throw std::invalid_argument("Privacy mask is outside the source.");
 
-    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v11:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam-label-retries-normalized-native-detail-square-labels-spacing");
+    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v15:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam-label-retries-normalized-native-detail-square-labels-spacing-split-lines-vertical-stack-inverted-columns");
     verified::u64(authority,opts.seam_windows_enabled);verified::u64(authority,opts.pack_seam_windows);
     verified::u64(authority,blank_veto_min_width);
     verified::append(authority,&blank_veto_threshold,sizeof(blank_veto_threshold));

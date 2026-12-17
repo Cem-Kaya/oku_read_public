@@ -241,6 +241,264 @@ inline std::span<const size_t> medium_tail(const RecognizerCall& call,std::span<
 }
 
 inline int packed_crop_width(int valid_width) noexcept { return std::clamp(valid_width,1,gpu::pack_width); }
+
+// Reverse the reading direction of the same footprint, retaining the
+// corner winding. Split windows cannot be reversed independently.
+inline std::optional<gpu::Quad> reversed_crop(const gpu::Quad& q) noexcept {
+    if(q.internalEdges || q.ribbon.unsupported ||
+       !(recognition_height(q)>=2 && recognition_width(q)>=1.6F*recognition_height(q)))return {};
+    auto other=q;
+    for(int i=0;i<4;++i)std::swap(other.xy[i],other.xy[i+4]);
+    if(q.ribbon.valid) {
+        // Reverse both parameters so the rotated crop samples exactly
+        // At(1-u,1-v). Keep increasing limits for the regional cache proof.
+        const auto& r=q.ribbon;
+        auto& s=other.ribbon;
+        s.ox=r.ox+r.ux;s.oy=r.oy+r.uy;
+        s.ux=-r.ux;s.uy=-r.uy;s.vx=-r.vx;s.vy=-r.vy;
+        s.a=-(r.a+r.b+r.c);s.b=r.b+2*r.c;s.c=-r.c;
+        s.h0=r.h0+r.h1;s.h1=-r.h1;
+        s.start=1-r.end;s.end=1-r.start;
+    }
+    return other;
+}
+
+// A near-vertical component's principal axis has no reliable sign.
+inline std::optional<gpu::Quad> opposite_vertical(const gpu::Quad& q) noexcept {
+    if(std::abs(q.xy[3]-q.xy[1])<8*std::abs(q.xy[2]-q.xy[0]))return {};
+    return reversed_crop(q);
+}
+
+// Upside-down type can produce two confident fragments at opposite
+// ends of a line. A large unexplained gap also warrants another look.
+inline bool try_inverted(const gpu::Quad& q,std::span<const Word> words,bool upright_page) {
+    if(q.internalEdges || q.ribbon.unsupported || q.validWidth<104 ||
+       std::abs(q.xy[3]-q.xy[1])>=8*std::abs(q.xy[2]-q.xy[0]))return false;
+    const bool tilted=std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]);
+    if(!tilted && upright_page)return false;
+    if(words.empty())return recognition_height(q)>=10;
+    double confidence{};
+    const Word* previous=nullptr;
+    for(const auto& w:words) {
+        if(previous && std::hypot(w.quad[0]-previous->quad[2],w.quad[1]-previous->quad[3])>
+           recognition_height(q))return true;
+        confidence+=w.needs_verification?0:w.confidence;
+        previous=&w;
+    }
+    return confidence<.97*words.size();
+}
+
+inline bool prefer_opposite_vertical(std::span<const Word> first,std::span<const Word> other) {
+    const auto quality=[](std::span<const Word> words) {
+        double total{};size_t letters{};
+        for(const auto& word:words) {
+            if(word.needs_verification || !(word.confidence>=.8F))continue;
+            for(const unsigned char c:word.text)if((c&0xc0)!=0x80) {
+                total+=word.confidence;
+                ++letters;
+            }
+        }
+        return std::pair{letters,letters?total/letters:0.0};
+    };
+    const auto [n,a]=quality(first);
+    const auto [m,b]=quality(other);
+    // A short high-confidence fragment must not displace a complete line.
+    // Prefer the original on ties, and never combine opposite directions.
+    return m>=2 && b>=.94 && m>=n && (b>a+.03 || (m>n && b>=a));
+}
+
+inline bool prefer_inverted(std::span<const Word> first,std::span<const Word> other) {
+    // A rotationally symmetric line can reproduce every word backwards.
+    // More confidence in the same words is no reason to reorder them.
+    if(first.size()==other.size() && std::equal(first.begin(),first.end(),other.rbegin(),
+       [](const Word& a,const Word& b){return a.text==b.text && !a.needs_verification;}))return false;
+    size_t letters{};
+    for(const auto& w:other) {
+        if(w.needs_verification || !(w.confidence>=.90F))return false;
+        for(const auto c:w.text)letters+=(c>='A' && c<='Z') || (c>='a' && c<='z');
+    }
+    return letters>=4 && prefer_opposite_vertical(first,other);
+}
+
+// Test a small number of plausible pitches for a column of upright letters.
+// Only the sampling copy is straightened. No resampled pixels leave the GPU.
+inline std::optional<gpu::Quad> stack_frame(gpu::Quad q) {
+    if(q.internalEdges || q.ribbon.unsupported)return {};
+    if(q.ribbon.valid && q.ribbon.Error(0,1)>.12*recognition_height(q))return {};
+    q.ribbon={};
+    const auto h=recognition_height(q),w=recognition_width(q);
+    if(!(h>=12 && w>=2.5F*h && w<=10.F*h) ||
+       std::abs(q.xy[3]-q.xy[1])<12*std::abs(q.xy[2]-q.xy[0]))return {};
+    if(q.xy[3]<q.xy[1])for(int j=0;j<4;++j)std::swap(q.xy[j],q.xy[j+4]);
+    return q;
+}
+
+inline bool capital_letters(std::string_view value) {
+    return !value.empty() && std::all_of(value.begin(),value.end(),[](char c){return c>='A' && c<='Z';});
+}
+
+// Some independent reads of a column use full-width Latin letters. A
+// literal match can disambiguate cell counts, never supply missing text.
+inline std::string stack_hint(std::span<const Word> original) {
+    std::string letters;
+    for(const auto& word:original) {
+        if(!(word.confidence>=.75F))return {};
+        std::string_view text=word.text;
+        while(!text.empty()) {
+            if(letters.size()==10)return {};
+            if(text.front()>='A' && text.front()<='Z') {
+                letters+=text.front();
+                text.remove_prefix(1);
+            } else if(text.size()>=3 && text.starts_with("\xef\xbc")) {
+                const auto trail=static_cast<unsigned char>(text[2]);
+                if(trail<0xa1 || trail>0xba)return {};
+                letters+=static_cast<char>('A'+trail-0xa1);
+                text.remove_prefix(3);
+            } else return {};
+        }
+    }
+    return letters;
+}
+
+inline std::optional<Word> stack_reading(const gpu::Quad& q,std::span<const Word> words) {
+    const auto cells=q.internalEdges/gpu::Quad::stack_cell_unit;
+    if(cells<3 || cells>10 || words.empty())return {};
+    Word result;
+    double confidence{};
+    for(const auto& w:words) {
+        if(w.needs_verification || !(w.confidence>=.90F) || !capital_letters(w.text))return {};
+        result.text+=w.text;
+        confidence+=w.confidence*double(w.text.size());
+    }
+    if(result.text.size()!=size_t(cells) || !(confidence/cells>=.965))return {};
+    result.confidence=static_cast<float>(confidence/cells);
+    result.line=words.front().line;
+    // The original column is the reading target and the privacy footprint.
+    // A rotated horizontal replacement would turn each upright glyph sideways.
+    std::copy_n(q.xy,8,result.quad.begin());
+    result.search_quad=result.quad;
+    result.geometry_valid=false;
+    return result;
+}
+
+// A tracked heading can decode as one "word" per capital. Only regroup
+// within one straight detection. Wider gaps and nonletters end a run.
+inline void group_tracked_letters(const gpu::Quad& q,std::vector<Word>& words) {
+    if(words.size()<2 || q.internalEdges || q.ribbon.valid || q.ribbon.unsupported ||
+       std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]))return;
+    const auto h=recognition_height(q);
+    if(!(h>=12))return;
+    const auto eligible=[](const Word& w) {
+        return w.confidence>=.5F && w.text.size()<=4 && capital_letters(w.text);
+    };
+    for(size_t i=0;i<words.size();) {
+        if(!eligible(words[i])){++i;continue;}
+        size_t j=i,count{},singles{};
+        double confidence{};
+        while(j<words.size() && eligible(words[j])) {
+            const auto& w=words[j];
+            if(j>i && w.quad[0]-words[j-1].quad[2]>.82F*h)break;
+            count+=w.text.size();
+            singles+=w.text.size()==1;
+            confidence+=w.confidence*double(w.text.size());
+            ++j;
+        }
+        const auto extent=words[j-1].quad[2]-words[i].quad[0];
+        if(count<3 || count>24 || singles*2<j-i || j==i+1 ||
+           (singles<2 && extent<.64*double(count)*h) ||
+           extent<.49*double(count)*h || extent>1.04*double(count)*h || confidence/count<.8) {
+            i=j;continue;
+        }
+        auto& first=words[i];
+        for(size_t k=i+1;k<j;++k)first.text+=words[k].text;
+        first.confidence=static_cast<float>(confidence/count);
+        first.needs_verification=false;
+        first.tracked_letters=true;
+        std::copy_n(words[j-1].quad.begin()+2,4,first.quad.begin()+2);
+        std::copy_n(words[j-1].search_quad.begin()+2,4,first.search_quad.begin()+2);
+        words.erase(words.begin()+i+1,words.begin()+j);
+        ++i;
+    }
+}
+
+inline size_t tracking_evidence(const gpu::Quad& q,std::span<const Word> words) {
+    if(q.internalEdges || q.ribbon.valid || q.ribbon.unsupported || q.validWidth<120 ||
+       words.size()<2 || words.size()>24 || std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]))return 0;
+    size_t count{},singles{};
+    for(const auto& w:words) {
+        if(!capital_letters(w.text))return 0;
+        count+=w.text.size();
+        singles+=w.text.size()==1;
+    }
+    return count>=3 && count<=24 && singles*2>=words.size() &&
+        recognition_width(q)<1.16*count*recognition_height(q)?singles:0;
+}
+
+// A short heading such as "A NEW" is not evidence of letter spacing.
+// Require sustained fragmentation, either in this run or in nearby labels
+// at a similar scale. A short run still needs its own spacing evidence.
+inline bool tracked_style(const gpu::Quad& q,std::span<const Word> words,
+                          std::span<const gpu::Quad> nearby) {
+    const auto singles=tracking_evidence(q,words);
+    if(singles>=5)return true;
+    if(!singles)return false;
+    const auto h=recognition_height(q);
+    if(singles==1 && words.back().quad[2]-words.front().quad[0]<
+       .64*h*(words.front().text.size()+words.back().text.size()))return false;
+    return std::any_of(nearby.begin(),nearby.end(),[&](const auto& other) {
+        const auto scale=recognition_height(other)/h;
+        const auto distance=std::hypot(q.xy[0]-other.xy[0],q.xy[1]-other.xy[1]);
+        return scale>=.67F && scale<=1.5F && distance>h && distance<20*h;
+    });
+}
+
+// The compact sample may confirm separators, never invent a different
+// sequence of letters or replace an existing label with a shorter fragment.
+inline bool confirm_tracking(std::span<const Word> original,std::span<const Word> other) {
+    if(other.empty() || other.size()>=original.size())return false;
+    std::string a,b;
+    for(const auto& w:original)a+=w.text;
+    for(const auto& w:other) {
+        if(w.needs_verification || !(w.confidence>=.93F))return false;
+        b+=w.text;
+    }
+    return a==b;
+}
+
+// A change of polarity within a caption can erase several separators.
+// Only retry long lower-case runs within prose, leaving standalone
+// identifiers, punctuation, numbers and split recognition windows alone.
+inline bool long_lowercase_run(const Word& w) {
+    return w.text.size()>=16 && std::all_of(w.text.begin(),w.text.end(),[](char c){return c>='a' && c<='z';});
+}
+
+inline bool try_caption_spacing(const gpu::Quad& q,std::span<const Word> words) {
+    if(q.internalEdges || q.ribbon.valid || q.ribbon.unsupported ||
+       recognition_height(q)<22 || q.validWidth<gpu::pack_width/2 ||
+       q.validWidth>=gpu::pack_width || words.size()<2)return false;
+    return std::any_of(words.begin(),words.end(),long_lowercase_run);
+}
+
+inline bool confirm_caption_spacing(std::span<const Word> original,std::span<const Word> retry) {
+    if(retry.size()<original.size()+2)return false;
+    for(const auto& word:original) {
+        std::string_view remaining=word.text;
+        size_t parts{};
+        while(!remaining.empty()) {
+            if(retry.empty())return false;
+            const auto& next=retry.front();
+            if(next.needs_verification || !(next.confidence>=.97F) || next.text.empty() ||
+               !remaining.starts_with(next.text))return false;
+            if(next.text.size()!=word.text.size() && (next.text.size()<2 || !long_lowercase_run(word)))return false;
+            remaining.remove_prefix(next.text.size());
+            retry=retry.subspan(1);
+            ++parts;
+        }
+        if(parts==2)return false;
+    }
+    return retry.empty();
+}
+
 // Very short labels often include large top and bottom detector margins.
 // Enlarge their ink in the 48-pixel model input only. Coordinates used for
 // reading, masking and rendering always come from the original window.
@@ -451,32 +709,87 @@ inline std::optional<std::array<float,8>> outline_edge_search(const Word& word,c
     const auto c=recognition_at(line,right,1),d=recognition_at(line,left,1);
     return std::array<float,8>{a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1]};
 }
-inline std::vector<Word> decode_recognition_words(const gpu::Quad& quad,std::span<const gpu::Token> tokens,int steps,const std::vector<std::string>& dictionary,unsigned line) {
+// A word rejected at a recognition-window cut is evidence only. Keep the
+// final model's validated tokens, never a view into a recycled GPU packet.
+struct CutWord {
+    std::vector<gpu::Token> tokens;
+    int steps{};
+};
+inline constexpr int minimum_cut_glyphs=6;
+
+// A middle window may finish one cut word and start another. A single
+// run reaching both sides occupies only the left slot and continues.
+struct WindowCuts {
+    CutWord left,right;
+    bool through{},weak{};
+    double left_end{1},right_start{};
+};
+
+inline std::vector<Word> decode_recognition_words(const gpu::Quad& quad,std::span<const gpu::Token> tokens,int steps,const std::vector<std::string>& dictionary,unsigned line,WindowCuts* cuts=nullptr) {
     if (steps < 1) throw std::runtime_error("OCR token metadata is invalid.");
-    std::vector<Word> words;std::string text;int first{},last{},count{};double confidence{};
+    if(cuts)*cuts={};
+    std::vector<Word> words;std::string text;int first{},last{},count{};double confidence{};size_t run_start{};
     struct Span { double x0,x1,search0,search1; };std::vector<Span> spans;
     const auto flush=[&] {
         if(!text.empty() && count) {
             const double x0=std::max(0.0,(first-.5)/steps),x1=std::min(1.0,(last+1.5)/steps);
             const double context=2*recognition_height(quad)/std::max(1.0F,recognition_width(quad));
-            if(!((quad.internalEdges&1 && x0<context) || (quad.internalEdges&2 && x1>1-context))) {
+            const int clipped=quad.internalEdges & ((x0<context?1:0) | (x1>1-context?2:0));
+            if(!clipped) {
                 Word word;word.text=text;word.confidence=std::clamp(static_cast<float>(confidence/count),0.0F,1.0F);word.line=line;
                 const auto a=recognition_at(quad,x0,0),b=recognition_at(quad,x1,0),c=recognition_at(quad,x1,1),d=recognition_at(quad,x0,1);
                 word.quad={a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1]};
                 word.needs_verification=word.confidence<.8F;
                 words.push_back(std::move(word));
                 spans.push_back({x0,x1,std::max(0.0,x0-1.0/steps),std::min(1.0,x1+1.0/steps)});
+            } else if(cuts && !quad.ribbon.valid && !quad.ribbon.unsupported) {
+                // Of the words inside a cut margin only the innermost can
+                // cross the shared centre. Never jump a whitespace boundary.
+                auto& part=(clipped&1)?cuts->left:cuts->right;
+                if((clipped&1) || !part.steps) {
+                    part.steps=steps;
+                    if(clipped==3)cuts->through=true;
+                    const auto run=tokens.subspan(run_start,static_cast<size_t>(count));
+                    part.tokens.clear();
+                    if(count>=minimum_cut_glyphs) {
+                        if(confidence/count>=.8F)part.tokens.assign(run.begin(),run.end());
+                        else cuts->weak=true;
+                    }
+                }
             }
         }
         text.clear();count=0;confidence=0;
     };
-    for(const auto& token:tokens) {
+    for(size_t i=0;i<tokens.size();++i) {
+        const auto& token=tokens[i];
         if(token.id<=0 || static_cast<size_t>(token.id)>=dictionary.size() || token.first<0 || token.last<token.first || token.last>=steps ||
             !std::isfinite(token.confidence) || token.confidence<0 || token.confidence>1.0001F)throw std::runtime_error("OCR token metadata is invalid.");
         if(dictionary[token.id]==" " || dictionary[token.id]=="\xE3\x80\x80")flush();
-        else { if(text.empty())first=token.first;last=token.last;text+=dictionary[token.id];confidence+=token.confidence;++count; }
+        else {
+            if(text.empty()){first=token.first;run_start=i;}
+            last=token.last;text+=dictionary[token.id];confidence+=token.confidence;++count;
+        }
     }
     flush();
+    // Bound both searches at the separator, including when two different
+    // cut words meet in one window with no ordinary word between them.
+    if(cuts && !cuts->through) {
+        const bool left=!cuts->left.tokens.empty(),right=!cuts->right.tokens.empty();
+        const double end=left?(cuts->left.tokens.back().last+1.5)/steps:0;
+        const double start=right?(cuts->right.tokens.front().first-.5)/steps:1;
+        if(spans.empty()) {
+            if(left && right)cuts->left_end=cuts->right_start=(end+start)*.5;
+        } else {
+            if(left) {
+                cuts->left_end=(end+spans.front().x0)*.5;
+                spans.front().search0=std::max(spans.front().search0,cuts->left_end);
+            }
+            if(right) {
+                cuts->right_start=(spans.back().x1+start)*.5;
+                spans.back().search1=std::min(spans.back().search1,cuts->right_start);
+            }
+        }
+    }
     for(size_t i=0;i<words.size();++i) {
         auto& word=words[i];const auto span=spans[i];
         const auto s0=i?std::max(span.search0,(spans[i-1].x1+span.x0)*.5):span.search0;
@@ -494,5 +807,109 @@ inline std::vector<Word> decode_recognition_words(const gpu::Quad& quad,std::spa
         if(quad.ribbon.unsupported)word.needs_verification=true;
     }
     return words;
+}
+
+// Adjacent windows of one straight detector line share at least eight
+// line heights. Ignore the unreliable outermost glyphs at the two cuts.
+// The interior must have a single alignment in both token IDs and source
+// positions. A repeated pattern with two plausible offsets is ambiguous.
+struct WordSplice { size_t left_end{},right_begin{}; };
+inline std::optional<WordSplice> word_splice(const gpu::Quad& left,const CutWord& a,
+                                             const gpu::Quad& right,const CutWord& b) {
+    const auto frame=seam_extent(left,right);
+    if(!frame.valid || frame.a0<=0 || frame.a1<=frame.length || a.steps<=0 || b.steps<=0 ||
+       a.tokens.empty() || b.tokens.empty())return {};
+    // Compare only the part both words cover. Leave 1.5 line heights
+    // at each artificial edge, allowing half a height of grid drift
+    // inside the decoder's two-height exclusion margin.
+    const float h=frame.thickness;
+    if(std::abs(frame.c0)>.25F*h || std::abs(frame.c1-h)>.25F*h)return {};
+    const auto centre=[](const gpu::Token& t,int steps) {return (t.first+t.last+1)*.5F/steps;};
+    const auto left_x=[&](size_t i){return frame.length*centre(a.tokens[i],a.steps);};
+    const auto right_x=[&](size_t j){return frame.a0+(frame.a1-frame.a0)*centre(b.tokens[j],b.steps);};
+    const float lo=std::max(frame.a0+1.5F*h,left_x(0));
+    const float hi=std::min(frame.length-1.5F*h,right_x(b.tokens.size()-1));
+    if(hi-lo<1.5F*h)return {};
+    size_t first=0,end=a.tokens.size();
+    while(first<end && left_x(first)<lo)++first;
+    while(first<end && left_x(end-1)>hi)--end;
+    const auto count=end-first;
+    if(count<minimum_cut_glyphs || left_x(first)>lo+h || left_x(end-1)<hi-h)return {};
+    std::optional<WordSplice> match;
+    for(size_t j=0;j+count<=b.tokens.size();++j) {
+        // One substitution (e.g. I/l) in a long overlap can leave a
+        // reliable alignment. Cut inside the longer exact run, never
+        // at the disagreement. Insertions and deletions cannot shift it.
+        size_t k=0,split=count/2;
+        bool mismatch=false;
+        for(;k<count;++k) {
+            if(std::abs(left_x(first+k)-right_x(j+k))>.45F*h)break;
+            if(a.tokens[first+k].id==b.tokens[j+k].id)continue;
+            if(count<2*minimum_cut_glyphs || mismatch)break;
+            mismatch=true;
+            split=k>=count/2?k/2:k+1+(count-k-1)/2;
+        }
+        if(k!=count)continue;
+        if(match)return {};
+        match=WordSplice{first+split,j+split};
+    }
+    return match;
+}
+
+// Require a complete chain from the uncut left end to the uncut right end.
+// Keep each glyph once and take the outside geometry from the original
+// observations. A missing or weak middle window cannot bridge two words.
+inline std::optional<Word> recover_cut_word(std::span<const gpu::Quad> windows,
+                                           std::span<const WindowCuts> cuts,
+                                           std::span<const unsigned> parents,
+                                           const std::vector<std::string>& dictionary) {
+    if(windows.size()<2 || windows.size()!=cuts.size() || parents.size()!=cuts.size() ||
+       cuts.back().through || cuts.back().left.tokens.empty())return {};
+    // Only the window containing the end can publish. Stop at a space
+    // or a different detector line, even if their projections coincide.
+    size_t first=cuts.size()-1;
+    while(first && parents[first-1]==parents.back()) {
+        --first;
+        if(!cuts[first].through)break;
+    }
+    if(first==cuts.size()-1)return {};
+    windows=windows.subspan(first);
+    cuts=cuts.subspan(first);
+    Word word;word.line=parents.back();
+    double confidence{};size_t count{},start{};
+    for(size_t i=0;i<cuts.size();++i) {
+        const auto& q=windows[i];
+        const auto& cut=i?cuts[i].left:cuts[i].right;
+        const bool more=i+1<cuts.size();
+        const int required=(i?1:0)|(more?2:0);
+        if((q.internalEdges&required)!=required || cuts[i].through!=(i!=0 && more) ||
+           q.ribbon.valid || q.ribbon.unsupported || cut.tokens.empty() || cut.steps<=0)return {};
+        size_t end=cut.tokens.size(),next=0;
+        if(more) {
+            const auto splice=word_splice(q,cut,windows[i+1],cuts[i+1].left);
+            if(!splice)return {};
+            end=splice->left_end;next=splice->right_begin;
+        }
+        if(start>=end)return {};
+        for(size_t j=start;j<end;++j) {
+            const auto& t=cut.tokens[j];
+            word.text+=dictionary.at(t.id);
+            if(word.text.size()>2048)return {};
+            confidence+=t.confidence;++count;
+        }
+        start=next;
+    }
+    if(!(confidence/count>=.8F))return {};
+    word.confidence=std::min(1.F,static_cast<float>(confidence/count));
+    word.independently_qualified_rectangle=true;
+    const auto project=[&](double padding) {
+        const auto u=std::max(cuts.front().right_start,(cuts.front().right.tokens.front().first-.5-padding)/cuts.front().right.steps);
+        const auto v=std::min(cuts.back().left_end,(cuts.back().left.tokens.back().last+1.5+padding)/cuts.back().left.steps);
+        const auto a=recognition_at(windows.front(),u,0),b=recognition_at(windows.back(),v,0);
+        const auto c=recognition_at(windows.back(),v,1),d=recognition_at(windows.front(),u,1);
+        return std::array<float,8>{a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1]};
+    };
+    word.quad=project(0);word.search_quad=project(1);
+    return word;
 }
 }

@@ -3,6 +3,7 @@
 #include "pipeline_internal.hpp"
 
 #include "verified_recognition.hpp"
+#include "stack_fragments.hpp"
 
 namespace okuread::prototype {
 
@@ -66,8 +67,26 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
         if(crops.size()>=maximum_words)throw std::length_error("Recognition windows exceed the finite prototype bound.");
         crops.push_back(part);parent.push_back(static_cast<unsigned>(i));
     }
+    const auto primary_count=crops.size();
+    std::vector<size_t> vertical;
+    for(size_t i=0;i<primary_count && crops.size()<maximum_words;++i) {
+        if(auto opposite=opposite_vertical(crops[i])) {
+            vertical.push_back(i);
+            crops.push_back(*opposite);
+            parent.push_back(parent[i]);
+        }
+    }
+    // Supplemental reads never change the grouping of the first batch.
+    // Run them through Medium only after the ordinary retries have settled.
+    const size_t extra_begin=crops.size();
+    enum class Trial { stack, tracking, inverted, fragments, spacing };
+    struct Alternative { size_t first;Trial kind;std::optional<Word> reading;bool ambiguous{};size_t column{}; };
+    std::vector<Alternative> alternatives;
+    std::map<size_t,std::string> column_hints;
+    std::vector<size_t> inverted;
+    std::vector<size_t> trial;
     Index word_index;size_t text_bytes=0;
-    std::vector<std::vector<Word>> staged_words(seam_choices.empty()?0:crops.size());
+    std::vector<std::vector<Word>> staged_words(primary_count);
     const auto consume=[&](size_t index,std::vector<Word>& words,bool fallback) {
             for(auto& word:words) {
                 text_bytes+=word.text.size();if(text_bytes>maximum_text_bytes)throw std::length_error("Recognized text exceeds its memory bound.");
@@ -84,7 +103,58 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
     };
     size_t staged_bytes{};
     const auto publish=[&](size_t index,std::vector<Word>& words,bool fallback) {
-        if(fallback || staged_words.empty()){consume(index,words,fallback);return;}
+        if(!fallback && index>=extra_begin) {
+            auto& choice=alternatives[trial[index-extra_begin]];
+            if(choice.kind==Trial::spacing) {
+                auto& original=staged_words[choice.first];
+                if(confirm_caption_spacing(original,words))original=std::move(words);
+                return;
+            }
+            if(choice.kind==Trial::inverted) {
+                auto& original=staged_words[choice.first];
+                if(prefer_inverted(original,words)) {
+                    crops[choice.first]=crops[index];
+                    candidates[parent[choice.first]].quad=crops[index];
+                    inverted.push_back(parent[choice.first]);
+                    original=std::move(words);
+                }
+                return;
+            }
+            if(choice.kind==Trial::tracking) {
+                group_tracked_letters(crops[index],words);
+                auto& original=staged_words[choice.first];
+                if(confirm_tracking(original,words)) {
+                    for(auto& w:words)w.tracked_letters=true;
+                    original=std::move(words);
+                }
+                return;
+            }
+            if(auto reading=stack_reading(crops[index],words)) {
+                const auto hint=column_hints.find(choice.first);
+                if(hint!=column_hints.end() && hint->second==reading->text) {
+                    choice.reading=std::move(reading);
+                    choice.ambiguous=false;
+                } else if(!choice.reading)choice.reading=std::move(reading);
+                else if(choice.reading->text!=reading->text &&
+                        (hint==column_hints.end() || hint->second!=choice.reading->text))choice.ambiguous=true;
+            }
+            return;
+        }
+        if(fallback){consume(index,words,true);return;}
+        if(index>=primary_count) {
+            const auto first=vertical[index-primary_count];
+            // Even when the reading is too weak to publish, a top-down
+            // pass can break ties between two strong column samples.
+            if(stack_frame(crops[first])) {
+                const auto& top_down=crops[index].xy[3]>crops[index].xy[1]?words:staged_words[first];
+                if(auto hint=stack_hint(top_down);hint.size()>=3)column_hints.emplace(first,std::move(hint));
+            }
+            if(!prefer_opposite_vertical(staged_words[first],words))return;
+            for(const auto& word:staged_words[first])staged_bytes-=word.text.size();
+            crops[first]=crops[index];
+            candidates[parent[first]].quad=crops[first];
+            index=first;
+        }
         for(const auto& word:words) {
             staged_bytes+=word.text.size();
             if(staged_bytes>maximum_text_bytes)throw std::length_error("Recognized text exceeds its memory bound.");
@@ -92,8 +162,24 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
         staged_words[index]=std::move(words);
     };
     std::vector<FlatReading> early;
-    const auto recognize=[&](size_t begin,bool fallback) {
-    const bool routed=bool(p.small_recognizer);
+    const auto recognize=[&](size_t begin,bool fallback,bool supplemental=false) {
+    std::vector<WindowCuts> cuts;
+    const auto cut_for=[&](size_t i)->WindowCuts* {
+        if(i>=crops.size() || !(crops[i].internalEdges&3))return nullptr;
+        if(cuts.empty())cuts.resize(crops.size()-begin);
+        return &cuts[i-begin];
+    };
+    // Both direct and routed calls publish in source order after retries.
+    const auto publish_final=[&](size_t index,std::vector<Word>& words) {
+        if(!cuts.empty() && (crops[index].internalEdges&1)) {
+            const size_t count=index-begin+1;
+            if(auto joined=recover_cut_word(std::span(crops).subspan(begin,count),std::span(cuts).first(count),
+                                            std::span(parent).subspan(begin,count),p.dictionary))
+                words.insert(words.begin(),std::move(*joined));
+        }
+        publish(index,words,fallback);
+    };
+    const bool routed=bool(p.small_recognizer) && !supplemental;
     const bool buckets=p.cache.testing && verified::flag(L"OKUREAD_TEST_RECOGNIZER_BUCKETS");
     if(buckets && (p.cache.enabled || ahead))throw std::runtime_error("Bucket experiment requires fresh serial inference.");
     const bool ordered=buckets || routed;
@@ -414,12 +500,14 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
             const auto valid_steps=std::min(steps,static_cast<int>(std::ceil(steps*std::min(width,model_crops[index].validWidth)/double(width))));
             const bool speculative=index>=crops.size();
             const auto& window=speculative?early[index-crops.size()].source:crops[index];
+            auto* cut=cut_for(index);
             auto words=decode_recognition_words(window,std::span(tokens,static_cast<size_t>(n)),valid_steps,p.dictionary,
-                                                speculative?0:parent[index]);
+                                                speculative?0:parent[index],cut);
             if(retry_pass && retry_parity)compare_parity(index,words,std::span(tokens,static_cast<size_t>(n)));
             if(small){
                 float minimum=1,mean=0;for(int j=0;j<n;++j){minimum=std::min(minimum,tokens[j].confidence);mean+=tokens[j].confidence;}if(n)mean/=n;
-                const bool low_word=std::any_of(words.begin(),words.end(),[](const Word& w){return w.confidence<.8F;});
+                const bool low_word=(cut && cut->weak) ||
+                    std::any_of(words.begin(),words.end(),[](const Word& w){return w.confidence<.8F;});
                 // Numeric signals from fresh Small output, without truth or page identity.
                 const bool confidently_blank=n==0 && valid_steps>0 &&
                     model_crops[index].validWidth>=blank_veto_min_width && tokens[0].confidence>=blank_veto_threshold;
@@ -447,7 +535,7 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
                     check(cudaMemcpyAsync(retry_tokens.data(),p.tokens.get(),rs*sizeof(gpu::Token),cudaMemcpyDeviceToHost,p.stream.get()),"doubt_tokens");p.stream.wait();
                     if(timing)measure_inference(timing->medium_retry);
                     if(retry_count<0 || retry_count>rs)throw std::runtime_error("Invalid doubt retry tensor.");
-                    words=decode_recognition_words(crops[index],std::span(retry_tokens.data(),size_t(retry_count)),std::min(rs,int(std::ceil(rs*std::min(1024,model_crops[index].validWidth)/1024.))),p.dictionary,parent[index]);
+                    words=decode_recognition_words(crops[index],std::span(retry_tokens.data(),size_t(retry_count)),std::min(rs,int(std::ceil(rs*std::min(1024,model_crops[index].validWidth)/1024.))),p.dictionary,parent[index],cut_for(index));
                     if(retry_parity)retry_reference[index]=std::vector<gpu::Token>(retry_tokens.begin(),retry_tokens.begin()+retry_count);
                     if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"doubt_retry\",\"ms\":%.6f}\n",elapsed_ms(retry_started));
                 }
@@ -456,7 +544,7 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
             if(speculative) {
                 auto& reading=early[index-crops.size()];
                 reading.words=std::move(words);reading.ready=true;
-            }else if(ordered)decoded[index]=std::move(words);else publish(index,words,fallback);
+            }else if(ordered)decoded[index]=std::move(words);else publish_final(index,words);
         }
         if(p.cache.testing){
         // Test-only rolling identity of every qualified token in ordered batches;
@@ -534,7 +622,9 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
             std::vector<RetryProof> retry_proofs;
             const auto decode_retry=[&](size_t index,std::span<const gpu::Token> span,int steps){
                 const int valid=std::min(steps,int(std::ceil(steps*std::min(readout,model_crops[index].validWidth)/double(readout))));
-                return decode_recognition_words(crops[index],span,valid,p.dictionary,parent[index]);
+                // A parity-only batch must not replace the serial reading.
+                return decode_recognition_words(crops[index],span,valid,p.dictionary,parent[index],
+                                                retry_batched?cut_for(index):nullptr);
             };
             const auto accept_retry=[&](size_t index,std::vector<Word> words) {
                 if(compact && compact_retries::needs_full_width(words)) {
@@ -683,11 +773,103 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
     if(ordered)for(size_t index=begin;index<crops.size();++index) {
         auto& words=decoded[index];
         if(focus_squares && conflicting_glyph(weak_glyph[index],words))continue;
-        publish(index,words,fallback);
+        publish_final(index,words);
     }
     };
     mark(&PipelineTiming::detection_ms);
     recognize(0,false);
+    if(cancelled())return;
+    std::vector<gpu::Quad> tracked;
+    size_t upright{};
+    for(size_t i=0;i<primary_count;++i) {
+        const auto& q=crops[i];
+        const auto& words=staged_words[i];
+        if(tracked.size()<32 && tracking_evidence(q,words)>=3)tracked.push_back(q);
+        if(std::abs(q.xy[3]-q.xy[1])<=.15F*(q.xy[2]-q.xy[0]) && !words.empty() &&
+           std::all_of(words.begin(),words.end(),[](const auto& w){return w.confidence>=.95F;}))++upright;
+    }
+    const bool upright_page=upright>=24 && upright*4>=primary_count*3;
+    const auto columns=fragmented_stacks(std::span(crops).first(primary_count),staged_words);
+    for(size_t k=0;k<columns.size() && crops.size()<maximum_words;++k) {
+        const auto& column=columns[k];
+        const auto i=column.parts.front();
+        if(std::any_of(column.parts.begin(),column.parts.end(),[&](size_t j) {
+            const auto& c=candidates[parent[j]];
+            return c.seam_group || c.clipped;
+        }))continue;
+        alternatives.push_back({i,Trial::fragments,{},false,k});
+        for(int width_px:{24,28,32}) {
+            if(crops.size()>=maximum_words)break;
+            trial.push_back(alternatives.size()-1);
+            auto frame=column.frame;
+            frame.validWidth=width_px*(frame.internalEdges/gpu::Quad::stack_cell_unit);
+            crops.push_back(frame);
+            parent.push_back(parent[i]);
+        }
+    }
+    for(size_t i=0;i<primary_count && crops.size()+4<=maximum_words && alternatives.size()<32;++i) {
+        auto& original=staged_words[i];
+        const auto append=[&](const gpu::Quad& q) {
+            trial.push_back(alternatives.size()-1);
+            crops.push_back(q);parent.push_back(parent[i]);
+        };
+        if(auto frame=stack_frame(crops[i])) {
+            if(std::any_of(original.begin(),original.end(),[](const Word& w) {
+                return !w.needs_verification && w.confidence>=.94F && w.text.size()>=2;
+            }))continue;
+            const auto ratio=recognition_width(*frame)/recognition_height(*frame);
+            const auto estimate=int(std::round(ratio*1.1F));
+            alternatives.push_back({i,Trial::stack,{}});
+            for(int n=std::max(3,estimate-1);n<=std::min(10,estimate+1);++n) {
+                frame->validWidth=32*n;
+                frame->internalEdges=n*gpu::Quad::stack_cell_unit;
+                append(*frame);
+            }
+            const auto hint=column_hints.find(i);
+            if(hint!=column_hints.end()) {
+                const int n=static_cast<int>(hint->second.size());
+                if(std::abs(n-estimate)<=2) {
+                    frame->internalEdges=n*gpu::Quad::stack_cell_unit;
+                    frame->validWidth=24*n;
+                    append(*frame);
+                }
+            }
+        } else if(tracked_style(crops[i],original,tracked)) {
+            group_tracked_letters(crops[i],original);
+            if(!tracking_evidence(crops[i],original))continue;
+            auto narrower=crops[i];
+            narrower.validWidth/=2;
+            alternatives.push_back({i,Trial::tracking,{}});
+            append(narrower);
+        } else if(try_inverted(crops[i],original,upright_page)) {
+            if(auto opposite=reversed_crop(crops[i])) {
+                alternatives.push_back({i,Trial::inverted,{}});
+                append(*opposite);
+            }
+        } else if(!upright_page && try_caption_spacing(crops[i],original)) {
+            alternatives.push_back({i,Trial::spacing,{}});
+            auto wider=crops[i];
+            wider.validWidth=gpu::pack_width;
+            append(wider);
+        }
+    }
+    if(!trial.empty())recognize(extra_begin,false,true);
+    for(auto& choice:alternatives) {
+        auto& original=staged_words[choice.first];
+        if(choice.ambiguous || !choice.reading)continue;
+        if(choice.kind==Trial::fragments) {
+            const auto& column=columns[choice.column];
+            if(!column.confirms(choice.reading->text) || overlaps_privacy(*choice.reading,masks))continue;
+            for(auto i:column.parts)staged_words[i].clear();
+            original.push_back(std::move(*choice.reading));
+            continue;
+        }
+        if(!prefer_opposite_vertical(original,std::span(&*choice.reading,1)))continue;
+        original.clear();
+        original.push_back(std::move(*choice.reading));
+    }
+    crops.resize(primary_count);
+    parent.resize(primary_count);
     mark(&PipelineTiming::primary_ms);
     if(cancelled())return;
     std::vector<bool> use_window(seam_choices.size(),true);
@@ -711,7 +893,7 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
     const auto seam_candidate_active=[&](const Candidate& candidate) {
         return !candidate.seam_group || candidate.seam_window==use_window[candidate.seam_group-1];
     };
-    if(!seam_choices.empty()) {
+    if(!staged_words.empty()) {
         for(size_t index=0;index<staged_words.size();++index)
             if(seam_candidate_active(candidates[parent[index]]))consume(index,staged_words[index],false);
         staged_words.clear();
@@ -751,9 +933,24 @@ void Pipeline::Impl::run_recognition_stage(AnalyzeContext& ctx, bool regional_re
         if(std::any_of(unsupported.begin(),unsupported.end(),[&](Box block) { return intersection(bounds(word.quad.data()),block)>0; }))
             word.geometry_valid=false;
     const auto primary_crops=crops.size();
-    for(const auto& flat:flat_fallbacks) {
+    for(auto flat:flat_fallbacks) {
         if(!flat.recognition_retry)continue;
         const auto box=bounds(flat.quad.xy);double covered{};
+        // A second observation of the same line must sample the chosen
+        // direction too. Otherwise a flat retry can publish an upside-down
+        // fragment next to a complete, correctly oriented curved word.
+        for(const auto id:inverted) {
+            const auto& other=candidates[id];
+            if(!seam_candidate_active(other))continue;
+            const auto original=bounds(other.quad.xy);
+            if(intersection(original,box)<.85F*std::max(area(original),area(box)))continue;
+            const auto& a=flat.quad.xy;
+            const auto& b=other.quad.xy;
+            const float dot=(a[2]-a[0])*(b[2]-b[0])+(a[3]-a[1])*(b[3]-b[1]);
+            if(dot>-.98F*width(flat.quad)*width(other.quad))continue;
+            if(auto reversed=reversed_crop(flat.quad))flat.quad=*reversed;
+            break;
+        }
         const auto band_height=height(flat.quad);
         for(const auto& word:result.words) {
             if(word.needs_verification || !(word.confidence>=.8F) || !word.geometry_valid)continue;

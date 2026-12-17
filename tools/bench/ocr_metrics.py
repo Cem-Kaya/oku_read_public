@@ -76,7 +76,7 @@ def contiguous_count(phrases, words):
     return intact
 
 
-def score(reference, document, *, browser=False, panels=()):
+def score(reference, document, *, browser=False, panels=(), long_word='', literal_labels=False):
     """Match occurrence counts first so omissions and repeats do not masquerade as reordering."""
     expected, actual = normalize(reference), normalize(document)
     if len(expected) * len(actual) > 32 * 1024 * 1024:
@@ -91,6 +91,19 @@ def score(reference, document, *, browser=False, panels=()):
     # when all its words occur consecutively in the document, in order.
     titles = [t for line in reference.splitlines() if (t := tokens(line))] if browser else []
     blocks = [t for line in panels if (t := tokens(line))]
+    # A heading can survive even when the entire payload between two labels disappears.
+    # Count literal copies separately from the usual punctuation-insensitive word score.
+    targets = {}
+    if literal_labels:
+        labels = [normalize(line).split() for line in reference.splitlines() if line.strip()]
+        targets.update(labels=len(labels), exact_labels=contiguous_count(labels, actual.split()))
+    if long_word:
+        if expected.split().count(long_word) != 1 or not tokens(long_word):
+            raise ValueError('Expected one unbroken reference target')
+        copies = actual.split().count(long_word)
+        targets.update(long_words=1, exact_long_words=int(copies == 1),
+                       unmatched_long_words=int(found.keys().isdisjoint(tokens(long_word))),
+                       repeated_long_words=int(copies > 1))
     # A word occurrence has no meaningful true-negative universe. Use
     # whole text-free images for the false-positive rate, including any
     # punctuation-only output that the word tokenizer would otherwise drop.
@@ -103,7 +116,7 @@ def score(reference, document, *, browser=False, panels=()):
                 negative_pages=int(not expected), false_positive_pages=int(not expected and bool(actual)),
                 false_negative_pages=int(bool(expected) and not actual),
                 missed_pages=int(bool(a) and not b), titles=len(titles), intact_titles=contiguous_count(titles, b),
-                panels=len(blocks), intact_panels=contiguous_count(blocks, b))
+                panels=len(blocks), intact_panels=contiguous_count(blocks, b), **targets)
 
 
 def rates(counts):

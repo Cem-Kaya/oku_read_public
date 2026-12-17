@@ -261,7 +261,7 @@ __global__ void atlasSlots(Image image,const AtlasSlotRequest* slots,int count,f
 // use the same masked surface and verified crop footprint as sampling.
 __device__ float3 sampleLabel(Image image,const Quad& q,float sx,float sy,bool normalize_labels) {
     const auto p=sample(image,sx,sy,{0,0,image.width,image.height});
-    if(!normalize_labels || q.ribbon.valid || q.ribbon.unsupported || q.internalEdges)return p;
+    if(!normalize_labels || q.ribbon.valid || q.ribbon.unsupported)return p;
     const float dx=q.xy[6]-q.xy[0],dy=q.xy[7]-q.xy[1];
     if(dx*dx+dy*dy>22.f*22.f)return p;
     float3 bg=make_float3(0,0,0);
@@ -276,11 +276,21 @@ __device__ float3 sampleLabel(Image image,const Quad& q,float sx,float sy,bool n
     const float value=.114f*bg.x+.587f*bg.y+.299f*bg.z<110.f?255.f-mean:mean;
     return make_float3(value,value,value);
 }
+// A stacked label's first axis points down the column, the second points
+// left. Each output cell reads one upright glyph inside the same quad.
+__device__ void stackCoordinates(int count,float& u,float& v) {
+    if(!count)return;
+    const float x=u*count;
+    const int cell=int(x);
+    u=(cell+v)/count;
+    v=.5f+(.5f-(x-cell))*.82f;
+}
 __global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,int ow,bool normalize_labels) {
     const int i=blockIdx.x*blockDim.x+threadIdx.x;if(i>=ow*48)return;
     const auto& q=quads[first+blockIdx.y];out+=static_cast<std::size_t>(blockIdx.y)*ow*48*3;
     const int x=i%ow,y=i/ow,valid=min(ow,q.validWidth);
-    const float u=(x+.5f)/valid,v=(y+.5f)/48;
+    float u=(x+.5f)/valid,v=(y+.5f)/48;
+    stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
     float sx,sy;
     if(q.ribbon.valid) { const auto p=q.ribbon.At(u,v);sx=float(p.x)-.5f;sy=float(p.y)-.5f; }
     else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
@@ -302,7 +312,8 @@ __global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,fl
     for(int k=layout.rowFirst[row];k<layout.rowFirst[row+1];++k) {
         const auto s=layout.slot[k];if(x<s.offset || x>=s.offset+s.width)continue;
         const auto& q=quads[s.crop];const int valid=s.width;
-        const float u=(x-s.offset+.5f)/valid,v=(y+.5f)/48;
+        float u=(x-s.offset+.5f)/valid,v=(y+.5f)/48;
+        stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
         float sx,sy;
         if(q.ribbon.valid) { const auto r=q.ribbon.At(u,v);sx=float(r.x)-.5f;sy=float(r.y)-.5f; }
         else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
@@ -880,8 +891,9 @@ __device__ void measureWordMask(int left,int top,int spanW,int spanH,int columns
     const unsigned raisedMark = (static_cast<unsigned>(flags) >> 16) & 31;
     const bool finalBang = (flags & (1 << 21)) != 0;
     const bool outlinedCore = c.has_outline && fit.coreRgb;
+    const int minimumHeightPx = (flags & tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
     if (expected < 2 || expected > LetterBands::capacity || columns > 2048 ||
-        fit.v1-fit.v0 < (outlinedCore ? 16 : 25) || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
+        fit.v1-fit.v0 < minimumHeightPx || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
     // A weak antialiased bridge can join adjacent outlined capitals. Try
     // their strong seed columns only when the grown silhouette was ambiguous.
     const int attempts = outlinedCore ? 3 : 1;

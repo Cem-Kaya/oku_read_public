@@ -1,5 +1,6 @@
 #include "snapshot_native.hpp"
 #include "unicode_tables.hpp"
+#include "printed_alternatives.hpp"
 #include "paper_cover.hpp"
 #include "source_overlap.hpp"
 #include "best_effort_source.hpp"
@@ -85,6 +86,7 @@ bool high_risk_token(const std::wstring& text) {
         }
         if (unit_accepted(static_cast<std::uint16_t>(ch))) continue;
         if (file_token && ch == L'\\') continue;
+        if (ch == L'|' && prototype::printed_alternation(token.size(), i, [&](auto k) { return token[k]; })) continue;
         return true;
     }
     return false;

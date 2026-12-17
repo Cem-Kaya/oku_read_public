@@ -140,6 +140,75 @@ inline std::vector<std::vector<SourceBox>> reading_targets(const SourceLines& so
 // a much smaller height when it covers their band.
 inline bool tall_mark(wchar_t c) { return std::wstring_view(L"!?¡¿\"'“”’()[]{}«»*").find(c)!=std::wstring_view::npos; }
 namespace detail {
+// A rotated title can occupy several non-overlapping source boxes. Find
+// neighbours along the lettering, before horizontal row and column grouping
+// turns an upward label into a series of words read from the top down.
+struct LabelAxis {
+    double x{},y{},height{};
+    double along(SourceBox b) const { return x*(b.x+.5*b.width)+y*(b.y+.5*b.height); }
+    double across(SourceBox b) const { return x*(b.y+.5*b.height)-y*(b.x+.5*b.width); }
+};
+inline LabelAxis label_axis(const SourceWord& word) {
+    if(!word.has_quad)return {};
+    const auto& q=word.quad;
+    const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy);
+    // A locally straight part of a curved detection can have the same
+    // upright or downward axis as the rest of a vertical label.
+    if(dx>=0 && word.drawing!=SourceWord::Drawing::tilted &&
+       !(word.drawing==SourceWord::Drawing::curved && std::abs(dy)>=8*std::abs(dx)))return {};
+    const double height=std::hypot(q[6]-q[0],q[7]-q[1]);
+    if(height<4 || length<.5*height || (dx>=0 && std::abs(dy)<.25*length))return {};
+    return {dx/length,dy/length,height};
+}
+
+// A clipped best-effort box can belong to the label, but never supplies
+// its direction. Check its original footprint and require compatible type
+// size, baseline, spacing and direction for every word in the run.
+inline std::vector<std::size_t> label_run(const SourceLines& source,std::size_t anchor,
+                                          LabelAxis axis,const std::vector<bool>& taken) {
+    const auto& start=source.lines[anchor];
+    const auto origin=source_box(start.words.front());
+    struct Span { double first,last;std::size_t index; };
+    std::vector<Span> spans;
+    for(std::size_t i=0;i<source.lines.size();++i) {
+        const auto& line=source.lines[i];
+        if(taken[i] || !same_monitor(start.monitor,line.monitor))continue;
+        double first=std::numeric_limits<double>::max(),last=-first;
+        for(const auto& word:line.words) {
+            const auto box=source_box(word);
+            const auto other=label_axis(word);
+            const double h=axis.height;
+            const auto u=std::abs(axis.x),v=std::abs(axis.y);
+            const double width=u>v?(box.width-v*h)/u:(box.height-u*h)/v;
+            if(std::abs(axis.across(box)-axis.across(origin))>.48*h || width<=0 ||
+               (other.height ? (axis.x*other.x+axis.y*other.y<.98 || other.height<h*.55 || other.height>h*1.8)
+                             : (!word.is_approximate() || std::abs(u*width+v*h-box.width)>h ||
+                                std::abs(v*width+u*h-box.height)>h))) {
+                first=std::numeric_limits<double>::max();
+                break;
+            }
+            const auto centre=axis.along(box);
+            first=std::min(first,centre-width*.5);
+            last=std::max(last,centre+width*.5);
+        }
+        if(first<last)spans.push_back({first,last,i});
+    }
+    std::sort(spans.begin(),spans.end(),[](auto a,auto b){return a.first<b.first;});
+    const auto at=std::find_if(spans.begin(),spans.end(),[&](auto s){return s.index==anchor;});
+    if(at==spans.end())return {};
+    const auto adjacent=[&](auto a,auto b) {
+        const auto gap=b.first-a.last;
+        return gap>=-.3*axis.height && gap<=1.2*axis.height;
+    };
+    auto begin=at,end=at+1;
+    while(begin!=spans.begin() && adjacent(*(begin-1),*begin))--begin;
+    while(end!=spans.end() && adjacent(*(end-1),*end))++end;
+    std::vector<std::size_t> result;
+    if((end-begin>=2 || (axis.x<0 && start.words.size()>1)) && end-begin<=32)
+        for(;begin!=end;++begin)result.push_back(begin->index);
+    return result;
+}
+
 // Keep a bounded set of candidate lines in original index order. Equal
 // distances use the first index, independent of the order of the sweep.
 struct LineCandidates {
@@ -270,6 +339,30 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         const auto& words=source.lines[i].words;
         marked[i]=(!words.front().text.empty() && tall_mark(words.front().text.front())) ||
                   (!words.back().text.empty() && tall_mark(words.back().text.back()));
+    }
+    struct Row {std::vector<std::size_t> lines;SourceBox bounds,layout;detail::LabelAxis axis{};};
+    std::vector<Row> rows;
+    std::vector<bool> used(size);
+    for(std::size_t i=0;i<size;++i)used[i]=host[i]!=none;
+    for(std::size_t i=0;i<size;++i) {
+        if(isolated[i])continue;
+        const auto axis=detail::label_axis(source.lines[i].words.front());
+        if(!axis.height)continue;
+        auto run=detail::label_run(source,i,axis,isolated);
+        if(run.empty())continue;
+        auto bounds=boxes[i];
+        for(const auto id:run) {
+            isolated[id]=used[id]=true;
+            bounds=united(bounds,boxes[id]);
+        }
+        rows.push_back({std::move(run),bounds,{},axis});
+    }
+    // A vertical label without a compatible neighbour must not rejoin
+    // the same boxes as a top-to-bottom paragraph in the horizontal pass.
+    for(std::size_t i=0;i<size;++i) {
+        if(isolated[i])continue;
+        const auto axis=detail::label_axis(source.lines[i].words.front());
+        if(axis.height && std::abs(axis.y)>=8*std::abs(axis.x))isolated[i]=true;
     }
     std::vector<std::size_t> right(size,none),left(size,none),order(size);
     std::vector<std::int64_t> right_score(size,infinity),left_score(size,infinity);
@@ -459,9 +552,6 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         }
     }
     for(std::size_t a=0;a<size;++a)if(gutter[a]){left[right[a]]=none;right[a]=none;}
-    struct Row {std::vector<std::size_t> lines;SourceBox bounds,layout;};
-    std::vector<Row> rows;std::vector<bool> used(size);
-    for(std::size_t i=0;i<size;++i)used[i]=host[i]!=none; // silent: attached to its host's block below
     const auto append_chain=[&](std::size_t first) {
         Row row;
         for(auto at=first;at!=none && !used[at];) {
@@ -518,10 +608,13 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     positions.reserve(rows.size());
     for(std::size_t r=0;r<rows.size();++r){
         auto& row=rows[r];
-        std::stable_sort(row.lines.begin(),row.lines.end(),[&](auto a,auto b){return boxes[a].x<boxes[b].x;});
+        if(!row.axis.height)std::stable_sort(row.lines.begin(),row.lines.end(),[&](auto a,auto b){return boxes[a].x<boxes[b].x;});
         std::vector<const SourceWord*> words;
         for(const auto line:row.lines)for(const auto& word:source.lines[line].words)words.push_back(&word);
-        std::stable_sort(words.begin(),words.end(),[](const auto* a,const auto* b){return reading_box(*a).x<reading_box(*b).x;});
+        std::stable_sort(words.begin(),words.end(),[&](const auto* a,const auto* b){
+            if(row.axis.height)return row.axis.along(source_box(*a))<row.axis.along(source_box(*b));
+            return reading_box(*a).x<reading_box(*b).x;
+        });
         for(const auto* word:words){if(!row_text[r].empty())row_text[r]+=L' ';row_text[r]+=word->text;}
         // A single exaggerated/descender box must not determine the text
         // size or vertical order of the whole row. Layout uses robust word
@@ -683,6 +776,26 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     });
     auto row_order=std::move(pitch_order);
     detail::PageOrder(positions).arrange(row_order);
+    // A scan fed in backwards has a common leftward axis on every row.
+    // Invert the line order only for one unambiguous column. A stamp,
+    // rotated chart label or second monitor must not turn the whole page.
+    if(row_count>=3 && std::all_of(rows.begin(),rows.end(),[&](const Row& row) {
+        const auto& first=source.lines[row.lines.front()];
+        const auto axis=detail::label_axis(first.words.front());
+        return axis.x<-.98 && same_monitor(first.monitor,source.lines[rows[0].lines.front()].monitor) &&
+               (row.axis.x<-.98 || (row.lines.size()==1 && first.words.size()==1));
+    })) {
+        bool column=true;
+        for(std::size_t i=1;i<row_count;++i) {
+            const auto a=rows[row_order[i-1]].bounds,b=rows[row_order[i]].bounds;
+            if(a.bottom()>b.y || a.x>=b.right() || b.x>=a.right())column=false;
+        }
+        if(column) {
+            std::reverse(row_order.begin(),row_order.end());
+            std::fill(next.begin(),next.end(),row_count);
+            std::fill(previous.begin(),previous.end(),row_count);
+        }
+    }
     // Do not jump over a real intervening row merely because its smaller
     // type or indentation failed the continuation test. Check only selected
     // edges, keeping this bounded by the existing quadratic row search.

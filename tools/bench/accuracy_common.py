@@ -13,7 +13,7 @@ import time
 
 import PIL
 
-from accuracy_cases import REFRESH_SIZES
+from accuracy_cases import REFRESH_SIZES, STRESS_SUITES
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(os.environ.get('OKUREAD_WORK_DIR') or ROOT / '.work').resolve()
@@ -25,7 +25,9 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-NAMED_SUITES = ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', 'tables', 'density')
+ORIENTATION_SUITES = ('charts', 'challenges', 'challenges-83', 'typography', 'inverted', *STRESS_SUITES)
+SHARED_SUITES = ('tables', 'density', 'long-words', 'separators', *ORIENTATION_SUITES)
+NAMED_SUITES = ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', *SHARED_SUITES)
 PRECISIONS = ('fp32', 'tf32', 'fp16')
 PRECISION_NAMES = {1: 'fallback_float', 2: 'fp16', 3: 'fp32', 4: 'tf32'}
 DISPLAY = {'fp32': 'FP32', 'tf32': 'TF32 enabled', 'fp16': 'FP16', 'fallback_float': 'FP32 fallback'}
@@ -34,7 +36,7 @@ DISPLAY = {'fp32': 'FP32', 'tf32': 'TF32 enabled', 'fp16': 'FP16', 'fallback_flo
 def options(parser, *, refresh=False):
     parser.add_argument('--precision', choices=('preferred', *PRECISIONS, 'compare'), default='preferred',
                         help='Compare runs strict FP32, TF32-enabled FLOAT and the native FP16 graph.')
-    suites = ('expanded', 'core', 'screens', 'desktop', 'small-desktop', 'tables', 'density')
+    suites = ('expanded', 'expanded-220', 'expanded-192', 'core', 'screens', 'desktop', 'small-desktop', *SHARED_SUITES)
     if refresh:
         suites += ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', *REFRESH_SIZES)
     parser.add_argument('--suite', choices=suites, default='expanded', help='Choose the generated image set')

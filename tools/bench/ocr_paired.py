@@ -248,8 +248,9 @@ def main():
     parser.add_argument('--reference', type=Path, required=True, help='Earlier trusted OCR benchmark executable under .work')
     parser.add_argument('--candidate', type=Path, default=EXE, help='Trusted candidate OCR benchmark build under .work')
     source = parser.add_mutually_exclusive_group()
-    source.add_argument('--suite', default='desktop', choices=('core', 'expanded', 'screens', 'desktop', 'small-desktop',
-                                                              *NAMED_SUITES, *REFRESH_SIZES))
+    source.add_argument('--suite', default='desktop',
+                        choices=('core', 'expanded', 'expanded-220', 'expanded-192', 'screens', 'desktop', 'small-desktop',
+                                 *NAMED_SUITES, *REFRESH_SIZES))
     source.add_argument('--manifest', type=Path, help='Private local reference set under .work')
     parser.add_argument('--rounds', type=int, default=4, help='Even number of paired rounds (2 to 30)')
     parser.add_argument('--timing-runs', type=int, default=3, help='Timed reads per input per worker (1 to 50)')

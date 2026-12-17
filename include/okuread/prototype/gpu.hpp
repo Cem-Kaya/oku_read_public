@@ -14,6 +14,7 @@ inline constexpr int foreground_band_fit=16; // Explicit retry of complete Unanc
 inline constexpr int peripheral_scene_fit=32; // Final bounded retry; requires both flags above.
 inline constexpr int no_detached_ink_fit=64; // Literal ASCII glyphs with no detached marks.
 inline constexpr int test_skip_outline_palette=128; // Private failure-path fixture only.
+inline constexpr int tracked_letter_fit=1<<22; // Measure individual capitals on a recovered label.
 // Polarity retry only (requires both band flags): the ink is the white fill
 // inside a dark letter outline, so picture patches of other colours touching
 // the letters never veto the fit. Bounds still come from fill-coloured cells.
@@ -35,6 +36,9 @@ struct Quad {
     // Detector-stage bit 4 preserves straight eligibility across ribbon scoring;
     // the host consumes/clears it before internal recognition-window bits 1/2.
     int validWidth{},internalEdges{},componentRoot{-1};
+    // The low byte retains the original edge flags. Only synthetic
+    // recognition alternatives encode a count of upright glyphs above it.
+    static constexpr int stack_cell_unit=256;
     ribbon::Geometry ribbon;
 };
 struct Colors { int foreground[3]{},background[3]{255,255,255};int valid{};int outline[3]{};int has_outline{};int outline_width{}; };

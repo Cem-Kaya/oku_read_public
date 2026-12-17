@@ -16,6 +16,7 @@ struct Word {
     float curve_error{};
     unsigned line{};
     bool needs_verification{};
+    bool tracked_letters{};
     bool from_curve{},geometry_valid{true},ink_fitted{},reading_fallback{};
     // Original unwarped recognition authority, before an overlapping optional
     // ribbon hypothesis vetoes visual geometry. Never serialized as text.

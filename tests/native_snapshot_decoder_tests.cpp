@@ -182,6 +182,10 @@ int main() {
     // --- measured classification tables: spot rules from text_policy.hpp ---
     check(unit_accepted(u'a') && unit_accepted(u'Z') && unit_accepted(u'0'), "ascii letter/digit accepted");
     check(!unit_accepted(u'|'), "bare vertical stroke rejected despite Sm category");
+    check(!risk(L"src/**/tests/{io,ui}/[A-Z]*_fixture.?(spec|test).ts") && !risk(L"(png|jpeg)"),
+          "read printed alternatives without changing punctuation");
+    check(risk(L"|") && risk(L"foo|bar") && risk(L"(I|l)") && risk(L"(aa||bb)") &&
+          risk(L"(aa|bb") && risk(L"(aa|bb)|"), "ambiguous strokes stay restricted");
     check(!unit_accepted(u'`'), "grave accent not in punctuation set");
     check(unit_accepted(u'~') && unit_accepted(u'<') && unit_accepted(u'>'), "math symbols accepted");
     check(unit_accepted(u'\u00B0') && unit_accepted(u'\u25B3'), "degree and triangle special cases");

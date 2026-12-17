@@ -69,9 +69,34 @@ class Inputs(unittest.TestCase):
 
     def test_expanded_masks(self):
         samples = [reference(case) for case in suite('expanded', renderer=True)]
-        self.assertEqual(sum(bool(s.layout) for s in samples), 136)
-        self.assertEqual(sum(len(s.gaps) for s in samples), 1283)
-        self.assertEqual(fixtures(samples, False)[0][:8], struct.pack('<4sI', b'ORI1', 192))
+        self.assertEqual(sum(bool(s.layout) for s in samples), 164)
+        self.assertEqual(sum(len(s.gaps) for s in samples), 1352)
+        self.assertEqual(fixtures(samples, False)[0][:8], struct.pack('<4sI', b'ORI1', 224))
+        for sample in samples:
+            if sample.case.group == 'dialog':
+                self.assertEqual(len(sample.regions), 6)  # Two heading words, one payload, three footer words.
+                self.assertTrue(sample.layout)
+
+    def test_stress_masks(self):
+        for name, count in [('stress', 75), ('inverted', 27)]:
+            samples = [reference(case) for case in suite(name, renderer=True)]
+            self.assertEqual(fixtures(samples, False)[0][:8], struct.pack('<4sI', b'ORI1', count))
+            for s in samples:
+                if s.case.reference:
+                    self.assertFalse(s.layout)
+                self.assertEqual(bool(s.regions), bool(s.case.reference))
+
+    def test_challenge_masks(self):
+        samples = [reference(case) for case in suite('challenges', renderer=True)]
+        self.assertEqual(fixtures(samples, False)[0][:8], struct.pack('<4sI', b'ORI1', 120))
+        self.assertEqual(fixtures(samples[:83], False)[0][:8], struct.pack('<4sI', b'ORI1', 83))
+        self.assertTrue(all(not s.layout and s.regions for s in samples[83:]))
+        labelled = [s for s in samples if s.layout]
+        self.assertEqual(len(labelled), 3)
+        self.assertTrue(fixtures(labelled, True)[0])
+        for sample in samples[:10]:
+            self.assertGreaterEqual(len(sample.regions), len(sample.case.panels))
+            self.assertFalse(sample.layout)
 
     def test_small_desktop_masks_match_source_and_exclude_artwork(self):
         samples = [reference(case) for case in suite('small-desktop', renderer=True)]

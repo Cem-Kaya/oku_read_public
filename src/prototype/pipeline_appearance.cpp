@@ -66,6 +66,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             if(!source_detached_marks(result.words[i].text))search[i].internalEdges|=gpu::no_detached_ink_fit;
             const auto& text=result.words[i].text;
             if(simple_letter_run(text)) {
+                if(result.words[i].tracked_letters)search[i].internalEdges|=gpu::tracked_letter_fit;
                 search[i].internalEdges |= static_cast<int>(text.size()) << 8;
                 const auto quote=text.find(char(0x27));
                 if (quote!=std::string::npos) search[i].internalEdges |= static_cast<int>(quote+1) << 16;

@@ -26,6 +26,43 @@ int main()
     try
     {
         {
+            SourceLines page{{line(-1700,-930,60,18,L"Last"),line(-1700,-875,60,18,L"Middle"),
+                              line(-1700,-817,60,18,L"First")}};
+            for(auto& row:page.lines) {
+                auto& word=row.words.front();
+                word.has_quad=true;
+                word.quad={60,18,0,18,0,0,60,0};
+            }
+            const auto scan=reading_blocks(decode_source_lines(encode_source_lines(page)));
+            check(scan.size()==3 && scan.front().text==L"First" && scan.back().text==L"Last");
+            page.lines[1].words.front().quad={0,0,60,0,60,18,0,18};
+            check(reading_blocks(page).front().text==L"Last");
+            auto left=page.lines[0].words.front();
+            left.text=L"word";left.box.x-=68;
+            page.lines[0].words.insert(page.lines[0].words.begin(),left);
+            check(reading_blocks(page).front().text==L"Last word");
+        }
+        {
+            // The top word is last when a chart axis reads upwards.
+            SourceLines axis{{line(-1750,-956,16,50,L"revenue"),line(-1750,-900,16,50,L"Net")}};
+            for(auto& item:axis.lines) {
+                auto& word=item.words.front();
+                word.has_quad=true;
+                word.drawing=SourceWord::Drawing::tilted;
+                word.quad={0,50,0,0,16,0,16,50};
+            }
+            const auto up=reading_blocks(decode_source_lines(encode_source_lines(axis)));
+            check(up.size()==1 && up.front().text==L"Net revenue");
+            check(up.front().lines==std::vector<std::size_t>{1,0} && up.front().targets.size()==2);
+            axis.lines[0].words.front().quad={16,0,16,50,0,50,0,0};
+            check(reading_blocks(axis).size()==2);
+            axis.lines[1].words.front().quad={16,0,16,50,0,50,0,0};
+            const auto down=reading_blocks(axis);
+            check(down.size()==1 && down.front().text==L"revenue Net");
+            axis.lines[1].monitor={-2000,-1080,2000,1080};
+            check(reading_blocks(axis).size()==2);
+        }
+        {
             // Two tall boxes can span separate panels even when their
             // horizontal gap passes the initial neighbour search.
             SourceLines pair{{line(-1770,-901,42,10,L"Cabin"), line(-1706,-902,44,10,L"Stop")}};

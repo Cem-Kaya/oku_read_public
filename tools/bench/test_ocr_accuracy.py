@@ -20,6 +20,14 @@ LAUNCHES = b'RUN1' + struct.pack('<8Q', 1, 0, 1, 0, 0, 0, 0, 0)
 
 
 class Metrics(unittest.TestCase):
+    def test_exact_labels_reserve_occurrences_and_keep_symbols(self):
+        counts = score('Gain -6.2\nGain\nIdle\nID-28', 'Idle Gain +6.2 id-28', literal_labels=True)
+        self.assertEqual((counts['labels'], counts['exact_labels']), (4, 2))
+        counts = score('Gain -6.2\nGain', 'Gain -6.2', literal_labels=True)
+        self.assertEqual(counts['exact_labels'], 1)
+        counts = score('Build\nfoo?(a|b)', 'foo?(a|b) Build', literal_labels=True, long_word='foo?(a|b)')
+        self.assertEqual((counts['exact_labels'], counts['exact_long_words']), (2, 1))
+
     def test_bit_vectors_match_edit_matrix(self):
         from itertools import product
 
@@ -109,6 +117,23 @@ class Metrics(unittest.TestCase):
         self.assertEqual(score('Café.', 'café')['exact_text'], 0)
         self.assertEqual(score('café', 'cafe')['missing'], 1)
 
+    def test_long_word_scoring_separates_disappearance_from_punctuation_and_duplicates(self):
+        target = '{"mode":"Read","page":12}'
+        reference = f'Review\n{target}\nClose'
+
+        def check(actual):
+            row = score(reference, f'Review\n{actual}\nClose', long_word=target)
+            self.assertEqual(row['missed_pages'], 0)
+            return row['exact_long_words'], row['unmatched_long_words'], row['repeated_long_words']
+
+        self.assertEqual(check(''), (0, 1, 0))
+        self.assertEqual(check(target), (1, 0, 0))
+        self.assertEqual(check(target + ' ' + target), (0, 0, 1))
+        for text in (target.lower(), target[:-1], target + '.', target.replace(',', ', '), 'page'):
+            self.assertEqual(check(text), (0, 0, 0))
+        with self.assertRaises(ValueError):
+            score(reference, '', long_word='not present')
+
     def test_empty_and_micro_average(self):
         missed = score('a b c', '')
         hallucination = score('', 'a')
@@ -179,6 +204,21 @@ class Protocol(unittest.TestCase):
         for invalid in (dict(report, complete=False), dict(report, corpus_sha256='changed'), dict(report, schema=0)):
             with self.assertRaises(ValueError):
                 compare(report, invalid)
+
+    def test_dialog_target_is_reported_even_when_labels_survive(self):
+        target = '{"item":"sample"}'
+        case = Case('dialog_test', 'dialog', self.case.image, f'Private\n{target}\nwords', long_word=target)
+        self.assertNotEqual(fixtures([case])[1],
+                            fixtures([Case(case.name, case.group, case.image, case.reference)])[1])
+        data = decode(self.output, [case], 'medium')
+        self.assertEqual(data['overall']['unmatched_long_words'], 1)
+        report = dict(corpus='generated', corpus_sha256='c', case_count=1, started_utc='now', results={'medium': data},
+                      environment=dict(os='Windows', gpu_driver=['test'], cuda_device=0,
+                                       build='test', commit='test', dirty=False))
+        page = markdown(report)
+        self.assertIn('no matching target words in dialog_test', page)
+        self.assertNotIn(target, page)
+        self.assertNotIn('Private words', page)
 
     def test_refresh_requires_its_own_counters_even_without_timings(self):
         counters = struct.pack('<4s4I', b'RFR1', 9, 22, 9, 4)
@@ -422,11 +462,82 @@ class Protocol(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         list(supplied(manifest, path))
 
+    def test_five_rounds_and_opposite_angles(self):
+        cases = list(suite('stress'))
+        self.assertEqual(len(cases), 75)
+        self.assertEqual(len({c.name for c in cases}), 75)
+        for i in range(5):
+            part = cases[i*15:(i+1)*15]
+            self.assertEqual(fixtures(part)[1], fixtures(list(suite(f'stress-{i+1}')))[1])
+            for prefix in ('work_', 'plot_', 'play_'):
+                self.assertEqual(sum(c.name.startswith(prefix) for c in part), 5)
+        self.assertEqual(sum(bool(c.long_word) for c in cases), 5)
+        self.assertTrue(any(not c.reference for c in cases))
+        for c in cases:
+            self.assertTrue(c.literal_labels)
+            row = score(c.reference, c.reference, panels=c.panels, literal_labels=True, long_word=c.long_word)
+            self.assertEqual(row['exact_labels'], row['labels'])
+            self.assertEqual(row['panels'], row['intact_panels'])
+        inverted = list(suite('inverted'))
+        self.assertEqual(len(inverted), 27)
+        controls = [c for c in suite('challenges') if c.name.endswith('_0') and c.group == 'angle_labels']
+        self.assertEqual(len(controls), 3)
+        for ctrl, turned in zip(controls, inverted[8::9], strict=True):
+            self.assertEqual(ctrl.reference, turned.reference)
+            self.assertEqual(ctrl.ink_mask.rotate(180), turned.ink_mask)
+
+    def test_challenge_controls_and_label_order(self):
+        cases = list(suite('challenges'))
+        self.assertEqual(len(cases), 120)
+        self.assertEqual(len({case.name for case in cases}), len(cases))
+        self.assertEqual(fixtures(cases)[1], fixtures(list(suite('challenges', renderer=True)))[1])
+        self.assertEqual(fixtures(cases[:83])[1], fixtures(list(suite('challenges-83')))[1])
+        self.assertEqual(fixtures(cases[83:])[1], fixtures(list(suite('typography')))[1])
+        self.assertEqual(sum(len(c.panels) for c in cases), 66)
+        keyed = {c.name: c for c in cases}
+        for a, b in (('stacked_chart_stack', 'stacked_chart_rotated'),
+                     ('stacked_sign_stack', 'stacked_sign_flat'),
+                     ('spacing_menu_control', 'spacing_menu_tracked'),
+                     ('contrast_hud_control', 'contrast_hud_tight'),
+                     ('holdout_stock_level', 'holdout_stock_upright'),
+                     ('holdout_rain_level', 'holdout_rain_slanted')):
+            self.assertEqual(keyed[a].reference, keyed[b].reference)
+            self.assertNotEqual(keyed[a].image.tobytes(), keyed[b].image.tobytes())
+        for case in cases[83:]:
+            self.assertEqual(score(case.reference, case.reference, panels=case.panels)['intact_panels'],
+                             len(case.panels))
+        charts = list(suite('charts'))
+        self.assertEqual(fixtures(cases[:10])[1], fixtures(charts)[1])
+        self.assertEqual(sum(len(c.panels) for c in charts), 44)
+        for control, rotated in ((0, 1), (3, 4), (6, 7)):
+            self.assertEqual(charts[control].reference, charts[rotated].reference)
+            self.assertFalse(charts[control].panels)
+            self.assertTrue(charts[rotated].panels)
+        for case in charts:
+            self.assertEqual(score(case.reference, case.reference, panels=case.panels)['intact_panels'],
+                             len(case.panels))
+        label = charts[1].panels[0]
+        reordered = ' '.join(reversed(label.split()))
+        self.assertEqual(score(label, reordered, panels=(label,))['intact_panels'], 0)
+        angles = [c for c in cases if c.group == 'angle_labels']
+        self.assertEqual(len(angles), 51)
+        self.assertEqual(len({c.reference for c in angles}), 3)
+
+    def test_intentional_spaces(self):
+        cases = list(suite('separators'))
+        self.assertEqual(len(cases), 18)
+        self.assertEqual(fixtures(cases)[1], fixtures(list(suite('separators', renderer=True)))[1])
+        for c in cases:
+            self.assertGreater(score(c.reference, c.reference.replace(' ', ''))['missing'], 0)
+
     def test_expanded_and_monitor_sets(self):
         expanded = list(suite('expanded'))
-        self.assertEqual(len(expanded), 192)
+        self.assertEqual(len(expanded), 224)
+        self.assertEqual(fixtures(expanded[:192])[1], fixtures(list(suite('expanded-192')))[1])
+        self.assertEqual(fixtures(expanded[:220])[1], fixtures(list(suite('expanded-220')))[1])
+        self.assertEqual(fixtures(expanded[192:220])[1], fixtures(list(suite('long-words')))[1])
         self.assertEqual(sum(not c.reference for c in expanded), 34)
-        self.assertEqual(sum(len(tokens(c.reference)) for c in expanded), 1838)
+        self.assertEqual(sum(len(tokens(c.reference)) for c in expanded), 2196)
         self.assertEqual(sum(c.group == 'curved_captions' for c in expanded), 22)
         self.assertEqual(sum(c.group == 'browser_titles' for c in expanded), 26)
         self.assertEqual(fixtures(expanded)[0][:8], struct.pack('<4sI', b'ORA1', len(expanded)))
@@ -498,6 +609,30 @@ class Protocol(unittest.TestCase):
             after.rows[-1].draw(expected)
             self.assertIsNone(ImageChops.difference(expected, after.image).getbbox())
             self.assertIsNotNone(ImageChops.difference(before.image, after.image).getbbox())
+
+    def test_long_words_keep_literal_punctuation_and_shared_pixels(self):
+        cases = list(suite('long-words'))
+        self.assertEqual(len(cases), 28)
+        self.assertEqual(sum(bool(c.long_word) for c in cases), 24)
+        self.assertEqual({c.group for c in cases}, {'json', 'url', 'mixed', 'prose', 'path', 'identifier',
+                                                   'repeated_json', 'dialog'})
+        self.assertEqual(fixtures(cases)[1], fixtures(list(suite('long-words', renderer=True)))[1])
+        for case in cases:
+            self.assertEqual([r.text for r in case.rows], case.reference.splitlines())
+            if case.group == 'prose':
+                self.assertFalse(case.long_word)
+                continue
+            target = case.long_word
+            row, = [r for r in case.rows if target in r.text.split()]
+            self.assertGreater(font(row.px).getlength(target), 20 * row.px)
+            if case.group in ('json', 'mixed', 'dialog', 'repeated_json'):
+                self.assertTrue(json.loads(target))
+            if case.group == 'dialog':
+                self.assertEqual(case.rows[1].text, target)
+                self.assertEqual(len(case.rows), 3)
+            # Neighbours must not contribute a match if OCR drops the entire target.
+            without = case.reference.replace(target, '')
+            self.assertEqual(score(case.reference, without, long_word=target)['unmatched_long_words'], 1)
 
     def test_tables_keep_cell_order_and_ground_truth_for_both_benchmarks(self):
         cases = list(suite('tables'))

@@ -1,4 +1,5 @@
 #include "recognition_words.hpp"
+#include "stack_fragments.hpp"
 #include "compact_retries.hpp"
 #include "detection_merge.hpp"
 #include "verified_region.hpp"
@@ -35,6 +36,309 @@ bool same(const std::vector<Word>& a,const std::vector<Word>& b) {
     }
     return true;
 }
+void display_lettering_contract() {
+    gpu::Quad column{};
+    const float corners[]{10,100,10,0,30,0,30,100};
+    std::copy(std::begin(corners),std::end(corners),column.xy);
+    auto frame=stack_frame(column);
+    check(frame && frame->xy[0]==30 && frame->xy[1]==0 && frame->xy[3]==100,
+          "stack samples read an upright column from the top");
+    if(!frame)return;
+    frame->internalEdges=5*gpu::Quad::stack_cell_unit;
+    std::array<Word,2> pieces{};
+    pieces[0].text="NO";pieces[1].text="TES";
+    for(auto& word:pieces){word.confidence=.99F;word.line=42;}
+    const auto title=stack_reading(*frame,pieces);
+    check(title && title->text=="NOTES" && title->line==42 && !title->geometry_valid &&
+          !title->independently_qualified_rectangle && title->quad==title->search_quad &&
+          std::equal(title->quad.begin(),title->quad.end(),frame->xy),
+          "a stacked title keeps its full privacy and reading box without rotating its ink");
+    pieces[1].text="TE";
+    check(!stack_reading(*frame,pieces),"the cell count must agree with the reading");
+    pieces[1].text="123";
+    check(!stack_reading(*frame,pieces),"separate numbers are not a stacked title");
+    pieces[1].text="TES";pieces[1].confidence=.78F;
+    check(!stack_reading(*frame,pieces),"weak stacked letters cannot replace a reading");
+    column.internalEdges=1;
+    check(!stack_frame(column) && !stack_frame(quad()),"exclude splits and horizontal labels");
+    column.internalEdges=0;column.ribbon.unsupported=true;
+    check(!stack_frame(column),"never flatten an unsupported curve");
+
+    const auto heading=[](float width) {
+        gpu::Quad q{};
+        const float xy[]{0,10,width,10,width,50,0,50};
+        std::copy(std::begin(xy),std::end(xy),q.xy);
+        q.validWidth=int(width*1.2F);
+        return q;
+    };
+    auto line=heading(300);
+    const auto letters=[](float pitch) {
+        std::vector<Word> words;
+        float x=10;
+        for(const char c:std::string("LOADSAVE")) {
+            Word w;w.text=c;w.confidence=.98F;
+            w.quad={x,10,x+14,10,x+14,50,x,50};
+            w.search_quad=w.quad;
+            words.push_back(w);
+            x+=pitch+(c=='D'?40.F:0.F);
+        }
+        return words;
+    };
+    auto menu=letters(32);
+    const auto original=menu;
+    check(tracked_style(line,original,{}),"sustained isolated capitals support tracking");
+    const auto few=std::span(original).first(3);
+    const auto short_line=heading(105);
+    check(!tracked_style(short_line,few,{}),"isolated short initials keep their spaces");
+    auto nearby=line;
+    nearby.xy[1]+=70;nearby.xy[3]+=70;nearby.xy[5]+=70;nearby.xy[7]+=70;
+    check(tracked_style(short_line,few,std::span(&nearby,1)),"another nearby tracked label confirms the style");
+    auto ordinary=letters(32);ordinary.resize(2);
+    ordinary[0].text="A";ordinary[1].text="NEW";
+    check(!tracked_style(short_line,ordinary,std::span(&nearby,1)),"preserve an ordinary word after a short article");
+    group_tracked_letters(line,menu);
+    check(menu.size()==2 && menu.front().tracked_letters && menu.front().text=="LOAD" && menu.back().text=="SAVE" &&
+          menu.front().quad[2]==original[3].quad[2] && menu.back().search_quad[4]==original.back().search_quad[4],
+          "letter spacing within a word preserves real gaps and the full search span");
+    check(confirm_tracking(original,menu),"matching compact read confirms separators");
+    menu.front().text="ROAD";
+    check(!confirm_tracking(original,menu),"a compact retry cannot change a letter");
+    auto cells=letters(70);
+    group_tracked_letters(line,cells);
+    check(cells.size()==8,"spaced-out table cells remain separate");
+    line.internalEdges=2;
+    auto fragments=original;
+    group_tracked_letters(line,fragments);
+    check(fragments.size()==8 && !tracking_evidence(line,fragments),"skip cuts before considering letter spacing");
+}
+void fragmented_column_contract() {
+    std::vector<gpu::Quad> boxes;
+    std::vector<std::vector<Word>> words;
+    const auto column=[&](float x) {
+        float y=20;
+        for(char c:std::string_view("PARK")) {
+            gpu::Quad q{{x,y,x+18,y,x+18,y+20,x,y+20}};
+            Word w;w.text=c;w.confidence=.99F;
+            boxes.push_back(q);words.push_back({w});
+            y+=28;
+        }
+    };
+    column(40);
+    const auto groups=fragmented_stacks(boxes,words);
+    check(groups.size()==1 && groups.front().confirms("PARK") && !groups.front().confirms("PACK") &&
+          !groups.front().confirms("ARK") && groups.front().frame.xy[3]==124,
+          "a whole-column trial must match independent letters in the full source box");
+    words[1][0].text="4";
+    check(fragmented_stacks(boxes,words).empty(),"a digit blocks a column trial");
+    words[1][0].text="A";
+    boxes[1].internalEdges=1;
+    check(fragmented_stacks(boxes,words).empty(),"a split crop cannot fill a letter cell");
+    boxes[1].internalEdges=0;
+    column(360);
+    check(fragmented_stacks(boxes,words).empty(),"widely separated columns with aligned rows are a table");
+    Word full;
+    full.confidence=.81F;full.text="MＩＮＵＴＥＳ";
+    check(stack_hint(std::span(&full,1))=="MINUTES","full-width letters corroborate a column length");
+    full.text="X９";
+    check(stack_hint(std::span(&full,1)).empty(),"numbers never break a tie between candidate words");
+}
+void caption_spacing_contract() {
+    auto q=quad();q.validWidth=740;
+    std::array<Word,2> first;
+    first[0].text="Find";first[1].text="thehiddenpassage";
+    std::array<Word,4> second;
+    second[0].text="Find";second[1].text="the";second[2].text="hidden";second[3].text="passage";
+    for(auto& w:second)w.confidence=.99F;
+    check(try_caption_spacing(q,first) && confirm_caption_spacing(first,second),
+          "high confidence word boundaries with identical letters");
+    second[2].text="ridden";
+    check(!confirm_caption_spacing(first,second),"letters cannot change to recover a space");
+    second[2].text="hidden";second[2].confidence=.82F;
+    check(!confirm_caption_spacing(first,second),"weak retries cannot split a word");
+    first[1].text="the_hidden_passage";
+    check(!try_caption_spacing(q,first),"file identifiers stay literal");
+}
+void vertical_label_contract() {
+    gpu::Quad up{};
+    const float corners[]{10,90,10,0,26,0,26,90};
+    std::copy(std::begin(corners),std::end(corners),up.xy);
+    const auto other=opposite_vertical(up);
+    check(other && other->xy[0]==26 && other->xy[1]==0 && other->xy[3]==90,
+          "vertical retry rotates around the same pixels");
+    if(!other)return;
+    const auto restored=opposite_vertical(*other);
+    check(restored && std::equal(std::begin(corners),std::end(corners),restored->xy),"reverse twice restores the frame");
+    auto curved=up;
+    auto& r=curved.ribbon;
+    r.valid=true;r.ox=40;r.oy=100;r.uy=-90;r.vx=1;r.h0=9;r.h1=-2;
+    r.a=1;r.b=-9;r.c=8;r.start=.05;r.end=.92;
+    const auto turned=opposite_vertical(curved);
+    check(turned && turned->ribbon.Inside(128,128),"reversed ribbon retains a valid sample envelope");
+    if(turned)for(double u:{0.,.25,.7,1.})for(double v:{0.,.25,1.}) {
+        const auto a=r.At(1-u,1-v),b=turned->ribbon.At(u,v);
+        check(std::hypot(a.x-b.x,a.y-b.y)<1e-9,"reverse both curved coordinates without changing pixels");
+    }
+    auto down=*other;
+    for(int i=1;i<8;i+=2)down.xy[i]+=55;
+    check(compatible_detection_frames(up,true,down,true,true,true) && compatible_detection_frames(down,true,up,true,true,true),
+          "vertical halves with opposite principal axes join across a tile cut");
+    check(!compatible_detection_frames(up,true,down,false,true,true) && !compatible_detection_frames(up,true,down,true),
+          "reversed halves require two seam observations");
+    for(int i=1;i<8;i+=2)down.xy[i]+=34;
+    check(!compatible_detection_frames(up,true,down,true,true,true),"unrelated titles with a tiny overlap stay separate");
+    auto excluded=up;excluded.internalEdges=2;
+    check(!opposite_vertical(quad()) && !opposite_vertical(excluded),"horizontal and split words keep their orientation");
+    excluded=up;excluded.ribbon.unsupported=true;
+    check(!opposite_vertical(excluded),"unsupported geometry stays excluded");
+
+    std::array<Word,1> first{},second{};
+    first[0].text="Xyz";first[0].confidence=.85F;
+    second[0].text="Load";second[0].confidence=.99F;
+    check(prefer_opposite_vertical(first,second) && prefer_opposite_vertical({},second),"confident vertical reading wins");
+    check(!prefer_opposite_vertical(second,second),"preserve the original direction on ties");
+    second[0].text="MW";
+    check(!prefer_opposite_vertical(first,second),"a short fragment cannot replace a complete reading");
+    second[0].needs_verification=true;
+    check(!prefer_opposite_vertical({},second),"uncertain alternate provides no evidence");
+    auto horizontal=quad();horizontal.validWidth=480;
+    check(try_inverted(horizontal,first,false) && !try_inverted(horizontal,first,true),
+          "weak labels can retry without doubling recognition on upright pages");
+    const auto reverse=reversed_crop(horizontal);
+    check(reverse && reverse->xy[0]==horizontal.xy[4] && !reversed_crop(excluded),
+          "inverted label sampling stays on the supported footprint");
+    second[0].needs_verification=false;
+    second[0].text="2026";
+    check(!prefer_inverted(first,second),"a numeric counter has no independent directional evidence");
+    second[0].text="Revenue";
+    check(prefer_inverted(first,second),"strong complete label replaces an uncertain fragment");
+    auto symmetric=std::array<Word,2>{first[0],second[0]};
+    auto reversed=symmetric;
+    std::reverse(reversed.begin(),reversed.end());
+    for(auto& w:reversed)w.confidence=1;
+    check(!prefer_inverted(symmetric,reversed),"reading the same words backwards cannot authorize a reversal");
+}
+void cut_word_contract() {
+    // Forty symbols in each H12, W240 window. Neighbours read the same
+    // sixteen symbols in the overlap. No separator at either artificial cut.
+    const std::string text=R"({"source":{"scale":3},"title":"reader.show","requestId":"dialog-1234567890-abcdefghijk"})";
+    std::vector<std::string> dict(128);
+    for(size_t i=1;i<dict.size();++i)dict[i]=static_cast<char>(i);
+    std::array<gpu::Quad,3> windows{};
+    std::array<WindowCuts,3> cuts{};
+    std::array<std::vector<gpu::Token>,3> samples;
+    for(size_t i=0;i<windows.size();++i) {
+        const float x=10+144.F*i;
+        auto& q=windows[i];
+        const float xy[]{x,10,x+240,10,x+240,22,x,22};
+        std::copy(std::begin(xy),std::end(xy),q.xy);
+        q.internalEdges=i==0?2:i==1?3:1;
+        for(int k=0;k<40;++k)samples[i].push_back({text.at(i*24+k),3*k+1,3*k+1,.96F});
+        check(decode_recognition_words(q,samples[i],120,dict,5,&cuts[i]).empty(),
+              "a cut JSON fragment alone cannot reach the reading document");
+    }
+    std::array<unsigned,3> parents{5,5,5};
+    const auto recover=[&]{return recover_cut_word(windows,cuts,parents,dict);};
+    const auto join_pair=[&]{return recover_cut_word(std::span(windows).first(2),std::span(cuts).first(2),
+                                                    std::span(parents).first(2),dict);};
+    const auto whole=recover();
+    check(whole && whole->text==text && whole->line==5 && !whole->needs_verification &&
+          whole->confidence==.96F && whole->quad[0]==11 && whole->quad[2]==537 &&
+          whole->search_quad[0]==10 && whole->search_quad[2]==538,
+          "three windows preserve punctuation once, confidence and both outer source edges");
+    check(!join_pair(),"a word cannot be published before the final cut");
+    parents[0]=4;
+    check(!recover(),"a detector line change cannot supply a missing prefix");
+    parents[0]=5;
+    const auto middle=cuts[1];
+    cuts[1].left.tokens[8].id='?';
+    check(!recover(),"disagreement inside an overlap rejects the whole chain");
+    cuts[1]=middle;
+    auto weak=samples[1];
+    for(auto& t:weak)t.confidence=.65F;
+    decode_recognition_words(windows[1],weak,120,dict,5,&cuts[1]);
+    check(cuts[1].weak && !recover(),"a weak cut requests a retry and cannot supply strong evidence");
+    cuts[1]=middle;
+    decode_recognition_words(windows[1],{},120,dict,5,&cuts[1]);
+    check(!cuts[1].weak && !recover(),"an empty retry cannot leave stale evidence");
+    auto spaced=samples[1];spaced[21].id=' ';
+    decode_recognition_words(windows[1],spaced,120,dict,5,&cuts[1]);
+    const auto before=join_pair(),after=recover();
+    check(before && after && before->text==text.substr(0,45) && after->text==text.substr(46) &&
+          before->quad[2]<after->quad[0],"a middle window can finish one word and begin another");
+    cuts[1]=middle;
+    windows[1].ribbon.unsupported=true;
+    check(!recover(),"an unsupported curve cannot gain rectangle authority");
+    windows[1].ribbon.unsupported=false;
+    windows[1].internalEdges=1;
+    decode_recognition_words(windows[1],samples[1],120,dict,5,&cuts[1]);
+    const auto pair=join_pair();
+    check(pair && pair->text==text.substr(0,64),"two windows keep one copy of their shared text");
+    check(!recover(),"a missing internal edge breaks the chain");
+    auto right=samples[1];right[13].id=' ';
+    const auto tail=decode_recognition_words(windows[1],right,120,dict,5,&cuts[1]);
+    const auto prefix=join_pair();
+    check(prefix && prefix->text==text.substr(0,37) && tail.size()==1 &&
+          tail.front().text==text.substr(38,26) && prefix->quad[2]<tail.front().quad[0],
+          "a space near the far edge of overlap preserves the prefix and a separate suffix");
+    auto tight=right;
+    tight[12].last=tight[13].first-1;
+    tight[14].first=tight[13].last+1;
+    const auto neighbor=decode_recognition_words(windows[1],tight,120,dict,5,&cuts[1]);
+    const auto snug=join_pair();
+    check(snug && neighbor.size()==1 && snug->search_quad[2]==neighbor.front().search_quad[0],
+          "a one-step space bounds both ink searches at the shared midpoint");
+    windows[1].internalEdges=3;
+    decode_recognition_words(windows[1],right,120,dict,5,&cuts[1]);
+    const auto partial=join_pair();
+    const auto remaining=recover();
+    check(partial && partial->text==text.substr(0,37) && remaining && remaining->text==text.substr(38),
+          "a space near the cut separates two overlapping chains");
+
+    windows[1].internalEdges=1;
+    decode_recognition_words(windows[1],samples[1],120,dict,5,&cuts[1]);
+    auto left=samples[0];left[26].id=' ';
+    const auto head=decode_recognition_words(windows[0],left,120,dict,5,&cuts[0]);
+    const auto suffix=join_pair();
+    check(suffix && suffix->text==text.substr(27,37) && head.size()==1 &&
+          head.front().text==text.substr(0,26) && head.front().quad[2]<suffix->quad[0],
+          "the mirror cut keeps the separate prefix and recovers the suffix");
+    decode_recognition_words(windows[0],samples[0],120,dict,5,&cuts[0]);
+    decode_recognition_words(windows[1],samples[1],121,dict,5,&cuts[1]);
+    const auto shifted=join_pair();
+    check(shifted && shifted->text==text.substr(0,64),"independent timestep grids preserve the junction");
+    for(int k=1;k<8;k+=2)windows[1].xy[k]+=24;
+    check(!join_pair(),"matching letters on separate rows are not evidence of one word");
+    for(int k=1;k<8;k+=2)windows[1].xy[k]-=24;
+    std::vector<gpu::Token> repeated;
+    for(int i=0;i<120;i+=2)repeated.push_back({'0',i,i,.99F});
+    for(size_t i=0;i<2;++i)decode_recognition_words(windows[i],repeated,120,dict,5,&cuts[i]);
+    check(!join_pair(),"ambiguous offsets in a repeated run never claim an exact count");
+
+    // Wider shared span. The left reading owns positions far before
+    // the join even when a right-edge observation disagrees there.
+    for(int k=0;k<8;k+=2)windows[1].xy[k]-=48;
+    decode_recognition_words(windows[0],samples[0],120,dict,5,&cuts[0]);
+    auto overlapping=samples[1];
+    for(size_t i=0;i<overlapping.size();++i)overlapping[i].id=text.at(16+i);
+    auto early_space=overlapping;early_space[10].id=' ';
+    const auto rest=decode_recognition_words(windows[1],early_space,120,dict,5,&cuts[1]);
+    const auto short_overlap=join_pair();
+    check(short_overlap && short_overlap->text==text.substr(0,26) && rest.size()==1 &&
+          rest[0].text==text.substr(27,29),"matching evidence can end before the geometric midpoint");
+    overlapping[5].id='?';
+    decode_recognition_words(windows[1],overlapping,120,dict,5,&cuts[1]);
+    const auto distant=join_pair();
+    check(distant && distant->text==text.substr(0,56),"one distant substitution cannot erase a long matching run");
+    overlapping[6].id='?';
+    decode_recognition_words(windows[1],overlapping,120,dict,5,&cuts[1]);
+    check(!join_pair(),"multiple substitutions invalidate the alignment");
+    overlapping[5].id=text[21];overlapping[6].id=text[22];overlapping[12].id='?';
+    decode_recognition_words(windows[1],overlapping,120,dict,5,&cuts[1]);
+    const auto splice=word_splice(windows[0],cuts[0].right,windows[1],cuts[1].left);
+    check(splice && splice->right_begin<12 && splice->left_end==16+splice->right_begin,
+          "a central substitution moves the join into an exact run without shifting the text");
+}
+
 void medium_tail_contract() {
     const std::array<size_t,10> order{5,1,4,6,3,8,2,7,0,9};
     RecognizerCall call{};
@@ -772,6 +1076,11 @@ void packing_plan_contract() {
 }
 
 int main() {
+    display_lettering_contract();
+    fragmented_column_contract();
+    caption_spacing_contract();
+    vertical_label_contract();
+    cut_word_contract();
     compact_retry_contract();
     label_retry_contract();
     type_scale_contract();

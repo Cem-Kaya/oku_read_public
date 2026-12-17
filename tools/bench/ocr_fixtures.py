@@ -43,6 +43,8 @@ class Case:
     ink_mask: Image.Image | None = None
     panels: tuple[str, ...] = ()
     ink_regions: tuple[tuple[int, int, int, int], ...] = ()
+    long_word: str = ''  # Literal target, separate from surrounding labels.
+    literal_labels: bool = False  # Score each reference line including punctuation.
 
 
 def local_file(path, folder, byte_limit):

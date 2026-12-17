@@ -59,8 +59,9 @@ __device__ void measureWordMask(int left,int top,int spanW,int spanH,int columns
     const unsigned raisedMark = (static_cast<unsigned>(flags) >> 16) & 31;
     const bool finalBang = (flags & (1 << 21)) != 0;
     const bool outlinedCore = c.has_outline && fit.coreRgb;
+    const int minimumHeightPx = (flags & tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
     if (expected < 2 || expected > LetterBands::capacity || columns > 2048 ||
-        fit.v1-fit.v0 < (outlinedCore ? 16 : 25) || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
+        fit.v1-fit.v0 < minimumHeightPx || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
     // A weak antialiased bridge can join adjacent outlined capitals. Try
     // their strong seed columns only when the grown silhouette was ambiguous.
     const int attempts = outlinedCore ? 3 : 1;

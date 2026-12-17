@@ -9,7 +9,7 @@ import sys
 import uuid
 
 from accuracy_cases import REFRESH_SIZES, suite
-from accuracy_common import (MODELS, NAMED_SUITES, WORK, build, digest, latency, options, percent, provenance, read_measurement,
+from accuracy_common import (ORIENTATION_SUITES, MODELS, NAMED_SUITES, WORK, build, digest, latency, options, percent, provenance, read_measurement,
                              run_label, run_worker, schedule, settings, timing_table, verify_shared_plans)
 from ocr_fixtures import MAX_BATCH, MAX_BYTES, MAX_PIXELS, MAX_SIDE, local_file, supplied
 from ocr_metrics import label_changes, normalize, rates, score, summarize
@@ -37,6 +37,10 @@ def fixtures(cases):
         identity.update(json.dumps([case.name, case.group, case.reference]).encode('utf-8'))
         if case.panels:
             identity.update(json.dumps(case.panels).encode('utf-8'))
+        if case.long_word:
+            identity.update(json.dumps(case.long_word).encode('utf-8'))
+        if case.literal_labels:
+            identity.update(b'literal-labels-v1')
     identity.update(data)
     return bytes(data), identity.hexdigest()
 
@@ -142,7 +146,8 @@ def decode(output, cases, mode, precision='preferred', repeats=0, documents=None
         document = text.removeprefix('Monitor 1\n')
         if documents is not None:
             documents.append(normalize(document))
-        counts = score(case.reference, document, browser=case.group == 'browser_titles', panels=case.panels)
+        counts = score(case.reference, document, browser=case.group == 'browser_titles',
+                       panels=case.panels, long_word=case.long_word, literal_labels=case.literal_labels)
         rows.append(dict(name=case.name, group=case.group, size=case.image.size, counts=counts,
                          recognized=seen, uncertain=uncertain, accepted=words, lines=lines, from_curve=curved))
     if refresh:
@@ -215,6 +220,22 @@ def markdown(report):
                      f"{percent(c['exact_text_accuracy'])} | {percent(c['positive_text_accuracy'])} | "
                      f"{fp} | {percent(c['page_false_positive_rate'])} | {fn} |")
     lines.append('')
+    if any(run['overall'].get('long_words') for run in report['results'].values()):
+        lines += ['## Long unbroken strings', '',
+                  'Exact requires a single whitespace-delimited copy with the original case and punctuation. '
+                  'No matching words means none of the target’s alphanumeric words survived. '
+                  'A partial or misspelled string can still match some words.', '',
+                  '| Configuration | Targets | Exact once | No matching words | Multiple exact copies |',
+                  '| --- | ---: | ---: | ---: | ---: |']
+        for key, run in report['results'].items():
+            c = run['overall']
+            lines.append(f"| {run_label(key, run)} | {c['long_words']} | {c['exact_long_words']} | "
+                         f"{c['unmatched_long_words']} | {c['repeated_long_words']} |")
+        lines.append('')
+        for key, run in report['results'].items():
+            missing = [row['name'] for row in run['cases'] if row['counts'].get('unmatched_long_words')]
+            if missing:
+                lines.extend([f"{run_label(key, run)} had no matching target words in {', '.join(missing)}.", ''])
     if report.get('suite') == 'density':
         lines += ['## One-label changes', '',
                   'Each row compares fresh reads of two images differing by one new label. New counts a net '
@@ -286,7 +307,14 @@ def markdown(report):
                          "Order between titles is scored separately.")
         if overall['panels']:
             intact = f"Kept {overall['intact_panels']} of {overall['panels']}"
-            if report.get('suite') == 'mixed-scale':
+            if report.get('suite') in ORIENTATION_SUITES:
+                lines.append(f"{intact} rotated labels intact. The words in each label must occur "
+                             "together and in order. Their location in the document can vary.")
+                for row in run['cases']:
+                    c = row['counts']
+                    if c['panels']:
+                        lines.append(f"- {row['name']} retained {c['intact_panels']} of {c['panels']} rotated labels.")
+            elif report.get('suite') == 'mixed-scale':
                 lines.append(f"{intact} small status cards intact. "
                              "The ID and its number must appear together in the document.")
                 for row in run['cases']:
@@ -295,6 +323,12 @@ def markdown(report):
             else:
                 lines.append(f"{intact} cards intact. "
                              "Each card must retain all three lines in sequence without interleaving another card.")
+        if overall.get('labels'):
+            lines.append(f"Exact label text on {overall['exact_labels']} of {overall['labels']} reference lines. "
+                         "Case and punctuation must match. Label order and location are ignored.")
+        angles = run['by_group'].get('angle_labels') or run['by_group'].get('inverted')
+        if angles:
+            lines.append(f"Exact text on {angles['exact_text']} of {angles['cases']} isolated angle tests.")
         arcs = [row for row in run['cases'] if row['group'] == 'curved_captions']
         if arcs:
             lines.append(f"The recognizer marked words as curved on {sum(bool(row['from_curve']) for row in arcs)} "
@@ -397,6 +431,17 @@ def main():
                   f"false negatives {c['false_negatives']}. Precision {percent(c['precision'])}, "
                   f"recall {percent(c['recall'])}, F1 {percent(c['f1'])}. WER {percent(c['wer'])}, "
                   f"CER {percent(c['cer'])}.", flush=True)
+            if c.get('long_words'):
+                print(f"Long strings exact once {c['exact_long_words']}/{c['long_words']}. "
+                      f"No matching words {c['unmatched_long_words']}. Multiple exact copies "
+                      f"{c['repeated_long_words']}.", flush=True)
+            if c.get('labels'):
+                print(f"Exact labels including punctuation {c['exact_labels']}/{c['labels']}.", flush=True)
+            if report['suite'] in ORIENTATION_SUITES and c['panels']:
+                print(f"Rotated labels in order {c['intact_panels']}/{c['panels']}.", flush=True)
+            angles = result['by_group'].get('angle_labels') or result['by_group'].get('inverted')
+            if angles:
+                print(f"Isolated labels exact {angles['exact_text']}/{angles['cases']}.", flush=True)
             if args.timing_runs:
                 timing = result['timing']
                 t = timing.get('changed', timing['overall'])['document']

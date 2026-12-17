@@ -7,7 +7,7 @@ import sys
 import uuid
 
 from accuracy_cases import suite
-from accuracy_common import (WORK, build, digest, options, percent, provenance, run_label, run_worker,
+from accuracy_common import (WORK, ORIENTATION_SUITES, build, digest, options, percent, provenance, run_label, run_worker,
                              schedule, settings, timing_table, verify_shared_plans)
 from ocr_fixtures import local_file
 from rerender_fixtures import fixtures, reference, supplied
@@ -64,7 +64,10 @@ def markdown(report):
               'Background paint never counts as lettering.',
               'Centre and size errors use regions with at least one overlapping stroke pixel. '
               'Gaps apply to labelled spaces between words. A missing denominator is shown as n/a.']
-    if report.get('suite') == 'small-desktop':
+    if report.get('suite') in ORIENTATION_SUITES:
+        lines.append('Each chart label has its own text-only region. Chart artwork and grid lines are excluded. '
+                     'Known layouts are available only for upright interface cases with labelled word boxes.')
+    elif report.get('suite') == 'small-desktop':
         lines.append('Each region covers one label or one chart row. Reference lettering is resized separately '
                      'with the same filter as the image. There are no known upright boxes or labelled word gaps.')
     elif report['corpus'] == 'generated':
@@ -194,7 +197,8 @@ def main():
     parser.add_argument('--manifest', type=Path, help='Explicit local PNG and ink mask pairs under the work folder')
     parser.add_argument('--baseline', type=Path, help='Earlier re-render results.json for identical pixels and labels')
     args = options(parser)
-    has_layouts = not args.manifest and args.suite != 'small-desktop'
+    has_layouts = not args.manifest and args.suite not in ('small-desktop', 'separators') and (
+        args.suite not in ORIENTATION_SUITES or args.suite in ('challenges', 'challenges-83'))
     if args.mode == 'known' and not has_layouts:
         parser.error('Known layouts require upright generated typography. Choose --suite desktop for dense labels.')
     gpu = args.mode != 'known'

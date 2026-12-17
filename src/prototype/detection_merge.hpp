@@ -49,18 +49,26 @@ inline bool provisional_edge_fragment(const gpu::Quad&,bool,const gpu::Quad&,boo
 // fragment beside a dominant observation; ordinary joins keep their existing
 // crop geometry/decisions. The short-fragment correction is arrival-order safe.
 inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu::Quad& b,bool b_edge,
-                                        bool cross_tile_continuation=true) noexcept {
+                                        bool cross_tile_continuation=true,bool opposite_vertical_cuts=false) noexcept {
     if(a.ribbon.valid || b.ribbon.valid || a.ribbon.unsupported || b.ribbon.unsupported)return false;
     const auto aw=std::hypot(a.xy[2]-a.xy[0],a.xy[3]-a.xy[1]),bw=std::hypot(b.xy[2]-b.xy[0],b.xy[3]-b.xy[1]);
     const auto ah=std::hypot(a.xy[6]-a.xy[0],a.xy[7]-a.xy[1]),bh=std::hypot(b.xy[6]-b.xy[0],b.xy[7]-b.xy[1]);
     if(aw<2 || bw<2 || ah<2 || bh<2 || ah>bh*2 || bh>ah*2)return false;
     const auto ax=(a.xy[2]-a.xy[0])/aw,ay=(a.xy[3]-a.xy[1])/aw,bx=(b.xy[2]-b.xy[0])/bw,by=(b.xy[3]-b.xy[1])/bw;
-    if(ax*bx+ay*by<.985F)return false;
+    const float cosine=ax*bx+ay*by;
+    // On opposite sides of a horizontal tile seam the same vertical
+    // label can have opposite principal-axis signs. The union uses the
+    // wider baseline and recognition will check both reading directions.
+    const bool reversed=cosine<=-.985F && opposite_vertical_cuts && cross_tile_continuation && a_edge && b_edge &&
+        std::abs(ay)>=8*std::abs(ax) && std::abs(by)>=8*std::abs(bx);
+    if(cosine<.985F && !reversed)return false;
     const auto bounds=[](const gpu::Quad& q){
         std::array<float,4> r{q.xy[0],q.xy[1],q.xy[0],q.xy[1]};
         for(unsigned k=1;k<4;++k){r[0]=std::min(r[0],q.xy[2*k]);r[1]=std::min(r[1],q.xy[2*k+1]);r[2]=std::max(r[2],q.xy[2*k]);r[3]=std::max(r[3],q.xy[2*k+1]);}return r;
     };
     const auto aa=bounds(a),bb=bounds(b);
+    if(reversed && (std::min(aa[3],bb[3])-std::max(aa[1],bb[1])<.5F*std::min(ah,bh) ||
+                    std::max(aa[3],bb[3])-std::min(aa[1],bb[1])>19*std::min(ah,bh)))return false;
     const auto overlap=std::max(0.F,std::min(aa[2],bb[2])-std::max(aa[0],bb[0]))*std::max(0.F,std::min(aa[3],bb[3])-std::max(aa[1],bb[1]));
     if(overlap>.55F*std::min((aa[2]-aa[0])*(aa[3]-aa[1]),(bb[2]-bb[0])*(bb[3]-bb[1])))return true;
     if(!cross_tile_continuation || (!a_edge && !b_edge))return false;

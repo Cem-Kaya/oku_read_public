@@ -49,16 +49,40 @@ benchmark has no release threshold.
 
 | Mode | Input to the native renderer | Generated images |
 | --- | --- | ---: |
-| `known` | Supplied words, boxes, colours and weight tiers | 136 |
-| `medium` | Medium OCR detector and recognizer, then native decoding | 192 |
-| `extra` | Medium with the Tiny detector and Small recognizer, then native decoding | 192 |
+| `known` | Supplied words, boxes, colours and weight tiers | 164 |
+| `medium` | Medium OCR detector and recognizer, then native decoding | 224 |
+| `extra` | Medium with the Tiny detector and Small recognizer, then native decoding | 224 |
 
-The expanded set shares all 192 images with the [OCR benchmark](README.md).
+The expanded set shares all 224 images with the [OCR benchmark](README.md).
 It includes 78 small browser titles, 11 pairs of curved captions, numbers,
 accents, rotations, softened edges, other fonts, game panels and 34 text-free
 controls. An independent grayscale mask marks the input letters. Artwork,
 rules and other background pixels have zero reference ink. Each curved
 reference uses the same supersampled glyph layer as the source image.
+
+Use `--suite long-words` for the 28 images with compact JSON, URLs, paths,
+code identifiers and prose controls. Each unbroken string has its own
+region, including the middle line of each dialog. Use `--suite expanded-192`
+when comparing with a baseline from before these cases were added. Use
+`--suite expanded-220` to omit only the four new angled label probes.
+
+Use `--suite charts` for ten plots with per-label text masks, or
+`--suite challenges` for 120 cases including those plots, diagrams, game
+and interface text, and isolated labels at 17 angles. Use
+`--suite challenges-83` to retain the earlier 83 cases or `--suite typography`
+to measure the 37 new cases with letter stacks, spaced words, maps,
+spreadsheets and interface text. Only three interface scenes have word
+boxes for `known` mode. The charts, typography and separators suites require
+OCR mode. The 18 separator controls have one region per heading.
+Rotated masks follow the lettering and exclude axes, lines and symbols
+drawn as artwork. See the OCR report for the separate label order score.
+
+Use `--suite stress` for 75 office, chart and game scenes, or
+`--suite stress-1` through `--suite stress-5` for individual rounds of 15.
+Use `--suite inverted` for 27 labels turned beyond 90 degrees. These
+suites use OCR and text-only masks. A region can cover a caption or a
+whole card. Outlines and simulated motion trails count as text ink.
+The controls without lettering check for unwanted painting.
 
 Use `--suite core` to retain the original 48 cases (38 with a known layout).
 Use `--suite screens` for seven monitor-sized pages, including portrait,
@@ -93,7 +117,7 @@ modes, and `--mode known` remains available with `--suite desktop`.
 words can have their boxes extended to satisfy the native four-pixel row
 constraint. This leaves the scoring mask unchanged. Curved, slanted, softened and alternate-font
 references use a whole-label mask and are omitted in this mode. Each OCR
-mode also reports the same 136-image subset for a like-for-like comparison.
+mode also reports the same 164-image subset for a like-for-like comparison.
 Known mode uses the flat-background fallback for cover where available. It
 does not estimate an ink mask from the GPU.
 

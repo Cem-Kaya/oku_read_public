@@ -36,6 +36,10 @@ python -B tools/bench/test_ocr_accuracy.py
 # Rerun an existing build with only the Medium engines.
 python -B tools/bench/ocr_accuracy.py --no-build --mode medium
 
+# Run just the long strings and their controls, also included in the default set.
+python -B tools/bench/ocr_accuracy.py --suite long-words
+python -B tools/bench/rerender_accuracy.py --suite long-words
+
 # Compare a new build with an earlier run on identical references and pixels.
 python -B tools/bench/ocr_accuracy.py --baseline '.work/evidence/ocr-accuracy-<id>/results.json'
 ```
@@ -270,7 +274,7 @@ Installed builds ignore the variable. The benchmarks require the explicit
 
 ## What the cases measure
 
-The default `expanded` suite shares 192 generated images with the re-render
+The default `expanded` suite shares 224 generated images with the re-render
 benchmark, including 34 text-free controls. It includes 78 titles under thumbnails
 at 8–14 px in light and dark layouts, muted and wrapped titles, short words,
 dense lines, accents and text crossing tile boundaries. Repeated words and
@@ -280,6 +284,81 @@ two-column example. Controls include a clear sentence, a blank frame and
 icons, bar charts, waves, indicators and barcode-like patterns without text.
 Other groups exercise game panels, contrast, font families, slanted and
 softened lettering, numbers, punctuation, Turkish and accented Latin text.
+
+Cases 193–220 also run separately with `--suite long-words`. They include
+24 unbroken strings and four spaced prose controls. Compact JSON appears
+alone, between labels, in a repeated array and inside a dialog with a heading
+and footer. The other targets are URLs, Windows paths and qualified code
+identifiers. The set uses light and dark backgrounds and type from 11 to 30 px.
+The final four cases probe a three-word label at ±45° and ±90°. Use
+`--suite expanded-220` for the set before these four, or `--suite expanded-192`
+for the original set without the long strings.
+
+Run `python -B tools/bench/ocr_accuracy.py --suite charts` to measure ten
+charts. Three pairs keep the wording fixed while turning an axis title,
+category ticks or trend annotations. Others combine opposing vertical axes,
+slanted dates, gridlines and dark backgrounds. A separate count checks the
+44 rotated labels. Each label's normalized words must appear consecutively
+in the right order, anywhere in the document. This catches a reversed axis
+title even at perfect word recall. It does not verify punctuation, uniqueness
+of every occurrence or placement. Overall edit distance also counts changes
+in reading order between chart elements. The reference follows the chart's
+logical sections, which can differ from a spatial scan of individual ticks.
+
+Use `--suite challenges` for the original 120 cases. The first 83 also run as
+`--suite challenges-83` for comparisons with older runs. These include
+the ten charts, nine binder, trend and diagram scenes, 13 interface scenes
+and 51 isolated labels (three phrases at 17 angles each). The isolated
+labels are scored for exact text. The interface cases include two-tone
+progress bars, outlined subtitles, game counters, wide letter spacing,
+terminal cursors, text decorations and keycaps. Four angle probes are also
+in the default suite.
+
+Use `--suite typography` for the 37 additional cases. The first 19 test
+upright letter stacks, tracked capitals, counters, progress labels and
+selected text. The next 18 vary fonts, spacing and layout on maps, signs,
+diagrams, spreadsheet headers and charts. Controls include a seat map,
+separate key labels, columns of numbers and rows of graphics. The 22
+rotated headers and axis labels use the same word-order metric as the
+44 chart labels. Stacked letters are upright, so their words count in
+the regular word and exact-text metrics. The suite uses local Windows
+fonts, including Bahnschrift, Palatino Linotype and Trebuchet MS.
+
+Run `--suite stress` for five additional rounds of 15 images each. Use
+`--suite stress-1` through `--suite stress-5` to measure them separately.
+Each round combines five office, five plot and five game scenes.
+
+| Round | Scenes |
+| --- | --- |
+| 1 | Turned receipts, inverted stamps, rotated charts and cards |
+| 2 | Exact file patterns, hashes, tiny signed ticks and HUD counters |
+| 3 | Folder spines, stacks of upright letters, grids and tilted map labels |
+| 4 | Marked documents, contrast changes across plotted bands and moving captions |
+| 5 | Mixed tables, dashboards, game boards, ambiguous rotations and separate controls |
+
+The exact-label count checks each nonempty reference line as a contiguous
+sequence of whitespace-delimited strings. It preserves capitalization and
+punctuation, normalizes whitespace and NFC, and assigns each occurrence
+once, longest sequences first. It ignores order between labels and position
+on screen. Check document edit rates separately for row and column order.
+These scenes include controls without lettering and are development cases.
+Keep them separate from the default set when comparing older reports.
+
+Use `--suite inverted` to extend the three isolated phrases beyond 90
+degrees. Each is rendered at ±95, ±110, ±135, ±160 and 180 degrees.
+The score is exact document text on the 27 images.
+
+Run `--suite separators` as a separate check on 18 short uppercase
+headings such as “A NEW” and “TYPE A”. Their ordinary word spaces
+should survive any changes to grouping widely spaced capitals.
+
+The **Long unbroken strings** section scores the target independently of
+surrounding text. Exact requires one complete, whitespace-delimited copy
+with matching case and punctuation. Multiple copies count separately.
+No matching words means that none of the target's alphanumeric words
+appear in the output. Misspellings can also cause this. Check the character
+error rate and individual case scores for partial readings. A dialog can
+pass the page presence check even if its entire middle line is missing.
 
 Eleven curved captions appear twice. Each pair uses identical glyph pixels.
 A 448 px image fits a single detector tile at 2× and a 736 px image places
