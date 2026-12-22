@@ -11,6 +11,7 @@ import uuid
 from accuracy_cases import REFRESH_SIZES, suite
 from accuracy_common import (ORIENTATION_SUITES, MODELS, NAMED_SUITES, WORK, build, digest, latency, options, percent, provenance, read_measurement,
                              run_label, run_worker, schedule, settings, timing_table, verify_shared_plans)
+from accuracy_hard import require_user_cases
 from ocr_fixtures import MAX_BATCH, MAX_BYTES, MAX_PIXELS, MAX_SIDE, local_file, supplied
 from ocr_metrics import label_changes, normalize, rates, score, summarize
 
@@ -314,6 +315,13 @@ def markdown(report):
                     c = row['counts']
                     if c['panels']:
                         lines.append(f"- {row['name']} retained {c['intact_panels']} of {c['panels']} rotated labels.")
+            elif report.get('suite') == 'user-hard':
+                lines.append(f"{intact} reported phrases intact. The words of each phrase must occur "
+                             "together and in order.")
+                for row in run['cases']:
+                    c = row['counts']
+                    if c['panels']:
+                        lines.append(f"- {row['name']} retained {c['intact_panels']} of {c['panels']} reported phrases.")
             elif report.get('suite') == 'mixed-scale':
                 lines.append(f"{intact} small status cards intact. "
                              "The ID and its number must appear together in the document.")
@@ -375,11 +383,12 @@ def main():
     args = options(parser, refresh=True)
     if args.profile_recognition and not args.timing_runs:
         parser.error('--profile-recognition requires positive --timing-runs')
+    require_user_cases(parser, args.suite)
     run = WORK / 'evidence' / ('ocr-accuracy-' + uuid.uuid4().hex)
     run.mkdir(parents=True)
     print(f'Benchmark evidence in {run}', flush=True)
     report = dict(benchmark=BENCHMARK, schema=SCHEMA, complete=False, started_utc=datetime.now(timezone.utc).isoformat(),
-                  corpus='local' if args.manifest else 'generated', capture_used=False, images_saved=False,
+                  corpus='local' if args.manifest or args.suite == 'user-hard' else 'generated', capture_used=False, images_saved=False,
                   recognized_text_saved=False, build_requested=not args.no_build, prepare_missing=args.prepare_missing,
                   suite='local' if args.manifest else args.suite, precision=args.precision, timing_runs=args.timing_runs,
                   replay='off' if args.no_replay else 'default', profile_recognition=args.profile_recognition,

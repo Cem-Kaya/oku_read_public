@@ -33,7 +33,7 @@ inline std::vector<StackFragments> fragmented_stacks(std::span<const gpu::Quad> 
     std::vector<Part> pieces;
     for(size_t i=0;i<crops.size();++i) {
         const auto& q=crops[i];
-        if(q.internalEdges || q.ribbon.valid || q.ribbon.unsupported || words[i].empty() || words[i].size()>2)continue;
+        if(!gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported || words[i].empty() || words[i].size()>2)continue;
         float l=q.xy[0],r=l,t=q.xy[1],b=t;
         for(int j=2;j<8;j+=2) {
             l=std::min(l,q.xy[j]);r=std::max(r,q.xy[j]);
@@ -70,14 +70,14 @@ inline std::vector<StackFragments> fragmented_stacks(std::span<const gpu::Quad> 
         }
         if(chain.size()<3)continue;
         for(auto k:chain)used[k]=true;
-        if(cells>10)continue;
+        if(cells>trial_policy::maximum_cells)continue;
         const auto bottom=pieces[chain.back()].bottom;
         const auto pitch=(bottom-first.top)/cells;
         if(pitch>1.65F*first.pitch())continue;
         StackFragments group;
         group.frame={{r,first.top,r,bottom,l,bottom,l,first.top}};
         group.frame.validWidth=32*cells;
-        group.frame.internalEdges=cells*gpu::Quad::stack_cell_unit;
+        gpu::SetStackCells(group.frame,cells);
         int offset{};
         bool aligned=true;
         int row_peers{};
@@ -114,8 +114,8 @@ inline std::vector<StackFragments> fragmented_stacks(std::span<const gpu::Quad> 
             const auto& q=crops[p.index];
             for(int n=0;n<p.cells;++n) {
                 const auto& w=words[p.index][q.xy[3]<q.xy[1]?p.cells-1-n:n];
-                if(w.confidence>=.94F && !capital_letters(w.text))aligned=false;
-                group.witnesses+=w.confidence>=.94F?w.text.front():'\0';
+                if(w.confidence>=trial_policy::stack_witness && !capital_letters(w.text))aligned=false;
+                group.witnesses+=w.confidence>=trial_policy::stack_witness?w.text.front():'\0';
             }
             offset+=p.cells;
         }

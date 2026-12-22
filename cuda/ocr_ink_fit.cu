@@ -55,11 +55,11 @@ __device__ void measureWordMask(int left,int top,int spanW,int spanH,int columns
     // The row histogram is dead after edge refinement. Reuse its 4096
     // entries to reduce each retained ink column to two row indices.
     __syncthreads();
-    const int expected = (flags >> 8) & 255;
-    const unsigned raisedMark = (static_cast<unsigned>(flags) >> 16) & 31;
-    const bool finalBang = (flags & (1 << 21)) != 0;
+    const int expected = SearchLetterCount(flags);
+    const unsigned raisedMark = SearchRaisedMark(flags);
+    const bool finalBang = SearchFinalBang(flags);
     const bool outlinedCore = c.has_outline && fit.coreRgb;
-    const int minimumHeightPx = (flags & tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
+    const int minimumHeightPx = HasSearchFlag(flags,tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
     if (expected < 2 || expected > LetterBands::capacity || columns > 2048 ||
         fit.v1-fit.v0 < minimumHeightPx || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
     // A weak antialiased bridge can join adjacent outlined capitals. Try
@@ -453,7 +453,7 @@ __global__ void orientedInk(Image image,const Quad* search,const Quad* detected,
 {
     const int i = blockIdx.x, t = threadIdx.x;
     auto a=color_frame(search[i]);a.detectedWidth=color_frame(detected[i]).width;
-    a.detached=(search[i].internalEdges & no_detached_ink_fit)==0;
+    a.detached=!HasSearchFlag(search[i],no_detached_ink_fit);
     const auto c=cs[i];
     // Bound bright cores by their measured colour, rather than intermediate
     // scene pixels above the luma midpoint.
@@ -462,11 +462,11 @@ __global__ void orientedInk(Image image,const Quad* search,const Quad* detected,
     const int fg_chroma=max(c.foreground[0],max(c.foreground[1],c.foreground[2]))-
                         min(c.foreground[0],min(c.foreground[1],c.foreground[2]));
     const bool chromatic_outlined=c.valid && c.has_outline && fg_chroma>=60;
-    const bool strict_requested=(search[i].internalEdges & strict_foreground_fit)!=0;
+    const bool strict_requested=HasSearchFlag(search[i],strict_foreground_fit);
     const bool strict_foreground=strict_requested || bright_core || chromatic_outlined;
-    const bool recover_edge_background=strict_requested && (search[i].internalEdges & foreground_band_fit)!=0;
-    const bool recover_peripheral=recover_edge_background && (search[i].internalEdges & peripheral_scene_fit)!=0;
-    const bool outline_fill=recover_edge_background && (search[i].internalEdges & outline_fill_fit)!=0;
+    const bool recover_edge_background=strict_requested && HasSearchFlag(search[i],foreground_band_fit);
+    const bool recover_peripheral=recover_edge_background && HasSearchFlag(search[i],peripheral_scene_fit);
+    const bool outline_fill=recover_edge_background && HasSearchFlag(search[i],outline_fill_fit);
     // One ink bit and six reachability bits per cell plus row masses: ~46KiB.
     // Only opposite-edge-spanning components are exterior. Retain legitimate
     // glyphs/dots touching a single search edge or corner.
@@ -1160,9 +1160,9 @@ __global__ void orientedInk(Image image,const Quad* search,const Quad* detected,
         __syncthreads();
         const int spanW = right - left + 1, spanH = bottom - top + 1;
         const int ncells = spanW * spanH;
-        const int flags=search[i].internalEdges;
+        const int flags=SearchFlags(search[i]);
         auto& fit=out[i];
-        const int expectedLetters = (flags >> 8) & 255;
+        const int expectedLetters = SearchLetterCount(flags);
         const double fitHeight = fit.v1-fit.v0;
         // At body-text sizes a few shadow pixels destabilize the area/edge
         // weight estimate. Small chromatic cores still distinguish title ink.

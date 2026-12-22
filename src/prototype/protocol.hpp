@@ -1,5 +1,6 @@
 #pragma once
 #include <okuread/app/session.hpp>
+#include <okuread/prototype/snapshot_limits.hpp>
 #include "preparation_progress.hpp"
 #include <array>
 #include <bit>
@@ -53,13 +54,42 @@ struct WorkerTiming {
     std::array<double,phase_count> milliseconds{};
     std::uint32_t monitors{},detector_calls{},recognizer_calls{};
     // Optional numeric extension. A failure stage is one-based (item..close).
-    // Successful direct reads keep the existing, shorter wire representation.
+    // Without it and without frame adapters, a read keeps the shortest form.
     std::uint32_t hybrid_monitors{},capture_failure_stage{},capture_hresult{};
+    // Optional numeric extension: the distinct frame adapters (packed DXGI
+    // LUIDs, HighPart<<32|LowPart) of the read's monitor routes, in first
+    // monitor order. They own capture and OCR, unlike display adapters. They
+    // are only for in-process DXGI matching: never send or save the values.
+    // When present, the capture triple above is always written first, so the
+    // shorter legacy representations keep their meaning and stay decodable.
+    static constexpr std::uint32_t frame_adapter_tag=0x41555047; // 'GPUA'
+    std::uint32_t frame_adapter_count{};
+    std::array<std::uint64_t,snapshot_limits::monitors> frame_adapters{};
+    // Ignores zero (no adapter), repeats and anything past the bound.
+    void add_frame_adapter(std::uint64_t luid) noexcept {
+        if(!luid || frame_adapter_count>=frame_adapters.size())return;
+        for(std::uint32_t i=0;i<frame_adapter_count;++i)if(frame_adapters[i]==luid)return;
+        frame_adapters[frame_adapter_count++]=luid;
+    }
+    [[nodiscard]] static bool valid_frame_adapters(std::uint32_t count,const std::array<std::uint64_t,snapshot_limits::monitors>& luids) noexcept {
+        if(count>luids.size())return false;
+        for(std::uint32_t i=0;i<count;++i) {
+            if(!luids[i])return false;
+            for(std::uint32_t j=0;j<i;++j)if(luids[j]==luids[i])return false;
+        }
+        for(std::uint32_t i=count;i<luids.size();++i)if(luids[i])return false;
+        return true;
+    }
     Writer encode_for(RequestToken token) const {
+        if(frame_adapter_count>monitors || !valid_frame_adapters(frame_adapter_count,frame_adapters))throw std::invalid_argument("Invalid worker frame adapters.");
         Writer result;result.token(token);for(const auto n:milliseconds)result.value(n);
         result.value(monitors);result.value(detector_calls);result.value(recognizer_calls);
-        if(hybrid_monitors || capture_failure_stage || capture_hresult) {
+        if(hybrid_monitors || capture_failure_stage || capture_hresult || frame_adapter_count) {
             result.value(hybrid_monitors);result.value(capture_failure_stage);result.value(capture_hresult);
+        }
+        if(frame_adapter_count) {
+            result.value(frame_adapter_tag);result.value(frame_adapter_count);
+            for(std::uint32_t i=0;i<frame_adapter_count;++i)result.value(frame_adapters[i]);
         }
         return result;
     }
@@ -71,13 +101,21 @@ struct WorkerTiming {
             result.hybrid_monitors=reader.value<std::uint32_t>();
             result.capture_failure_stage=reader.value<std::uint32_t>();
             result.capture_hresult=reader.value<std::uint32_t>();
-            if(result.hybrid_monitors>result.monitors || (!result.hybrid_monitors && !result.capture_failure_stage) ||
+            if(reader.offset!=reader.bytes.size()) {
+                if(reader.value<std::uint32_t>()!=frame_adapter_tag)throw std::runtime_error("Invalid worker frame adapters.");
+                const auto count=reader.value<std::uint32_t>();
+                if(!count || count>result.frame_adapters.size() || count>result.monitors)throw std::runtime_error("Invalid worker frame adapters.");
+                for(std::uint32_t i=0;i<count;++i)result.frame_adapters[i]=reader.value<std::uint64_t>();
+                if(!valid_frame_adapters(count,result.frame_adapters))throw std::runtime_error("Invalid worker frame adapters.");
+                result.frame_adapter_count=count;
+            }
+            if(result.hybrid_monitors>result.monitors || (!result.hybrid_monitors && !result.capture_failure_stage && !result.frame_adapter_count) ||
                result.capture_failure_stage>capture_close-capture_item+1 ||
                (result.capture_failure_stage?!(result.capture_hresult&0x80000000U):result.capture_hresult!=0))
                 throw std::runtime_error("Invalid capture metrics.");
         }
         reader.end();
-        if(!result.monitors || result.monitors>32 || result.detector_calls>32*4096 || result.recognizer_calls>32*8192)throw std::runtime_error("Invalid worker phase counts.");return result;
+        if(!result.monitors || result.monitors>snapshot_limits::monitors || result.detector_calls>snapshot_limits::monitors*4096 || result.recognizer_calls>snapshot_limits::monitors*8192)throw std::runtime_error("Invalid worker phase counts.");return result;
     }
 };
 // foreground is a legacy compatibility slot, ignored by screen OCR.

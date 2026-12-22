@@ -24,7 +24,8 @@ unknown content. A killed installer/service remains an interrupted transaction,
 not a qualified successful install.
 
 Decision [0012](0012-unattended-model-install.md) supersedes the requirement to
-prepare GPU engines during default installation. The MSI downloads and verifies
+prepare GPU engines during default installation. Decision
+[0030](0030-prepared-model-versions.md) keeps prepared engines across updates. The MSI downloads and verifies
 all assets without requiring an attached NVIDIA display. Explicit reading can
 prepare missing device engines offline; optional setup-time preparation remains.
 

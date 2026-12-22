@@ -37,10 +37,11 @@ starting a read.
 | `OKUREAD_PREPARE_GPU=1` | Prepare GPU engines during setup instead of on the first read |
 
 When a requested read needs to prepare engines, a compact **One-time setup for
-this GPU** window shows component progress and explains that preparation may
-take a couple of minutes. Cancel or Escape stops the request; completed
+this GPU** window shows component progress and explains that preparation can
+take several minutes. Cancel or Escape stops the request; completed
 engine files remain reusable. Cached reads skip this window. Preparation stays
-offline.
+offline. Updates keep the prepared engines unless a release has to change them;
+**Repair** prepares them again.
 
 OkuRead is currently unsigned. Verify the installer against the SHA256SUMS
 published with its release. Included NVIDIA and other third-party components
@@ -75,11 +76,16 @@ retain their own license terms, which are included in the installation.
 - **Settings → Use extra models for faster reading:** on by default. Uses the
   smaller Tiny/Small models alongside Medium and more GPU memory; off uses the
   Medium-only path. Reading can differ slightly between the two.
-- **Settings → Cover original letters:** off by default. Draws a fill behind the
+- **Settings → Cover original letters:** on by default. Draws a fill behind the
   replacement text so the original letters underneath no longer show through.
   Off draws only the text.
+- **Settings → Auto-hide controls:** on by default. The strip hides after five
+  idle seconds following a successful read. Turn it off to keep the strip visible.
 - **Minimize controls:** hide only the strip. Replacement text and Auto remain
   active; Ctrl+Alt+O restores the controls.
+- **Report an issue:** after you confirm, opens a draft issue in your browser with
+  OkuRead, system and display details. It can also put a before-and-after picture
+  of your screens on the clipboard. Nothing is posted until you submit the draft.
 
 The controls follow Windows virtual desktops. Switching clears the previous
 desktop's positioned text and cancels its pending read. Auto On reads the new
@@ -117,7 +123,9 @@ For a reading check, keep one snapshot unchanged for at least 60 seconds.
 
 Screen capture and OCR processing stay on the computer. The application runtime
 makes no network requests and does not save captured images, recognized text or
-product logs by default. Setup downloads the model files. See the
+product logs by default. Setup downloads the model files. Report an issue opens
+your browser, which sends the drafted details to GitHub. Its picture stays on the
+clipboard unless you paste it. GitHub issues are public. See the
 [privacy policy](PRIVACY.md) for details, including how to control screenshots.
 
 OkuRead reads the text visible on every enabled display.

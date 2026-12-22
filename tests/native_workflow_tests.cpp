@@ -1,11 +1,15 @@
 #include "native_workflow.hpp"
 #include "capture_route.hpp"
+#include "control_auto_hide.hpp"
+#include "report_consent.hpp"
+#include <okuread/prototype/packaged_gpu.hpp>
 #include "protocol.hpp"
 #include "refresh_deadline.hpp"
 #include "shortcut_registration.hpp"
 #include "tray_status.hpp"
 #include "ui_settings.hpp"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cwctype>
 #include <map>
@@ -101,56 +105,77 @@ void pause_without_snapshot_and_close()
 void tray_tip_states_and_shortcuts()
 {
     NativeWorkflow flow;
-    CHECK(flow.tray_tip(true,true,false)==L"OkuRead: Overlay off\nCtrl+Alt+G reads the screen");
-    CHECK(flow.tray_tip(false,true,false)==L"OkuRead: Overlay off\nSelect to show the controls");
+    const auto tip=[&](unsigned available=all_shortcuts_mask,bool automatic=false,bool preparing=false) {
+        return okuread::native_app::tray_tip(flow,automatic,preparing,available,default_shortcuts);
+    };
+    CHECK(contains(tip(),L"Ctrl+Alt+G turns the overlay on"));
+    CHECK(contains(tip(0),L"Select to show the controls"));
     const auto token=begin(flow);
-    CHECK(flow.tray_tip(true,true,false)==L"OkuRead: Reading the screen");
+    CHECK(contains(tip(),L"Reading the screen"));
+    CHECK(contains(tip(all_shortcuts_mask,false,true),L"One-time setup"));
     (void)flow.completed(token,L"one two three",3,1);
-    CHECK(flow.tray_tip(true,true,false)==L"OkuRead: Ready · 3 words");
-    CHECK(flow.tray_tip(true,true,true)==L"OkuRead: Ready · 3 words\nAuto refresh on");
-    // The tip names the state only: recognized text never reaches the tray.
-    CHECK(!contains(flow.tray_tip(true,true,true),L"one two"));
+    CHECK(contains(tip(),L"Ready · 3 words") && contains(tip(),L"Ctrl+Alt+G turns the overlay off"));
+    CHECK(contains(tip(all_shortcuts_mask,true),L"Auto refresh on"));
+    CHECK(!contains(tip(),L"one two"));
     (void)flow.dispatch(Command::toggle_pause);
-    CHECK(flow.tray_tip(true,true,true)==L"OkuRead: Paused\nCtrl+Alt+Shift+P resumes");
-    CHECK(flow.tray_tip(true,false,true)==L"OkuRead: Paused\nSelect to show the controls");
+    CHECK(contains(tip(),L"Paused\nCtrl+Alt+Shift+P resumes"));
+    CHECK(contains(tip(0),L"Paused\nSelect to show the controls"));
     (void)flow.dispatch(Command::close_overlay);
-    CHECK(flow.tray_tip(true,true,true)==L"OkuRead: Overlay off\nCtrl+Alt+G reads the screen");
+    CHECK(contains(tip(),L"Overlay off") && contains(tip(),L"Ctrl+Alt+G turns the overlay on"));
     (void)flow.dispatch(Command::refresh);
     (void)flow.invalidate(WorkflowInvalidation::display_changed);
-    CHECK(flow.tray_tip(true,true,false)==L"OkuRead: Overlay off, the display changed\nCtrl+Alt+G reads the screen");
-    CHECK(flow.tray_tip(true,true,true).size()<=127);
+    CHECK(contains(tip(),L"Display changed") && tip().size()<=127);
+    CHECK(okuread::native_app::tray_tip(std::wstring(130,L'X'),false,true).size()==127);
 }
 void shortcuts_keep_toggle_separate_from_refresh()
 {
-    CHECK(workflow_shortcuts.size() == 3);
-    std::set<wchar_t> keys;
-    for (unsigned bit = 0; bit < workflow_shortcuts.size(); ++bit)
+    using A = ShortcutAction;
+    CHECK(shortcut_count == 9 && all_shortcuts_mask == 511);
+    // The v1 file stores chords in ShortcutAction order; this string is the
+    // compatibility contract for settings files already on disk.
+    CHECK(serialize_shortcuts(default_shortcuts) ==
+          "Ctrl+Alt+G,Ctrl+Alt+O,Ctrl+Alt+T,Ctrl+Alt+Shift+P,Ctrl+Alt+Shift+R,Ctrl+Alt+Shift+A,Ctrl+Alt+Shift+C,"
+          "Ctrl+Alt+Shift+T,Ctrl+Alt+Shift+S");
+    const std::array persisted{A::toggle_overlay, A::show_controls, A::show_document, A::pause, A::refresh,
+                               A::auto_refresh, A::click_through, A::show_text, A::settings};
+    for (unsigned bit = 0; bit < persisted.size(); ++bit)
     {
-        keys.insert(static_cast<wchar_t>(default_shortcuts[bit].key));
-        CHECK(workflow_shortcuts[bit] != Command::close_overlay);
-        CHECK(workflow_shortcuts[bit] != Command::quit);
+        CHECK(shortcut_bit(persisted[bit]) == bit && shortcut_defaults[bit].action == persisted[bit]);
+        CHECK(&shortcut_of(default_shortcuts, persisted[bit]) == &default_shortcuts[bit]);
+        CHECK(shortcut_registered(1U << bit, persisted[bit]) && !shortcut_registered(all_shortcuts_mask & ~(1U << bit), persisted[bit]));
     }
-    CHECK((keys == std::set<wchar_t>{L'G', L'O', L'T'}));
-    CHECK(!keys.contains(L'R'));
-    CHECK(workflow_shortcuts[0] == Command::toggle_overlay);
-    CHECK(workflow_shortcuts[1] == Command::show_controls);
-    CHECK(workflow_shortcuts[2] == Command::show_document);
-    CHECK(toolbar_shortcuts.size()==6 && shortcut_count==9 && all_shortcuts_mask==511);
-    std::set<wchar_t> shifted_keys;
-    std::set<ToolbarCommand> actions;
-    for(unsigned i=0;i<toolbar_shortcuts.size();++i){
-        const auto binding=default_shortcuts[workflow_shortcuts.size()+i];
-        CHECK(shifted_keys.insert(static_cast<wchar_t>(binding.key)).second);
-        CHECK(actions.insert(toolbar_shortcuts[i]).second);
-        CHECK(binding.chord()==std::wstring(L"Ctrl+Alt+Shift+")+static_cast<wchar_t>(binding.key));
+    // Toggle and Refresh are distinct actions with distinct default keys.
+    CHECK(shortcut_of(default_shortcuts, A::toggle_overlay).chord() == L"Ctrl+Alt+G");
+    CHECK(shortcut_of(default_shortcuts, A::refresh).chord() == L"Ctrl+Alt+Shift+R");
+}
+void shortcut_rows_follow_the_tray_menu_and_remap_by_action()
+{
+    using A = ShortcutAction;
+    // Display order (tray menu, top to bottom) differs from persisted order.
+    const std::array display{A::toggle_overlay, A::refresh, A::show_controls, A::pause, A::auto_refresh,
+                             A::click_through, A::show_text, A::settings, A::show_document};
+    std::set<unsigned> bits;
+    for (unsigned row = 0; row < shortcut_rows.size(); ++row)
+    {
+        CHECK(shortcut_rows[row].bit() == shortcut_bit(display[row]));
+        CHECK(bits.insert(shortcut_rows[row].bit()).second);
     }
-    CHECK((shifted_keys==std::set<wchar_t>{L'P',L'R',L'A',L'C',L'T',L'S'}));
-    CHECK(toolbar_shortcuts[0]==ToolbarCommand::pause);
-    CHECK(toolbar_shortcuts[1]==ToolbarCommand::refresh);
-    CHECK(toolbar_shortcuts[2]==ToolbarCommand::auto_refresh);
-    CHECK(toolbar_shortcuts[3]==ToolbarCommand::click_through);
-    CHECK(toolbar_shortcuts[4]==ToolbarCommand::show_text);
-    CHECK(toolbar_shortcuts[5]==ToolbarCommand::settings);
+    CHECK(std::wstring(shortcut_rows[1].name) == workflow_labels::refresh.name);
+    CHECK(std::wstring(shortcut_rows[8].name) == workflow_labels::read_document.name);
+    // Remapping one action moves only that action's chord, in every consumer.
+    auto keys = default_shortcuts;
+    keys[shortcut_bit(A::show_controls)] = {'K', ShortcutModifiers::control_shift};
+    keys[shortcut_bit(A::pause)] = {first_function_key + 3, ShortcutModifiers::control_shift};
+    CHECK(parse_shortcuts(serialize_shortcuts(keys)) == keys);
+    CHECK(shortcut_line(2, all_shortcuts_mask, keys) == L"Show controls: Ctrl+Shift+K");
+    CHECK(shortcut_line(3, all_shortcuts_mask, keys) == L"Pause or resume: Ctrl+Shift+F4");
+    CHECK(shortcut_line(1, all_shortcuts_mask, keys) == L"Refresh: Ctrl+Alt+Shift+R");
+    CHECK(contains(minimized_line(true, false, keys), L"Ctrl+Shift+K"));
+    CHECK(contains(okuread::native_app::tray_tip(L"Paused", true, true, true, true, keys), L"Ctrl+Shift+F4"));
+    NativeWorkflow flow;
+    (void)ready(flow);
+    (void)flow.dispatch(Command::toggle_pause);
+    CHECK(flow.paused() && contains(okuread::native_app::tray_tip(flow, false, false, all_shortcuts_mask, keys), L"Paused\nCtrl+Shift+F4 resumes"));
 }
 void shortcut_preferences_and_accessible_names()
 {
@@ -166,13 +191,15 @@ void shortcut_preferences_and_accessible_names()
     keys[2] = {'D', control_shift};
     keys[3] = {first_function_key + 10, control_alt_shift};
     for (const bool cover : {false, true})
-    {
-        settings.cover_letters = cover;
-        const auto saved = serialize(settings);
-        CHECK(saved.size() <= maximum_settings_bytes && parse_settings(saved) == settings);
-        CHECK(!parse_settings(saved + "shortcuts=" + serialize_shortcuts(keys) + "\n"));
-        CHECK(!parse_settings(saved.substr(0, saved.size() - 1)));
-    }
+        for (const bool hide : {false, true})
+        {
+            settings.cover_letters = cover;
+            settings.auto_hide_controls = hide;
+            const auto saved = serialize(settings);
+            CHECK(saved.size() <= maximum_settings_bytes && parse_settings(saved) == settings);
+            CHECK(!parse_settings(saved + "shortcuts=" + serialize_shortcuts(keys) + "\n"));
+            CHECK(!parse_settings(saved.substr(0, saved.size() - 1)));
+        }
     for (const auto mods : {control_alt, control_alt_shift, control_shift})
         for (const auto key : shortcut_keys)
         {
@@ -194,6 +221,149 @@ void shortcut_preferences_and_accessible_names()
     CHECK(contains(okuread::native_app::tray_tip(L"Ready", false, true, false, false, keys), L"Ctrl+Shift+9"));
     CHECK(contains(okuread::native_app::tray_tip(L"Paused", true, true, true, true, keys), L"Ctrl+Alt+Shift+F11"));
     CHECK(!contains(okuread::native_app::tray_tip(L"Ready", false, false, false, false, keys), L"Ctrl+"));
+}
+
+// Decision 0027: Cover original letters and Auto-hide start on. Each saved
+// choice is written explicitly, so an off choice survives a restart; a file
+// from an older build without the line gets the current default.
+void cover_and_auto_hide_defaults_keep_saved_choices()
+{
+    const UiSettings defaults;
+    CHECK(defaults.cover_letters && defaults.auto_hide_controls);
+    const auto saved = serialize(defaults);
+    CHECK(saved.find("\ncover_letters=1\n") != std::string::npos);
+    CHECK(saved.find("\nauto_hide=1\n") != std::string::npos);
+    CHECK(saved.find("cover_letters=") < saved.find("auto_hide="));
+    const std::string base = "okuread-ui-settings-v1\ninterval_ms=3000\nappearance=system\ngpu_ms=60000\nmemory_ms=900000\n";
+    // Files written by earlier builds.
+    for (const auto *legacy : {"", "extra_models=1\n", "extra_models=0\n"})
+    {
+        const auto value = parse_settings(base + legacy);
+        CHECK(value && value->cover_letters && value->auto_hide_controls);
+    }
+    const auto old_on = parse_settings(base + "extra_models=1\ncover_letters=1\n");
+    CHECK(old_on && old_on->cover_letters && old_on->auto_hide_controls);
+    const auto old_keys = parse_settings(base + "extra_models=1\nshortcuts=" + serialize_shortcuts(default_shortcuts) + "\n");
+    CHECK(old_keys && old_keys->cover_letters && old_keys->auto_hide_controls);
+    // An explicit off is kept, written again, and read back.
+    const auto cover_off = parse_settings(base + "extra_models=1\ncover_letters=0\n");
+    CHECK(cover_off && !cover_off->cover_letters && cover_off->auto_hide_controls);
+    CHECK(cover_off && serialize(*cover_off).find("\ncover_letters=0\n") != std::string::npos && parse_settings(serialize(*cover_off)) == cover_off);
+    const auto hide_off = parse_settings(base + "extra_models=1\ncover_letters=1\nauto_hide=0\n");
+    CHECK(hide_off && hide_off->cover_letters && !hide_off->auto_hide_controls);
+    CHECK(hide_off && serialize(*hide_off).find("\nauto_hide=0\n") != std::string::npos && parse_settings(serialize(*hide_off)) == hide_off);
+    const auto hide_only = parse_settings(base + "extra_models=1\nauto_hide=0\n");
+    CHECK(hide_only && hide_only->cover_letters && !hide_only->auto_hide_controls);
+    auto keyed = defaults;
+    keyed.auto_hide_controls = false;
+    keyed.cover_letters = false;
+    keyed.shortcuts[0] = {'9', ShortcutModifiers::control_shift};
+    CHECK(parse_settings(serialize(keyed)) == keyed);
+    // All or nothing: order, repetition and range are checked.
+    for (const auto *bad : {"extra_models=1\nauto_hide=1\ncover_letters=1\n", "extra_models=1\nauto_hide=1\nauto_hide=1\n",
+                            "extra_models=1\nauto_hide=2\n", "extra_models=1\nauto_hide=-1\n", "extra_models=1\nauto_hide=\n",
+                            "extra_models=1\nauto_hide=1", "extra_models=1\nautohide=1\n",
+                            "extra_models=1\ncover_letters=1\ncover_letters=0\n", "extra_models=1\ncover_letters=2\n"})
+        CHECK(!parse_settings(base + bad));
+}
+
+void auto_hide_rules()
+{
+    using Step = AutoHideStep;
+    AutoHideFacts idle;
+    idle.enabled = idle.overlay_open = idle.strip_shown = idle.settled = true;
+    CHECK(auto_hide_step(idle) == Step::idle);
+    // Off, closed or already hidden: nothing to do, even while in use.
+    for (bool AutoHideFacts::*field : {&AutoHideFacts::enabled, &AutoHideFacts::overlay_open, &AutoHideFacts::strip_shown})
+    {
+        auto facts = idle;
+        facts.*field = false;
+        CHECK(auto_hide_step(facts) == Step::stop);
+        facts.keyboard_inside = facts.pointer_inside = true;
+        CHECK(auto_hide_step(facts) == Step::stop);
+    }
+    // Minimize, Close, Quit and a desktop change keep their own rules.
+    for (bool AutoHideFacts::*field : {&AutoHideFacts::minimized, &AutoHideFacts::leaving})
+    {
+        auto facts = idle;
+        facts.*field = true;
+        CHECK(auto_hide_step(facts) == Step::stop);
+    }
+    // In use, or not settled: the idle time starts again.
+    for (bool AutoHideFacts::*field : {&AutoHideFacts::settings_open, &AutoHideFacts::setup_open,
+                                       &AutoHideFacts::keyboard_inside, &AutoHideFacts::pointer_inside})
+    {
+        auto facts = idle;
+        facts.*field = true;
+        CHECK(auto_hide_step(facts) == Step::wait);
+    }
+    auto reading = idle;
+    reading.settled = false;
+    CHECK(auto_hide_step(reading) == Step::wait);
+    CHECK(!auto_hide_due(auto_hide_idle - std::chrono::milliseconds(1)) && auto_hide_due(auto_hide_idle));
+    CHECK(auto_hide_poll < auto_hide_idle);
+    CHECK(auto_hide_due(std::chrono::milliseconds(300), std::chrono::milliseconds(300)));
+    // The spoken line names only a way back that works now.
+    auto keys = default_shortcuts;
+    keys[shortcut_bit(ShortcutAction::show_controls)] = {'K', ShortcutModifiers::control_shift};
+    CHECK(auto_hidden_line(true, true, keys) == L"Controls hidden · Ctrl+Shift+K shows them");
+    CHECK(contains(auto_hidden_line(true, false), shortcut_of(default_shortcuts, ShortcutAction::show_controls).chord()));
+    CHECK(auto_hidden_line(false, true, keys) == L"Controls hidden · OkuRead tray icon shows them");
+    CHECK(!contains(auto_hidden_line(false, false, keys), L"Ctrl+") && contains(auto_hidden_line(false, false, keys), L"start OkuRead again"));
+    std::wstring label = auto_hide_label;
+    std::erase(label, L'&');
+    CHECK(label == auto_hide_name);
+    CHECK(contains(auto_hide_state_line(true), L"On.") && contains(auto_hide_state_line(false), L"Off."));
+    CHECK(contains(auto_hide_help, L"Show controls") && contains(auto_hide_help, L"Read document"));
+}
+
+// Decision 0027: Report an issue asks on every use and says what each choice does.
+void report_question_and_link_rules()
+{
+    using namespace okuread::native_ui;
+    const std::wstring body = report_body;
+    for (const auto *part : {L"every monitor", L"clipboard", L"Ctrl+V", L"public", L"never submit", L"submits nothing",
+                             L"private information", L"cannot attach", L"displays", L"OkuRead settings"})
+        CHECK(contains(body, part));
+    CHECK(!contains(body, L"OCR") && !contains(body, L"napshot"));
+    const auto count_of = [](std::wstring_view text, wchar_t c) { return std::count(text.begin(), text.end(), c); };
+    // Three choices with their own access keys; Cancel is plain (Esc and Enter choose it).
+    const auto key = [](const wchar_t *label) {
+        const std::wstring_view text(label);
+        return text.find(L'&') == std::wstring_view::npos ? L'\0'
+                                                          : static_cast<wchar_t>(std::towupper(text[text.find(L'&') + 1]));
+    };
+    CHECK(count_of(report_with_label, L'&') == 1 && count_of(report_without_label, L'&') == 1);
+    CHECK(key(report_with_label) != key(report_without_label) && key(report_cancel_label) == L'\0');
+    for (const auto *help : {report_with_help, report_without_help, report_cancel_help})
+        CHECK(!std::wstring(help).empty() && !contains(help, L"Ctrl+Alt"));
+    CHECK(contains(report_cancel_help, L"Nothing"));
+    // Pictures are refused while anything could change under them.
+    CHECK(report_screenshots_refusal({}) == ReportRefusal::none);
+    CHECK(report_screenshots_refusal({true, false, false}) == ReportRefusal::reading);
+    CHECK(report_screenshots_refusal({true, true, true}) == ReportRefusal::unsettled);
+    CHECK(report_screenshots_refusal({false, false, true}) == ReportRefusal::document);
+    for (const auto refusal : {ReportRefusal::reading, ReportRefusal::unsettled, ReportRefusal::document})
+        CHECK(contains(report_refusal_line(refusal), L"not taken"));
+    CHECK(std::wstring_view(report_refusal_line(ReportRefusal::none)).empty());
+    // Every line says what did or did not happen.
+    CHECK(contains(report_cancelled_line, L"Nothing copied or opened"));
+    CHECK(contains(report_test_line, L"Nothing captured, copied or opened"));
+    CHECK(contains(report_opened_with_line, L"Ctrl+V") && contains(report_opened_with_line, L"private"));
+    CHECK(contains(report_capture_failed_line, L"not opened"));
+    CHECK(contains(report_browser_failed_copied_line, L"Nothing was sent"));
+    // Only the public repository's new-issue form, in URL characters only.
+    const std::wstring base(report_url_prefix);
+    CHECK(report_url_acceptable(base));
+    CHECK(report_url_acceptable(base + L"?title=OkuRead%200.2&body=%E2%80%A6-._~"));
+    for (const auto &bad :
+         {std::wstring{}, std::wstring(L"http://github.com/Cem-Kaya/oku_read_public/issues/new"),
+          std::wstring(L"https://github.com/Cem-Kaya/oku_read_public/issues/newer"),
+          std::wstring(L"https://github.com.evil.example/Cem-Kaya/oku_read_public/issues/new"),
+          std::wstring(L"https://github.com/Cem-Kaya/another_repository/issues/new"), base + L"/../x", base + L"?title=a b",
+          base + L"?title=\"x\"", base + L"?title=%G0", base + L"?title=%4", base + L"?body=\u00e9",
+          base + L"?body=a\r\nb", base + L"?" + std::wstring(report_url_limit, L'a')})
+        CHECK(!report_url_acceptable(bad));
 }
 
 void shortcut_updates_are_transactional()
@@ -264,14 +434,17 @@ void shortcut_updates_are_transactional()
 void read_shortcut_toggles_and_refresh_remains_explicit()
 {
     NativeWorkflow flow;
-    const auto opened = flow.dispatch(workflow_shortcuts[0]);
+    CHECK(flow.toggle_action() == Command::refresh && !flow.overlay_open());
+    const auto opened = flow.dispatch(Command::toggle_overlay);
     CHECK(opened.start.has_value());
     CHECK(opened.show_controls);
     CHECK(!opened.focus_controls);
     CHECK(!opened.hide_all);
     CHECK(flow.overlay_open());
     CHECK(flow.state() == State::busy);
+    CHECK(flow.toggle_action() == Command::close_overlay && flow.accepts(*opened.start));
     (void)flow.completed(*opened.start, L"text", 1, 1);
+    CHECK(flow.toggle_action() == Command::close_overlay && flow.snapshot());
     for (unsigned press = 0; press < 3; ++press)
     {
         const auto again = flow.dispatch(Command::refresh);
@@ -285,23 +458,23 @@ void read_shortcut_toggles_and_refresh_remains_explicit()
         CHECK(token.request > opened.start->request);
         (void)flow.completed(token, L"text", 1, 1);
     }
-    const auto closed = flow.dispatch(workflow_shortcuts[0]);
+    const auto closed = flow.dispatch(Command::toggle_overlay);
     CHECK(closed.hide_all && !closed.start && !closed.exit_process);
     CHECK(!flow.overlay_open() && !flow.snapshot());
     CHECK(!flow.controls_visible());
-    const auto reopened = flow.dispatch(workflow_shortcuts[0]);
+    const auto reopened = flow.dispatch(Command::toggle_overlay);
     CHECK(reopened.start && !reopened.hide_all);
     CHECK(reopened.start->session > opened.start->session);
     CHECK(flow.overlay_open());
     // A second press while capture is still running cancels instead of
     // queuing another read. A late result must not resurrect the overlay.
-    const auto cancelled = flow.dispatch(workflow_shortcuts[0]);
+    const auto cancelled = flow.dispatch(Command::toggle_overlay);
     CHECK(cancelled.hide_all && cancelled.cancel && !cancelled.start);
     CHECK(!flow.overlay_open());
     const auto late = flow.completed(*reopened.start, L"late", 1, 1);
     CHECK(late.rejected && !late.publish && !late.start);
     CHECK(!flow.snapshot() && flow.state() == State::closed);
-    const auto next = flow.dispatch(workflow_shortcuts[0]);
+    const auto next = flow.dispatch(Command::toggle_overlay);
     CHECK(next.start && flow.accepts(*next.start));
 }
 void repeat_requests_coalesce_to_latest()
@@ -655,7 +828,7 @@ void invalidation_clears_and_never_resumes()
 void document_shortcut_needs_snapshot_not_capture()
 {
     NativeWorkflow flow;
-    const auto none = flow.dispatch(workflow_shortcuts[2]);
+    const auto none = flow.dispatch(Command::show_document);
     CHECK(!none.show_document);
     CHECK(none.show_controls);
     CHECK(none.focus_controls);
@@ -663,7 +836,7 @@ void document_shortcut_needs_snapshot_not_capture()
     CHECK(!none.start);
     CHECK(flow.state() == State::closed);
     (void)ready(flow);
-    const auto shown = flow.dispatch(workflow_shortcuts[2]);
+    const auto shown = flow.dispatch(Command::show_document);
     CHECK(shown.show_document);
     CHECK(!shown.start);
     CHECK(!shown.publish);
@@ -671,7 +844,7 @@ void document_shortcut_needs_snapshot_not_capture()
 void controls_shortcut_does_not_capture()
 {
     NativeWorkflow flow;
-    const auto shown = flow.dispatch(workflow_shortcuts[1]);
+    const auto shown = flow.dispatch(Command::show_controls);
     CHECK(shown.show_controls);
     CHECK(shown.focus_controls);
     CHECK(!shown.start);
@@ -726,7 +899,7 @@ void one_vocabulary()
     // What the app shows and says: the strip, the tray menu, Settings and Read document.
     const std::array product{l::refresh,       l::read_document, l::close_overlay, l::quit,     l::settings,
                              l::auto_refresh,  l::click_through, l::show_text,     l::pause,    l::resume,
-                             l::minimize,      l::smaller_text,  l::larger_text};
+                             l::minimize,      l::smaller_text,  l::larger_text, l::report_issue};
     for (const auto &label : product)
     {
         // The accessible name is the control text without its access key.
@@ -736,7 +909,7 @@ void one_vocabulary()
         CHECK(plain == label.name);
         // No help names a shortcut (control_help adds a registered one), and
         // nothing a person hears says "snapshot" or "OCR".
-        for (const std::wstring text : {std::wstring(label.name), std::wstring(label.help)})
+        for (const std::wstring& text : {std::wstring(label.name), std::wstring(label.help)})
         {
             CHECK(!contains(text, L"Ctrl+"));
             CHECK(!contains(lower(text), L"snapshot"));
@@ -753,7 +926,7 @@ void one_vocabulary()
     };
     std::set<wchar_t> strip, document;
     for (const auto &label : {l::pause, l::resume, l::refresh, l::auto_refresh, l::click_through, l::show_text,
-                              l::settings, l::minimize, l::close_overlay})
+                              l::settings, l::report_issue, l::minimize, l::close_overlay})
         CHECK(strip.insert(key(label)).second);
     for (const auto &label : {l::smaller_text, l::larger_text, l::refresh, l::close_overlay})
         CHECK(document.insert(key(label)).second);
@@ -811,7 +984,7 @@ void one_vocabulary()
             }
 
     // Problem lines keep the text and say where it is, without "snapshot".
-    for (const std::wstring line : {std::wstring(document_failed_line), placement_failed_line(L"3 120 457")})
+    for (const std::wstring& line : {std::wstring(document_failed_line), placement_failed_line(L"3 120 457")})
     {
         CHECK(!contains(lower(line), L"snapshot") && contains(line, L"Read document") && contains(line, L" · "));
     }
@@ -876,7 +1049,7 @@ void hybrid_capture_routes()
     CHECK(choose_capture_route(clone,adapters,probe)==mirrored);
     clone.clear();
     CHECK(!choose_capture_route(clone,adapters,probe));
-    CHECK(packaged_gpu(75) && packaged_gpu(86) && packaged_gpu(89) && packaged_gpu(120));
+    for(int sm:packaged_sms)CHECK(packaged_gpu(sm));
     CHECK(!packaged_gpu(61) && !packaged_gpu(70));
     adapters[0].cuda=-1;
     auto moved=pick(50);
@@ -1219,7 +1392,11 @@ int main()
     pause_without_snapshot_and_close();
     tray_tip_states_and_shortcuts();
     shortcuts_keep_toggle_separate_from_refresh();
+    shortcut_rows_follow_the_tray_menu_and_remap_by_action();
     shortcut_preferences_and_accessible_names();
+    cover_and_auto_hide_defaults_keep_saved_choices();
+    auto_hide_rules();
+    report_question_and_link_rules();
     shortcut_updates_are_transactional();
     read_shortcut_toggles_and_refresh_remains_explicit();
     repeat_requests_coalesce_to_latest();

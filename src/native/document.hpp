@@ -3,6 +3,7 @@
 #include "process_deadline.hpp"
 #include "read_failure.hpp"
 #include <okuread/app/session.hpp>
+#include <okuread/prototype/native_snapshot_wire.hpp>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
@@ -46,6 +47,7 @@ struct DocumentHeader {
     std::uint32_t caret{},top{};
 };
 static_assert(sizeof(DocumentHeader)==56);
+static_assert(sizeof(wchar_t)==native_snapshot_wire::document_character_bytes);
 // stale: the latest read failed and this is the earlier text (header flag 16).
 // no_text: nothing to show; the text is a notice in the strip's words (flag 32).
 // text_scale: the Windows text scale (percent) that the document's controls follow.

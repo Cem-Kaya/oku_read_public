@@ -329,7 +329,7 @@ void detector(Stream& stream) {
     DeviceBuffer<float> probability;DeviceBuffer<int> labels;DeviceBuffer<gpu::DetectionStatus> count;
     DeviceBuffer<gpu::Component> components;DeviceBuffer<gpu::Quad> quads;
     HostBuffer<gpu::DetectionStatus> observed;HostBuffer<gpu::Quad> output;
-    const gpu::Quad guard{{-7,-7,-7,-7,-7,-7,-7,-7},-7,-7,-7,-7};
+    const gpu::Quad guard{{-7,-7,-7,-7,-7,-7,-7,-7},-7,-7,gpu::QuadEncoding{-7},-7};
     check(cudaMemcpyAsync(probability.reserve(map.size()),map.data(),map.size()*sizeof(float),cudaMemcpyHostToDevice,stream.get()),"upload_generated_probability_map");
     check(cudaMemcpyAsync(quads.reserve(129)+128,&guard,sizeof(guard),cudaMemcpyHostToDevice,stream.get()),"detector_guard");
     gpu::Detect(probability.get(),w,h,w,h,labels.reserve(map.size()),components.reserve(map.size()),quads.get(),count.reserve(1),stream.get());
@@ -362,7 +362,7 @@ void detector(Stream& stream) {
 void detector_root_emission(Stream& stream) {
     constexpr int columns=96,w=4*columns+1,capacity=gpu::detection_capacity;
     constexpr int scratch_size=3600;
-    const gpu::Quad guard{{-7,-7,-7,-7,-7,-7,-7,-7},-7,-7,-7,-7};
+    const gpu::Quad guard{{-7,-7,-7,-7,-7,-7,-7,-7},-7,-7,gpu::QuadEncoding{-7},-7};
     std::array<gpu::Quad,capacity+1> guarded;
     guarded.fill(guard);
     DeviceBuffer<float> probability;
@@ -714,7 +714,7 @@ void rectangle_fallback_eligibility(Stream& stream) {
     for(const auto& q:curved) {
         const auto found=std::find_if(flat.begin(),flat.end(),[&](const auto& original){return original.componentRoot==q.componentRoot;});
         const bool was_qualified=found!=flat.end();
-        require(bool(q.internalEdges&4)==was_qualified,"Ribbon scoring changed original rectangle eligibility.");
+        require(gpu::StraightEligible(q)==was_qualified,"Ribbon scoring changed original rectangle eligibility.");
         if(was_qualified) {
             ++qualified;
             for(unsigned i=0;i<8;++i)require(q.xy[i]==found->xy[i],"Ribbon fitting replaced the original fallback rectangle.");
@@ -800,7 +800,7 @@ void large_source_word(Stream& stream) {
     check(cudaMemcpy2DToArrayAsync(array,0,0,pixels.data(),w*4,w*4,h,cudaMemcpyHostToDevice,stream.get()),"upload_large_generated_word");
     cudaResourceDesc resource{};resource.resType=cudaResourceTypeArray;resource.res.array.array=array;
     cudaSurfaceObject_t surface{};check(cudaCreateSurfaceObject(&surface,&resource),"large_generated_source_surface");
-    const gpu::Image image{surface,w,h,0,80,nullptr,0};gpu::Quad quad;quad.internalEdges=gpu::strict_foreground_fit;
+    const gpu::Image image{surface,w,h,0,80,nullptr,0};gpu::Quad quad;gpu::SetSearchFlags(quad,gpu::strict_foreground_fit);
     const std::array<float,8> box{10,10,w-10,10,w-10,h-10,10,h-10};std::copy(box.begin(),box.end(),quad.xy);
     DeviceBuffer<gpu::Quad> quads;DeviceBuffer<gpu::Colors> colors;DeviceBuffer<gpu::OrientedFit> fits;HostBuffer<gpu::Colors> measured;HostBuffer<gpu::OrientedFit> fitted;
     check(cudaMemcpyAsync(quads.reserve(1),&quad,sizeof(quad),cudaMemcpyHostToDevice,stream.get()),"large_generated_word_geometry");
@@ -1010,7 +1010,7 @@ void ribbon_fast_and_fused_status_oracle(Stream& stream) {
     const auto quad_bits_equal=[](const gpu::Quad& a,const gpu::Quad& b){
         for(int k=0;k<8;++k)if(std::bit_cast<std::uint32_t>(a.xy[k])!=std::bit_cast<std::uint32_t>(b.xy[k]))return false;
         if(std::bit_cast<std::uint32_t>(a.score)!=std::bit_cast<std::uint32_t>(b.score) ||
-           a.validWidth!=b.validWidth || a.internalEdges!=b.internalEdges || a.componentRoot!=b.componentRoot)return false;
+           a.validWidth!=b.validWidth || a.encoding!=b.encoding || a.componentRoot!=b.componentRoot)return false;
         const auto& ra=a.ribbon;const auto& rb=b.ribbon;
         if(ra.valid!=rb.valid || ra.unsupported!=rb.unsupported)return false;
         const double da[]{ra.ox,ra.oy,ra.ux,ra.uy,ra.vx,ra.vy,ra.a,ra.b,ra.c,ra.h0,ra.h1,ra.start,ra.end,ra.protectLeft,ra.protectTop,ra.protectRight,ra.protectBottom};

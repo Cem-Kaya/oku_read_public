@@ -15,6 +15,7 @@ import threading
 import uuid
 
 from accuracy_cases import REFRESH_SIZES, suite
+from accuracy_hard import require_user_cases
 from accuracy_common import NAMED_SUITES, WORK, digest, latency, provenance
 from ocr_accuracy import EXE, decode, fixtures
 from ocr_fixtures import local_file, supplied
@@ -259,6 +260,7 @@ def main():
     args = parser.parse_args()
     if not 2 <= args.rounds <= 30 or args.rounds % 2 or not 1 <= args.timing_runs <= 50:
         parser.error('Use an even round count in 2..30 and 1..50 timed reads')
+    require_user_cases(parser, args.suite)
     programs = dict(reference=local_file(args.reference, WORK, 256 * 1024**2),
                     candidate=local_file(args.candidate, WORK, 256 * 1024**2))
     if any(p.name != EXE.name for p in programs.values()):

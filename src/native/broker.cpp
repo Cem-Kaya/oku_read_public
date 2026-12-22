@@ -29,7 +29,7 @@ RequestToken message_token(const Packet& value){
 }
 Broker::Broker(HWND owner,std::filesystem::path directory,std::wstring fixture,unsigned budget,std::chrono::milliseconds request_budget,std::function<bool()> before_read,bool keep_models,bool preload,std::function<bool()> composition_barrier,prototype::ModelRetention retention,std::chrono::milliseconds preparation_budget,bool extra_models)
     :owner_(owner),directory_(std::move(directory)),fixture_(std::move(fixture)),budget_(budget),request_budget_(request_budget),preparation_budget_(preparation_budget),keep_(keep_models),preload_(preload),before_read_(std::move(before_read)),composition_barrier_(std::move(composition_barrier)){
-    require(owner_ && budget_>=512 && budget_<=8192 && preparation_budget_.count()>0 && preparation_budget_<=std::chrono::minutes(20),"Invalid broker configuration.");retention.validate();
+    require(owner_ && budget_>=512 && budget_<=8192 && preparation_budget_.count()>0 && preparation_budget_<=maximum_preparation,"Invalid broker configuration.");retention.validate();
     extra_models_=extra_models;gpu_idle_ms_=retention.gpu.count();memory_idle_ms_=retention.memory.count();thread_=std::thread([this]{run();});
 }
 Broker::~Broker(){stopping_=true;cancel();if(thread_.joinable())thread_.join();}
@@ -73,6 +73,21 @@ void Broker::run() noexcept {
         PostMessageW(owner_,model_residency_message,value,0);
     };
     std::uint64_t residency_revision{};bool configured_extra=extra_models_;
+    // OCR frame adapters of the last metrics packet, as packed DXGI LUIDs
+    // for in-process matching by the issue report only. The report accepts
+    // them only while OkuRead.Latency.WorkerMetricsGeneration names its read,
+    // so the generation is cleared before and stamped after these change.
+    std::uint32_t published_adapters{};
+    const auto adapter_name=[](std::uint32_t index){return L"OkuRead.Latency.OcrAdapter"+std::to_wstring(index);};
+    const auto publish_adapters=[&](std::uint32_t count,const auto& luids){
+        // A LUID needs 64 bits; a narrower HANDLE publishes no adapters.
+        if constexpr(sizeof(UINT_PTR)<sizeof(std::uint64_t))count=0;
+        SetPropW(owner_,L"OkuRead.Latency.OcrAdapterCount",nullptr);
+        for(std::uint32_t i=count;i<published_adapters;++i)SetPropW(owner_,adapter_name(i).c_str(),nullptr);
+        for(std::uint32_t i=0;i<count;++i)SetPropW(owner_,adapter_name(i).c_str(),reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(luids[i])));
+        published_adapters=count;
+        SetPropW(owner_,L"OkuRead.Latency.OcrAdapterCount",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(count)));
+    };
     std::optional<RequestToken> retired;bool worker_ready{},scheduled_hint_active{};std::uint64_t scheduled_hint_epoch{},scheduled_hint_revision{};
     // Capture targets kept by the product worker belong to the epoch of the
     // request that created them; any cancel (Close, Pause, desktop change)
@@ -216,6 +231,7 @@ void Broker::run() noexcept {
             residence.begin();
             preload_attempted=true; // This read itself loads the same models.
             SetPropW(owner_,L"OkuRead.Latency.WorkerMetricsGeneration",nullptr);
+            publish_adapters(0,std::array<std::uint64_t,1>{});
             const auto latency=[&](const wchar_t* name,Clock::time_point start){const auto us=std::chrono::duration_cast<std::chrono::microseconds>(Clock::now()-start).count();SetPropW(owner_,name,reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(us)));};
             latency(L"OkuRead.Latency.ReadQueueUs",ticket.queued);
             const auto cancelled=[&](){return stopping_ || epoch_.load()!=ticket.epoch;};
@@ -336,6 +352,7 @@ void Broker::run() noexcept {
                             SetPropW(owner_,L"OkuRead.Latency.CaptureHresult",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.capture_hresult)));
                             SetPropW(owner_,L"OkuRead.Latency.DetectorCalls",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.detector_calls)));
                             SetPropW(owner_,L"OkuRead.Latency.RecognizerCalls",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(metric.recognizer_calls)));
+                            publish_adapters(metric.frame_adapter_count,metric.frame_adapters);
                             SetPropW(owner_,L"OkuRead.Latency.WorkerMetricsGeneration",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(token.request)));continue;
                         }
                         if(value->kind==ipc::Kind::result){ipc::Reader r{value->bytes};require(r.token()==ticket.token,"Worker result authority invalid.");result=std::move(value->bytes);retired.reset();worker_completed=true;SetPropW(owner_,L"OkuRead.Test.WorkerDone",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(ticket.token.request)));break;}

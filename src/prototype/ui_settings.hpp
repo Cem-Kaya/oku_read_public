@@ -56,7 +56,10 @@ struct UiSettings
     Appearance appearance{Appearance::system};
     bool extra_models{true};
     // Decision 0026: paint the paper colour behind drawn text where the paper is flat.
-    bool cover_letters{};
+    // Decision 0027: on by default.
+    bool cover_letters{true};
+    // Decision 0027: the control strip hides itself while idle. Off keeps it visible.
+    bool auto_hide_controls{true};
     ShortcutSet shortcuts{default_shortcuts};
     bool operator==(const UiSettings &) const = default;
     [[nodiscard]] ModelRetention retention() const
@@ -94,8 +97,10 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
     return std::string(settings_header) + "\ninterval_ms=" + std::to_string(value.interval_ms) +
            "\nappearance=" + std::string(names[static_cast<unsigned>(value.appearance)]) +
            "\ngpu_ms=" + std::to_string(value.gpu_ms) + "\nmemory_ms=" + std::to_string(value.memory_ms) + "\nextra_models=" + (value.extra_models?"1\n":"0\n") +
-           // Written only when on, so a file that never used it stays readable by older builds.
-           (value.cover_letters?"cover_letters=1\n":"") +
+           // Both are always written (decision 0027): older builds omitted cover_letters when
+           // off, so only an explicit line records a choice. A missing line means the default.
+           (value.cover_letters ? "cover_letters=1\n" : "cover_letters=0\n") +
+           (value.auto_hide_controls ? "auto_hide=1\n" : "auto_hide=0\n") +
            (value.shortcuts == default_shortcuts ? "" : "shortcuts=" + serialize_shortcuts(value.shortcuts) + "\n");
 }
 // All or nothing: one damaged, repeated, unknown or missing entry returns nullopt.
@@ -131,6 +136,13 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
     const auto memory = number("memory_ms");
     if (!text.empty()) {const auto extra=number("extra_models");if(!extra || *extra>1 || *extra<0)return {};result.extra_models=*extra!=0;}
     if (text.starts_with("cover_letters=")) {const auto cover=number("cover_letters");if(!cover || *cover>1 || *cover<0)return {};result.cover_letters=*cover!=0;}
+    if (text.starts_with("auto_hide="))
+    {
+        const auto hide = number("auto_hide");
+        if (!hide || *hide > 1 || *hide < 0)
+            return {};
+        result.auto_hide_controls = *hide != 0;
+    }
     if (!text.empty())
     {
         constexpr std::string_view prefix = "shortcuts=";

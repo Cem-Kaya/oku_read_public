@@ -1,6 +1,7 @@
 #pragma once
 #include "source_lines.hpp"
 #include "reading_order.hpp"
+#include <okuread/prototype/orientation.hpp>
 #include <array>
 #include <bit>
 #include <numeric>
@@ -10,7 +11,7 @@
 
 namespace okuread::reading_fixture {
 struct ReadingBlock {
-    std::vector<std::size_t> lines;SourceBox bounds;std::wstring text;
+    std::vector<std::size_t> lines;SourceBox bounds;text_string text;
     // The last `silent` entries of `lines` are second recognitions of ink
     // this block already reads: hit targets and drawing, not text.
     std::size_t silent{};
@@ -43,9 +44,9 @@ inline SourceBox source_box(const SourceWord& word) { return has_source_box(word
 // an exact shared right edge and independently measured ink on both sides.
 inline bool clipped_suffix_alias(const SourceWord& word,const SourceWord& peer) {
     if(word.drawing!=SourceWord::Drawing::approximate || !has_source_box(word) ||
-       word.text.size()!=1 || !std::iswalnum(word.text.front()) || peer.text.size()<3 ||
+       word.text.size()!=1 || !text_is_alnum(word.text.front()) || peer.text.size()<3 ||
        !peer.has_quad || !peer.can_draw() || !word.ink_cover || !peer.ink_cover ||
-       std::towlower(word.text.front())!=std::towlower(peer.text.back()))return false;
+       text_lower(word.text.front())!=text_lower(peer.text.back()))return false;
     const auto source=word.reading_box;
     const auto edge=peer.box.right();
     if(word.box.x!=edge || word.box.right()!=source.right() || source.x>=edge ||
@@ -138,7 +139,7 @@ inline std::vector<std::vector<SourceBox>> reading_targets(const SourceLines& so
 // A leading or trailing mark that can reach far outside the letters' band
 // ("GRAVE!", a quote, a bracket). Such a box may share a row with words of
 // a much smaller height when it covers their band.
-inline bool tall_mark(wchar_t c) { return std::wstring_view(L"!?¡¿\"'“”’()[]{}«»*").find(c)!=std::wstring_view::npos; }
+inline bool tall_mark(text_unit c) { return text_view(OKUREAD_TEXT("!?¡¿\"'“”’()[]{}«»*")).find(c)!=text_view::npos; }
 namespace detail {
 // A rotated title can occupy several non-overlapping source boxes. Find
 // neighbours along the lettering, before horizontal row and column grouping
@@ -155,10 +156,60 @@ inline LabelAxis label_axis(const SourceWord& word) {
     // A locally straight part of a curved detection can have the same
     // upright or downward axis as the rest of a vertical label.
     if(dx>=0 && word.drawing!=SourceWord::Drawing::tilted &&
-       !(word.drawing==SourceWord::Drawing::curved && std::abs(dy)>=8*std::abs(dx)))return {};
+       word.drawing!=SourceWord::Drawing::unfitted_ink &&
+       !(word.drawing==SourceWord::Drawing::curved && orientation::near_vertical(dx,dy)))return {};
     const double height=std::hypot(q[6]-q[0],q[7]-q[1]);
-    if(height<4 || length<.5*height || (dx>=0 && std::abs(dy)<.25*length))return {};
+    const double min_length=word.drawing==SourceWord::Drawing::unfitted_ink?2.0:.5*height;
+    if(height<4 || length<min_length || (dx>=0 && std::abs(dy)<.25*length))return {};
     return {dx/length,dy/length,height};
+}
+
+// The same word with a letter misread: at most one edit per four letters
+// (both at least 3 letters).
+inline bool near_identical(text_view a,text_view b) {
+    if(std::min(a.size(),b.size())<3 || std::max(a.size(),b.size())>64)return false;
+    std::array<std::size_t,65> row{};
+    for(std::size_t j=0;j<=b.size();++j)row[j]=j;
+    for(std::size_t i=1;i<=a.size();++i){
+        auto diagonal=row[0];row[0]=i;
+        for(std::size_t j=1;j<=b.size();++j){
+            const auto up=row[j];
+            row[j]=std::min({row[j]+1,row[j-1]+1,diagonal+(a[i-1]!=b[j-1]?1U:0U)});diagonal=up;
+        }
+    }
+    return row[b.size()]*4<=std::max(a.size(),b.size());
+}
+
+// The upright box of a tilted word reaches into the lines above and below it.
+// A second reading made at `box` can be a word of such a line, not of this
+// word's ink. `text` and `peer` are the letters and digits of both. Level
+// words, whose boxes stay inside their line, never qualify, nor does a word
+// that rises by less than half its height.
+inline bool beside_tilted_line(SourceBox box,text_view text,const SourceWord& word,text_view peer) {
+    if(!word.has_quad || word.drawing==SourceWord::Drawing::curved || text.empty() || peer.empty())return false;
+    const auto& q=word.quad;
+    const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy),height=std::hypot(q[6]-q[0],q[7]-q[1]);
+    if(height<4 || std::abs(dy)<.5*height || std::abs(dx)<.5*height)return false;
+    const LabelAxis axis{dx/length,dy/length,height};
+    // Neighbouring lines measured at least .99 of the height apart. A loose
+    // box around the word itself can be centred off its line too, as on the
+    // last word of an arc, but only by .61 to .83.
+    if(std::abs(axis.across(box)-axis.across(word.box))<=.9*height)return false;
+    // A larger box around the whole word can be centred further off. It holds
+    // the same letters, or no more of them.
+    const bool alike=near_identical(text,peer);
+    const auto w=std::max<std::int64_t>(0,std::min(box.right(),word.box.right())-std::max(box.x,word.box.x));
+    const auto h=std::max<std::int64_t>(0,std::min(box.bottom(),word.box.bottom())-std::max(box.y,word.box.y));
+    if((alike || text.size()<=peer.size()) && w*h*10>=std::int64_t(word.box.width)*word.box.height*9)return false;
+    // Such a box is also larger than its letters need in this line's type.
+    // Boxes of neighbouring lines measured within 5% of that size for the same
+    // letters and within 47% for others, whose widths differ. A sliver at the
+    // edge of the word's box is less than half that size.
+    const bool shared=alike || text.find(peer)!=text_view::npos || peer.find(text)!=text_view::npos;
+    const double run=length*double(text.size())/double(peer.size()),limit=shared?1.15:1.5;
+    const double u=std::abs(axis.x),v=std::abs(axis.y);
+    const double across=run*u+height*v,down=run*v+height*u;
+    return box.width<=limit*across && box.height<=limit*down && 2*box.width>=across && 2*box.height>=down;
 }
 
 // A clipped best-effort box can belong to the label, but never supplies
@@ -204,9 +255,195 @@ inline std::vector<std::size_t> label_run(const SourceLines& source,std::size_t 
     while(begin!=spans.begin() && adjacent(*(begin-1),*begin))--begin;
     while(end!=spans.end() && adjacent(*(end-1),*end))++end;
     std::vector<std::size_t> result;
-    if((end-begin>=2 || (axis.x<0 && start.words.size()>1)) && end-begin<=32)
+    if((end-begin>=2 || ((axis.x<0 || orientation::near_vertical(axis.x,axis.y)) && start.words.size()>1)) && end-begin<=32)
         for(;begin!=end;++begin)result.push_back(begin->index);
     return result;
+}
+
+// The centre of a tilted row across its lines, and its two ends along them.
+// `apart`: a line that is not part of the block lies between this row and the
+// one before it, so the page order decides which of them comes first.
+struct TiltedRow {
+    std::vector<std::size_t> lines;
+    double across{},first{},last{};
+    bool apart{};
+};
+struct TiltedBlock {
+    LabelAxis axis;
+    std::vector<TiltedRow> rows;
+};
+
+// Use a component of nearby fragments on one monitor. A fallback can
+// fill a hole (even an entire row), but never votes on the orientation.
+// Unlike a single label, a small tilt has to explain the rise or fall of
+// multiple independent rows. Short noisy quads alone are not evidence.
+inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std::size_t>& ids) {
+    std::vector<double> slopes,heights;
+    for(const auto i:ids)for(const auto& word:source.lines[i].words) {
+        if(!word.has_quad)continue;
+        const auto& q=word.quad;
+        const double dx=q[2]-q[0],dy=q[3]-q[1],h=std::hypot(q[6]-q[0],q[7]-q[1]);
+        if(std::hypot(dx,dy)>=1.5*h)slopes.push_back(dy/dx);
+        heights.push_back(h);
+    }
+    if(slopes.size()<3)return {};
+    const auto median=[](auto& values) {
+        std::sort(values.begin(),values.end());
+        return values[values.size()/2];
+    };
+    const double slope=median(slopes),x=1/std::hypot(1.,slope),h=median(heights);
+    const LabelAxis axis{x,x*slope,h};
+    TiltedBlock result{axis,{}};
+    struct Word {std::size_t line;double along,across,half;bool measured;};
+    std::vector<Word> words;
+    for(const auto i:ids)for(const auto& word:source.lines[i].words) {
+        const auto b=source_box(word);
+        if(word.has_quad) {
+            const auto& q=word.quad;
+            const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy);
+            const double turn=std::abs(dx*axis.y-dy*axis.x),tall=std::hypot(q[6]-q[0],q[7]-q[1]);
+            // Bound angular disagreement independently of the length of the
+            // word. The angle of a short word is noise, so only bound how far
+            // its end leaves the row.
+            if(length<1.5*tall ? turn>.2*tall : dy*axis.y<=0 || turn>.035*length)return {};
+        }
+        // The upright box, turned back to the axis, is longer than the word, by
+        // up to its height at 45 degrees. A reported card in a script face
+        // needs that extra room: its words stand further apart than 1.2h.
+        words.push_back({i,axis.along(b),axis.across(b),
+                         .5*(x*b.width+std::abs(axis.y)*b.height),word.has_quad});
+    }
+    std::sort(words.begin(),words.end(),[](auto a,auto b){return a.across<b.across;});
+    std::vector<std::size_t> assigned(source.lines.size());
+    unsigned confirmed{};
+    double previous{},left{},right{};
+    for(auto first=words.begin();first!=words.end();) {
+        // Anchor the band at its first centre to prevent transitive
+        // staircase joins. Reject gutters and unrelated rows.
+        auto last=first+1;
+        while(last!=words.end() && last->across-first->across<=.6*h)++last;
+        const double centre=.5*(first->across+(last-1)->across);
+        std::sort(first,last,[](auto a,auto b){return a.along<b.along;});
+        const auto& tail=*(last-1);
+        const double start=first->along-first->half,stop=tail.along+tail.half;
+        if(!result.rows.empty() && (centre-previous<.85*h || centre-previous>3*h ||
+                                    start>=right || stop<=left))return {};
+        previous=centre;left=start;right=stop;
+        result.rows.push_back({{},centre,start,stop});
+        auto& row=result.rows.back().lines;
+        bool measured{};
+        for(auto at=first;at!=last;++at) {
+            if(at!=first && at->along-(at-1)->along>at->half+(at-1)->half+1.2*h)return {};
+            measured|=at->measured;
+            // Native targets and text of a source line are indivisible.
+            auto& owner=assigned[at->line];
+            if(!owner)row.push_back(at->line);
+            else if(owner!=result.rows.size())return {};
+            owner=result.rows.size();
+        }
+        // Require visible vertical drift in desktop coordinates, with
+        // most of it explained by the measured axis. Flat rows with
+        // uniformly skewed quads fail even when their words are long.
+        const double rise=(tail.along-first->along)*axis.y;
+        const double residual=(tail.across-first->across)*x;
+        if(measured && std::abs(rise+residual)>=.5*h && std::abs(residual)<.6*std::abs(rise))
+            ++confirmed;
+        first=last;
+    }
+    if(confirmed<2)return {};
+    return result;
+}
+
+inline std::vector<TiltedBlock> tilted_blocks(const SourceLines& source,const std::vector<bool>& isolated,
+                                              const std::vector<bool>& duplicate) {
+    const auto size=source.lines.size();
+    std::vector<SourceBox> bounds(size);
+    // The height of a line's letters. The upright box of a long tilted word is
+    // much taller and would reach across to the next card.
+    std::vector<double> type(size,std::numeric_limits<double>::max());
+    // The angle of a short word is noise, so a level one can still stand in a
+    // tilted row. It is no evidence of such a row.
+    std::vector<bool> seen(size),measured(size),brief(size);
+    for(std::size_t i=0;i<size;++i) {
+        // A displaced, still-readable word can overlap the upright box
+        // of another row. Silent rereads stay attached to their host.
+        if(isolated[i] && !duplicate[i]) { seen[i]=true;continue; }
+        for(const auto& word:source.lines[i].words) {
+            const auto b=source_box(word);
+            bounds[i]=bounds[i].width?united(bounds[i],b):b;
+            if(word.is_approximate())continue;
+            const auto& q=word.quad;
+            const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy),height=std::hypot(q[6]-q[0],q[7]-q[1]);
+            const bool level=std::abs(dy)<.01*length;
+            if(!word.has_quad || word.drawing==SourceWord::Drawing::curved ||
+               dx<=.25*length || height<4 || (level && length>=1.5*height)) {
+                seen[i]=true;
+                break;
+            }
+            (level?brief:measured)[i]=true;
+            type[i]=std::min(type[i],height);
+        }
+        type[i]=std::min(type[i],double(bounds[i].height));
+        brief[i]=brief[i] && !measured[i] && !seen[i];
+        if(brief[i])seen[i]=true;
+    }
+    const auto adjoins=[&](std::size_t i,std::size_t k) {
+        const auto a=bounds[i],b=bounds[k];
+        return same_monitor(source.lines[i].monitor,source.lines[k].monitor) &&
+            std::max({a.x-b.right(),b.x-a.right(),a.y-b.bottom(),b.y-a.bottom()})<=1.5*std::min(type[i],type[k]);
+    };
+    std::vector<TiltedBlock> blocks;
+    for(std::size_t i=0;i<size;++i) {
+        if(seen[i] || !measured[i])continue;
+        std::vector<std::size_t> ids{i};
+        seen[i]=true;
+        for(std::size_t j=0;j<ids.size();++j)for(std::size_t k=0;k<size;++k) {
+            if(seen[k] || !adjoins(ids[j],k))continue;
+            seen[k]=true;
+            ids.push_back(k);
+        }
+        if(ids.size()<2)continue;
+        // Short level words nearby belong to the rows, or are badges that would
+        // break them. Leave them out if the block does not hold with them.
+        auto all=ids;
+        for(std::size_t k=0;k<size;++k)
+            if(brief[k] && std::any_of(ids.begin(),ids.end(),[&](auto id){return adjoins(id,k);}))all.push_back(k);
+        auto block=tilted_block(source,all);
+        if(block.rows.empty() && all.size()>ids.size())block=tilted_block(source,ids);
+        else ids=std::move(all);
+        if(block.rows.empty())continue;
+        std::vector<bool> member(size);
+        for(const auto id:ids)member[id]=true;
+        bool complete=true;
+        for(std::size_t k=0;k<size && complete;++k) {
+            if(member[k] || isolated[k] || duplicate[k] || !same_monitor(source.lines[i].monitor,source.lines[k].monitor))continue;
+            for(const auto& word:source.lines[k].words) {
+                const auto b=source_box(word);
+                const auto& axis=block.axis;
+                // The search can stop just before a word in smaller type. A
+                // row without its end reads worse than the page order.
+                const double half=.5*(axis.x*b.width+std::abs(axis.y)*b.height)+1.2*axis.height;
+                if(measured[k] || brief[k])for(const auto& row:block.rows)
+                    if(std::abs(axis.across(b)-row.across)<=.6*axis.height &&
+                       axis.along(b)-half<row.last && axis.along(b)+half>row.first)complete=false;
+                const double middle=b.y+.5*b.height;
+                for(std::size_t r=1;r<block.rows.size();++r) {
+                    const auto& above=block.rows[r-1];
+                    auto& below=block.rows[r];
+                    // Only the part of a level line that faces the rows counts.
+                    const auto at=[&](double along){return (along-axis.y*middle)/axis.x;};
+                    const double from=std::max(double(b.x),at(std::min(above.first,below.first)));
+                    const double to=std::min(double(b.right()),at(std::max(above.last,below.last)));
+                    const double across=axis.x*middle-axis.y*.5*(from+to);
+                    if(from<to && across>above.across && across<below.across)below.apart=true;
+                }
+            }
+        }
+        if(!complete)continue;
+        for(const auto id:ids)brief[id]=false;
+        blocks.push_back(std::move(block));
+    }
+    return blocks;
 }
 
 // Keep a bounded set of candidate lines in original index order. Equal
@@ -261,23 +498,8 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     // - A moved word that is only covered (30% of its box) by an unrelated
     //   reading keeps its own target with its text, as in round 7.
     // Only a moved word over otherwise unread ink groups at its source box.
-    const auto folded=[](std::wstring_view text){
-        std::wstring result;for(const auto c:text)if(std::iswalnum(c))result+=static_cast<wchar_t>(std::towlower(c));return result;
-    };
-    // The same word with a letter misread: at most one edit per four letters
-    // (both at least 3 letters). Used only for a box the word covers by 30%.
-    const auto near_identical=[](const std::wstring& a,const std::wstring& b){
-        if(std::min(a.size(),b.size())<3 || std::max(a.size(),b.size())>64)return false;
-        std::array<std::size_t,65> row{};
-        for(std::size_t j=0;j<=b.size();++j)row[j]=j;
-        for(std::size_t i=1;i<=a.size();++i){
-            auto diagonal=row[0];row[0]=i;
-            for(std::size_t j=1;j<=b.size();++j){
-                const auto up=row[j];
-                row[j]=std::min({row[j]+1,row[j-1]+1,diagonal+(a[i-1]!=b[j-1]?1U:0U)});diagonal=up;
-            }
-        }
-        return row[b.size()]*4<=std::max(a.size(),b.size());
+    const auto folded=[](text_view text){
+        text_string result;for(const auto c:text)if(text_is_alnum(c))result+=static_cast<text_unit>(text_lower(c));return result;
     };
     std::vector<bool> duplicate(size);
     std::vector<std::size_t> host(size,none);
@@ -301,12 +523,13 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
                     const auto w=std::max<std::int64_t>(0,std::min(o.right(),own.right())-std::max(o.x,own.x));
                     const auto h=std::max<std::int64_t>(0,std::min(o.bottom(),own.bottom())-std::max(o.y,own.y));
                     const auto u=folded(other.text);
+                    if(detail::beside_tilted_line(own,t,other,u))continue;
                     const bool cover=w*h*10>=std::int64_t(own.width)*own.height*3;
                     // A reading of one or two letters is inside many words;
                     // it must also lie on the word (30% of its box).
-                    const bool contained=u.find(t)!=std::wstring::npos || t.find(u)!=std::wstring::npos;
+                    const bool contained=u.find(t)!=text_string::npos || t.find(u)!=text_string::npos;
                     const bool same=!t.empty() && !u.empty() &&
-                        ((contained && (cover || std::min(t.size(),u.size())>=3)) || (cover && near_identical(t,u)));
+                        ((contained && (cover || std::min(t.size(),u.size())>=3)) || (cover && detail::near_identical(t,u)));
                     covered=covered || cover;
                     repeated=repeated || same || (!t.empty() && !u.empty() && contained); // round 7 test
                     // The host reads this ink itself: an accepted word, not
@@ -344,25 +567,38 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     std::vector<Row> rows;
     std::vector<bool> used(size);
     for(std::size_t i=0;i<size;++i)used[i]=host[i]!=none;
-    for(std::size_t i=0;i<size;++i) {
-        if(isolated[i])continue;
-        const auto axis=detail::label_axis(source.lines[i].words.front());
-        if(!axis.height)continue;
-        auto run=detail::label_run(source,i,axis,isolated);
-        if(run.empty())continue;
-        auto bounds=boxes[i];
+    const auto add_run=[&](std::vector<std::size_t> run,detail::LabelAxis axis) {
+        auto bounds=boxes[run.front()];
         for(const auto id:run) {
             isolated[id]=used[id]=true;
             bounds=united(bounds,boxes[id]);
         }
         rows.push_back({std::move(run),bounds,{},axis});
+    };
+    // Keep each projected row independent for native targets and drawing.
+    // Its desktop bounding box can overlap every other row of the block.
+    std::vector<std::size_t> tilted_heads;
+    for(auto& block:detail::tilted_blocks(source,isolated,duplicate)) {
+        auto head=rows.size();
+        for(auto& row:block.rows) {
+            if(row.apart)head=rows.size();
+            add_run(std::move(row.lines),block.axis);
+            tilted_heads.push_back(head);
+        }
+    }
+    for(std::size_t i=0;i<size;++i) {
+        if(isolated[i])continue;
+        const auto axis=detail::label_axis(source.lines[i].words.front());
+        if(!axis.height)continue;
+        auto run=detail::label_run(source,i,axis,isolated);
+        if(!run.empty())add_run(std::move(run),axis);
     }
     // A vertical label without a compatible neighbour must not rejoin
     // the same boxes as a top-to-bottom paragraph in the horizontal pass.
     for(std::size_t i=0;i<size;++i) {
         if(isolated[i])continue;
         const auto axis=detail::label_axis(source.lines[i].words.front());
-        if(axis.height && std::abs(axis.y)>=8*std::abs(axis.x))isolated[i]=true;
+        if(axis.height && orientation::near_vertical(axis.x,axis.y))isolated[i]=true;
     }
     std::vector<std::size_t> right(size,none),left(size,none),order(size);
     std::vector<std::int64_t> right_score(size,infinity),left_score(size,infinity);
@@ -389,7 +625,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     for(std::size_t i=0;i<size;++i){
         std::vector<std::int64_t> advances;
         for(const auto& word:source.lines[i].words){
-            for(const auto c:word.text)if(std::wstring_view(L"acemnorsuvwxz").find(c)==std::wstring_view::npos)ink_scale[i].xheight=false;
+            for(const auto c:word.text)if(text_view(OKUREAD_TEXT("acemnorsuvwxz")).find(c)==text_view::npos)ink_scale[i].xheight=false;
             if(word.text.size()>=3 && word.text.size()<=64)advances.push_back(std::int64_t(reading_box(word).width)*1024/static_cast<std::int64_t>(word.text.size()));
         }
         ink_scale[i].words=static_cast<unsigned>(advances.size());
@@ -477,7 +713,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         if(!sa.coloured || !sb.coloured)return false;
         const auto channel=[](std::uint32_t v,unsigned shift){return int((v>>shift)&255U);};
         int channel_gap{},luma_a{},luma_b{};
-        for(const auto [shift,weight]:{std::pair{16U,299},std::pair{8U,587},std::pair{0U,114}}){
+        for(const auto& [shift,weight]:{std::pair{16U,299},std::pair{8U,587},std::pair{0U,114}}){
             channel_gap=std::max(channel_gap,std::abs(channel(sa.colour,shift)-channel(sb.colour,shift)));
             luma_a+=channel(sa.colour,shift)*weight;luma_b+=channel(sb.colour,shift)*weight;
         }
@@ -603,7 +839,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     // Text order is word order, independent of which detector/fallback line
     // owned a word. Merely ordering line rectangles still reads "asks you a
     // are robot" when "are" sits inside a sparse line's bounding interval.
-    std::vector<std::wstring> row_text(rows.size());
+    std::vector<text_string> row_text(rows.size());
     std::vector<detail::ReadingRow> positions;
     positions.reserve(rows.size());
     for(std::size_t r=0;r<rows.size();++r){
@@ -615,7 +851,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
             if(row.axis.height)return row.axis.along(source_box(*a))<row.axis.along(source_box(*b));
             return reading_box(*a).x<reading_box(*b).x;
         });
-        for(const auto* word:words){if(!row_text[r].empty())row_text[r]+=L' ';row_text[r]+=word->text;}
+        for(const auto* word:words){if(!row_text[r].empty())row_text[r]+=OKUREAD_TEXT(' ');row_text[r]+=word->text;}
         // A single exaggerated/descender box must not determine the text
         // size or vertical order of the whole row. Layout uses robust word
         // centres/heights; native hit regions and drawing keep exact boxes.
@@ -639,7 +875,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         if(a==b || isolated[rows[a].lines.front()] || isolated[rows[b].lines.front()] ||
            !same_monitor(source.lines[rows[a].lines.front()].monitor,source.lines[rows[b].lines.front()].monitor))return false;
         const auto overlap=std::min(x.right(),y.right())-std::max(x.x,y.x);
-        const auto indent=std::min({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
+        const auto indent=std::min<std::int64_t>({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
             std::abs(2LL*x.x+x.width-2LL*y.x-y.width)/2});
         return overlap*10>=std::min(x.width,y.width)*6LL && indent<=std::max(x.height,y.height)*2LL;
     };
@@ -683,7 +919,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
            std::min(sa.advance,sb.advance)*10<std::max(sa.advance,sb.advance)*6 ||
            y.y<=x.y || gap< -shorter/2 || gap*10>h*9LL || shorter*20LL<h*9LL || distance*10<h*9LL)return false;
         for(const auto other:{before_pitch[a],after_pitch[b]}){
-            if(other>0 && std::abs(other-distance)*3<=std::max(other,distance))return true;
+            if(other>0 && std::abs(other-distance)*3<=std::max<std::int64_t>(other,distance))return true;
         }
         return false;
     };
@@ -735,7 +971,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         if(y.y<=x.y || gap< -shorter/4 || gap>h || shorter*10LL<h*9LL || distance<=0 ||
            (sa.words && sb.words && std::min(sa.advance,sb.advance)*10<std::max(sa.advance,sb.advance)*6))return false;
         for(const auto other:{before_pitch[a],after_pitch[b]})
-            if(other>0 && std::abs(other-distance)*8<=std::max(other,distance))return running_text(a) && running_text(b);
+            if(other>0 && std::abs(other-distance)*8<=std::max<std::int64_t>(other,distance))return running_text(a) && running_text(b);
         return false;
     };
     // A header row in another style (a post's name and handle above its
@@ -767,7 +1003,7 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
         const auto x=rows[a].layout,y=rows[b].layout;
         const auto shorter=std::min(x.height,y.height);
         const auto gap=std::int64_t(y.y)-x.bottom();
-        const auto indent=std::min({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
+        const auto indent=std::min<std::int64_t>({std::abs(std::int64_t(x.x)-y.x),std::abs(x.right()-y.right()),
             std::abs(2LL*x.x+x.width-2LL*y.x-y.width)/2});
         if((!ordinary_rows(a,b) && !continued_pitch(a,b) && !regular_pitch(a,b)) || style_break(a,b))return;
         const auto score=(gap+shorter)*65536+indent;
@@ -776,6 +1012,21 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
     });
     auto row_order=std::move(pitch_order);
     detail::PageOrder(positions).arrange(row_order);
+    // PageOrder locates the block among its neighbours. Within it, use
+    // the projected normal, even when the shorter row starts higher.
+    if(!tilted_heads.empty()) {
+        std::vector<std::size_t> ordered;
+        std::vector<bool> emitted(tilted_heads.size());
+        for(auto r:row_order) {
+            if(r>=tilted_heads.size())ordered.push_back(r);
+            else if(!emitted[tilted_heads[r]]) {
+                const auto head=tilted_heads[r];
+                emitted[head]=true;
+                for(auto j=head;j<tilted_heads.size() && tilted_heads[j]==head;++j)ordered.push_back(j);
+            }
+        }
+        row_order=std::move(ordered);
+    }
     // A scan fed in backwards has a common leftward axis on every row.
     // Invert the line order only for one unambiguous column. A stamp,
     // rotated chart label or second monitor must not turn the whole page.
@@ -849,13 +1100,13 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
                                            bounds.width>8192 || bounds.height>2048 || pixels>1048576)) {
                     finish(block);bounds=row.bounds;
                 }
-                if(!block.text.empty())block.text+=L'\n';
+                if(!block.text.empty())block.text+=OKUREAD_TEXT('\n');
                 block.text+=row_text[at];block.lines.insert(block.lines.end(),row.lines.begin(),row.lines.end());block.bounds=bounds;
             }else{
                 // Oversized rows retain the existing bounded source chunks.
                 finish(block);
                 for(const auto index:row.lines){
-                    auto text=source.lines[index].text();std::replace(text.begin(),text.end(),L'\t',L' ');
+                    auto text=source.lines[index].text();std::replace(text.begin(),text.end(),OKUREAD_TEXT('\t'),OKUREAD_TEXT(' '));
                     block={{index},boxes[index],std::move(text)};finish(block);
                 }
             }
@@ -877,14 +1128,14 @@ inline std::vector<ReadingBlock> reading_blocks(const SourceLines& source) {
             mask_pixels+=std::uint64_t(bounds.width)*bounds.height-std::uint64_t(at->bounds.width)*at->bounds.height;
             at->lines.push_back(i);at->bounds=bounds;++at->silent;
         }else{
-            auto text=source.lines[i].text();std::replace(text.begin(),text.end(),L'\t',L' ');
+            auto text=source.lines[i].text();std::replace(text.begin(),text.end(),OKUREAD_TEXT('\t'),OKUREAD_TEXT(' '));
             ReadingBlock own{{i},extents[i],std::move(text)};finish(own);
         }
     }
     if(mask_pixels>maximum_source_batch_pixels*2) {
         result.clear();
         for(std::size_t i=0;i<size;++i) {
-            auto text=source.lines[i].text();std::replace(text.begin(),text.end(),L'\t',L' ');
+            auto text=source.lines[i].text();std::replace(text.begin(),text.end(),OKUREAD_TEXT('\t'),OKUREAD_TEXT(' '));
             result.push_back({{i},extents[i],std::move(text)});
         }
     }

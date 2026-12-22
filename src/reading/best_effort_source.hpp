@@ -1,5 +1,6 @@
 #pragma once
 #include "source_lines.hpp"
+#include <climits>
 #include <optional>
 #include <unordered_set>
 

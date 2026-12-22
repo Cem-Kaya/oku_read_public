@@ -16,10 +16,10 @@ bool Rect::contains(Point p) const noexcept {
     return valid() && p.x >= x && p.y >= y && static_cast<std::int64_t>(p.x) < static_cast<std::int64_t>(x) + width &&
         static_cast<std::int64_t>(p.y) < static_cast<std::int64_t>(y) + height;
 }
-std::vector<AxisTile> tile_axis(int length) {
+std::vector<AxisTile> tile_axis(int length, int least) {
     if (length <= 0) throw std::invalid_argument("Tile axis must be positive.");
     const auto l = static_cast<std::int64_t>(length);
-    const auto n = std::max<std::int64_t>(1, (l - 48 + 911) / 912);
+    const auto n = std::max<std::int64_t>({1, least, (l - 48 + 911) / 912});
     const auto needed = (l + (n - 1) * 48 + n - 1) / n;
     const auto side = ((needed + 31) / 32) * 32;
     if (side < 32 || side > 960) throw std::logic_error("Tile profile exceeded.");

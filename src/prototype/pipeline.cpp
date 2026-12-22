@@ -8,7 +8,7 @@ namespace okuread::prototype {
 namespace {
 int recognizer_pack_gap() {
     if(verified::flag(L"OKUREAD_TEST_RECOGNIZER_UNPACKED"))return -1;
-    constexpr int fallback=32;
+    constexpr int fallback=PackPolicy::regular_gap;
     if(!on_isolated_test_desktop())return fallback;
     wchar_t value[8]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_RECOGNIZER_PACK_GAP",value,8);
     if(!n)return fallback;
@@ -26,26 +26,22 @@ int recognizer_pack_knob(const wchar_t* name,int fallback,int maximum) {
     const int knob=std::stoi(text);if(knob>maximum)throw std::invalid_argument("Private recognizer packing knob is invalid.");
     return knob;
 }
-int seam_piece(const Candidate& previous,const Candidate& candidate) {
-    if(seam_piece_continues_line(previous.quad,previous.edge,candidate.quad,candidate.edge))return 1;
-    if(seam_piece_continues_line(candidate.quad,candidate.edge,previous.quad,previous.edge))return 2;
-    return 0;
-}
 } // namespace
 
 FILE* diagnostic_output(){return stderr;}
 
+namespace {
 PackPolicy recognizer_pack_policy() {
     PackPolicy policy;policy.gap=recognizer_pack_gap();
     policy.row_crops=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_ROW_CROPS",0,gpu::pack_capacity);
-    policy.row_columns=std::max(1,recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_ROW_COLUMNS",640,gpu::pack_width));
+    policy.row_columns=std::max(1,recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_ROW_COLUMNS",policy.row_columns,gpu::pack_width));
     const int density=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_DENSE_CROPS",-1,32768);
     if(density>=0)policy.dense_crops=density;
     policy.medium=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_MEDIUM",0,1)!=0;
     policy.small_runs=recognizer_pack_knob(L"OKUREAD_TEST_RECOGNIZER_PACK_SMALL_RUNS",0,1)!=0;
     // Explicit private packing experiments retain their original layout.
-    policy.compact_labels=density<0 && policy.gap==32 && !policy.small_runs && !policy.medium &&
-        !policy.row_crops && policy.row_columns==640;
+    policy.compact_labels=density<0 && policy.gap==PackPolicy::regular_gap && !policy.small_runs && !policy.medium &&
+        !policy.row_crops && policy.row_columns==PackPolicy::regular_columns;
     return policy;
 }
 
@@ -73,8 +69,9 @@ RoutePolicy detector_route_policy() {
 unsigned retry_batch_policy() {
     if(verified::flag(L"OKUREAD_TEST_RETRY_BATCH1"))return 1;
     if(verified::flag(L"OKUREAD_TEST_RETRY_BATCH4"))return 4;
-    return 8;
+    return gpu::recognition_batch;
 }
+} // namespace
 
 AnalyzeOptions AnalyzeOptions::from_env() {
     AnalyzeOptions opts;
@@ -87,205 +84,24 @@ AnalyzeOptions AnalyzeOptions::from_env() {
     opts.probability_evidence = verified::flag(L"OKUREAD_TEST_PROBABILITY_GATE_EVIDENCE");
     opts.fast_detector_post = !verified::flag(L"OKUREAD_TEST_LEGACY_DETECTOR_POST");
     opts.rec_unpadded = verified::flag(L"OKUREAD_TEST_REC_UNPADDED");
+    opts.buckets = verified::flag(L"OKUREAD_TEST_RECOGNIZER_BUCKETS");
+    opts.bucket_trace = verified::flag(L"OKUREAD_TEST_BUCKET_TRACE");
+    opts.test_bad_count = verified::flag(L"OKUREAD_TEST_CACHE_BAD_COUNT");
+    opts.retry_parity = verified::flag(L"OKUREAD_TEST_RETRY_PARITY");
+    if(opts.retry_parity && verified::flag(L"OKUREAD_TEST_RETRY_DIAGNOSE")){
+        opts.diagnosis_limit=20;
+        wchar_t value[16]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_RETRY_DIAG_LIMIT",value,16);
+        if(n){
+            if(n>=16)throw std::invalid_argument("Private diagnosis limit is invalid.");
+            const std::wstring text(value,n);size_t used{};const auto limit=std::stoul(text,&used);
+            if(used!=text.size() || text.find_first_not_of(L"0123456789")!=text.npos || limit<1 || limit>opts.diagnosis_limit)throw std::invalid_argument("Private diagnosis limit is invalid.");
+            opts.diagnosis_limit=static_cast<unsigned>(limit);
+        }
+    }
     opts.retry_batch = retry_batch_policy();
     opts.pack = recognizer_pack_policy();
     opts.route = detector_route_policy();
     return opts;
-}
-
-Box bounds(const float* points) {
-    Box box{points[0],points[1],points[0],points[1]};
-    for(int i=1;i<4;++i) { box.left=std::min(box.left,points[i*2]);box.right=std::max(box.right,points[i*2]);box.top=std::min(box.top,points[i*2+1]);box.bottom=std::max(box.bottom,points[i*2+1]); }
-    return box;
-}
-float area(Box a) { return std::max(0.0F,a.right-a.left)*std::max(0.0F,a.bottom-a.top); }
-float intersection(Box a,Box b) { return area({std::max(a.left,b.left),std::max(a.top,b.top),std::min(a.right,b.right),std::min(a.bottom,b.bottom)}); }
-float width(const gpu::Quad& q) { return q.ribbon.valid?static_cast<float>(q.ribbon.Width()):std::hypot(q.xy[2]-q.xy[0],q.xy[3]-q.xy[1]); }
-float height(const gpu::Quad& q) { return q.ribbon.valid?static_cast<float>(q.ribbon.Height()):std::hypot(q.xy[6]-q.xy[0],q.xy[7]-q.xy[1]); }
-
-std::vector<size_t> Index::nearby(Box box) const {
-    std::vector<size_t> result;
-    visit(box,[&](std::uint64_t key) { if(const auto it=buckets_.find(key);it!=buckets_.end())result.insert(result.end(),it->second.begin(),it->second.end()); });
-    std::sort(result.begin(),result.end());result.erase(std::unique(result.begin(),result.end()),result.end());return result;
-}
-void Index::add(Box box,size_t index) { visit(box,[&](std::uint64_t key) { buckets_[key].push_back(index); }); }
-
-gpu::Quad union_frame(const gpu::Quad& a,const gpu::Quad& b) {
-    auto result=a;const float w=std::max(1.0F,width(a));
-    const float ux=(a.xy[2]-a.xy[0])/w,uy=(a.xy[3]-a.xy[1])/w,vx=-uy,vy=ux;
-    float u0=1e20F,u1=-1e20F,v0=1e20F,v1=-1e20F;
-    for(const auto* points:{a.xy,b.xy})for(int i=0;i<4;++i) {
-        const auto u=points[i*2]*ux+points[i*2+1]*uy,v=points[i*2]*vx+points[i*2+1]*vy;
-        u0=std::min(u0,u);u1=std::max(u1,u);v0=std::min(v0,v);v1=std::max(v1,v);
-    }
-    for(int i=0;i<4;++i) { const auto u=(i==0||i==3)?u0:u1,v=i<2?v0:v1;result.xy[i*2]=u*ux+v*vx;result.xy[i*2+1]=u*uy+v*vy; }
-    result.score=std::min(a.score,b.score);result.validWidth=std::max(1,static_cast<int>(std::ceil(48*(u1-u0)/std::max(1.0F,v1-v0))));return result;
-}
-void collect(std::vector<Candidate>& output,Index& index,Candidate candidate,bool join_seam_pieces) {
-    auto box=bounds(candidate.quad.xy);Box search{box.left-4,box.top-4,box.right+4,box.bottom+4};
-    for(const auto i:index.nearby(search)) {
-        auto& previous=output[i];
-        const bool closed_gap=join_seam_pieces &&
-            ((previous.edge && !candidate.edge && closed_tile_gap(previous.quad,previous.tile_ends,candidate.quad)) ||
-             (candidate.edge && !previous.edge && closed_tile_gap(candidate.quad,candidate.tile_ends,previous.quad)));
-        const bool opposite_cuts=((previous.cut&seam_cut_top) && (candidate.cut&seam_cut_bottom)) ||
-                                 ((previous.cut&seam_cut_bottom) && (candidate.cut&seam_cut_top));
-        if(compatible_detection_frames(previous.quad,previous.edge,candidate.quad,candidate.edge,!closed_gap,opposite_cuts)) {
-            if(complete_detection_covers_fragment(candidate.quad,candidate.edge,previous.quad,previous.edge)) {
-                previous.quad=candidate.quad;previous.edge=false;previous.reframed=candidate.reframed;previous.clipped=false;previous.cut=0;
-            }else if(!complete_detection_covers_fragment(previous.quad,previous.edge,candidate.quad,candidate.edge)) {
-                // Re-frame only a short clipped fragment beside a dominant
-                // observation. Comparable halves retain their corner geometry.
-                const bool reframe=previous.reframed || candidate.reframed || provisional_edge_fragment(previous.quad,previous.edge,candidate.quad,candidate.edge);
-                if(reframe)previous.quad=union_continuation_frames(previous.quad,candidate.quad);
-                else previous.quad=width(previous.quad)>=width(candidate.quad)?union_frame(previous.quad,candidate.quad):union_frame(candidate.quad,previous.quad);
-                previous.reframed=reframe;
-                previous.edge=previous.edge && candidate.edge;
-                previous.clipped=previous.edge && (previous.clipped || candidate.clipped);
-                previous.cut=previous.clipped?static_cast<unsigned char>(previous.cut|candidate.cut):static_cast<unsigned char>(0);
-            }
-        }else if(const int seam=join_seam_pieces?seam_piece(previous,candidate):0;seam) {
-            // The anchor keeps its frame and band; the piece only lengthens it.
-            if(seam==1)previous.quad=union_seam_piece(previous.quad,candidate.quad);
-            else{previous.quad=union_seam_piece(candidate.quad,previous.quad);previous.reframed=candidate.reframed;}
-            previous.clipped=previous.clipped || candidate.clipped;previous.cut|=candidate.cut;
-        }else {
-            continue;
-        }
-        if(previous.edge)previous.tile_ends.include(candidate.tile_ends);
-        else previous.tile_ends={};
-        previous.recognition_retry=previous.recognition_retry || candidate.recognition_retry;
-        previous.fragment_retry=previous.fragment_retry || candidate.fragment_retry;
-        index.add(bounds(previous.quad.xy),i);return;
-    }
-    if(output.size()>=maximum_candidates)throw std::length_error("The screen has more text regions than this prototype can safely process.");
-    index.add(box,output.size());output.push_back(candidate);
-}
-// A cut sliver of a letter that lies inside another primary line is read by
-// that line's crop; read on its own it speaks a stray letter
-// (seam_sliver_inside_line). Runs once every tile, atlas slot and seam
-// window is collected.
-void drop_seam_slivers(std::vector<Candidate>& candidates) {
-    Index index;for(size_t i=0;i<candidates.size();++i)index.add(bounds(candidates[i].quad.xy),i);
-    std::vector<bool> gone(candidates.size());bool any{};
-    for(size_t j=0;j<candidates.size();++j) {
-        const auto& piece=candidates[j];
-        // A detector sliver can contain a complete short label. Only prune
-        // pieces already assigned to a geometrically validated seam window.
-        if(!piece.cut || !piece.seam_group)continue;
-        const auto box=bounds(piece.quad.xy);
-        for(const auto i:index.nearby({box.left-4,box.top-4,box.right+4,box.bottom+4})) {
-            if(i==j || gone[i] || piece.seam_group!=candidates[i].seam_group ||
-               piece.seam_window!=candidates[i].seam_window || !seam_sliver_inside_line(candidates[i].quad,piece.quad,piece.cut))continue;
-            auto& line=candidates[i];
-            line.recognition_retry=line.recognition_retry || piece.recognition_retry;
-            line.fragment_retry=line.fragment_retry || piece.fragment_retry;
-            gone[j]=any=true;break;
-        }
-    }
-    if(!any)return;
-    size_t kept=0;
-    for(size_t i=0;i<candidates.size();++i)if(!gone[i])candidates[kept++]=candidates[i];
-    candidates.resize(kept);
-}
-bool split_stylized_line(const Candidate& a,const Candidate& b) {
-    // Differently slanted glyph clusters can split one otherwise flat label.
-    // Retry the source pixels as a whole; do not concatenate OCR strings or
-    // alter either primary detection before the retry has been recognized.
-    if(a.quad.ribbon.valid || b.quad.ribbon.valid || a.quad.ribbon.unsupported || b.quad.ribbon.unsupported)return false;
-    const auto aw=width(a.quad),bw=width(b.quad),ah=height(a.quad),bh=height(b.quad);
-    if(aw<2 || bw<2 || ah<2 || bh<2 || ah>bh*2 || bh>ah*2)return false;
-    const auto ax=(a.quad.xy[2]-a.quad.xy[0])/aw,ay=(a.quad.xy[3]-a.quad.xy[1])/aw;
-    const auto bx=(b.quad.xy[2]-b.quad.xy[0])/bw,by=(b.quad.xy[3]-b.quad.xy[1])/bw;
-    const auto cosine=ax*bx+ay*by;
-    if(ax<.9F || bx<.9F || cosine<.9F || cosine>=.985F)return false;
-    const auto aa=bounds(a.quad.xy),bb=bounds(b.quad.xy);
-    const auto h=std::min(aa.bottom-aa.top,bb.bottom-bb.top),w=std::min(aa.right-aa.left,bb.right-bb.left);
-    const auto overlap_x=std::min(aa.right,bb.right)-std::max(aa.left,bb.left);
-    const auto overlap_y=std::min(aa.bottom,bb.bottom)-std::max(aa.top,bb.top);
-    const auto combined_w=std::max(aa.right,bb.right)-std::min(aa.left,bb.left);
-    const auto combined_h=std::max(aa.bottom,bb.bottom)-std::min(aa.top,bb.top);
-    return overlap_x>=-.1F*h && overlap_x<=.35F*w && overlap_y>=.7F*h && combined_w>=2.5F*combined_h;
-}
-std::vector<gpu::Quad> windows(const gpu::Quad& q) {
-    std::vector<gpu::Quad> result;const auto w=width(q),h=height(q);
-    if(h<1 || w/h<=20)return {q};
-    // Fixed 1024-wide recognizer inputs need enough windows for any source
-    // width. Do not silently cap a very wide display at eight crops or add an
-    // aggressively compressed whole-line reading alongside its detail crops.
-    const int n=std::max(2,static_cast<int>(std::ceil((w/h-8)/12)));
-    if(n>4096)throw std::length_error("A detected line exceeds the prototype's bounded recognition window count.");
-    const auto span=std::max(20.0F,(w/h+8*(n-1))/n),fraction=std::min(1.0F,span*h/w);
-    for(int i=0;i<n;++i) {
-        const float start=i*(1-fraction)/(n-1),end=start+fraction;auto part=q;
-        for(int axis=0;axis<2;++axis) {
-            part.xy[axis]=q.xy[axis]*(1-start)+q.xy[2+axis]*start;
-            part.xy[2+axis]=q.xy[axis]*(1-end)+q.xy[2+axis]*end;
-            part.xy[4+axis]=q.xy[6+axis]*(1-end)+q.xy[4+axis]*end;
-            part.xy[6+axis]=q.xy[6+axis]*(1-start)+q.xy[4+axis]*start;
-        }
-        if(q.ribbon.valid) {
-            part.ribbon.start=q.ribbon.start+(q.ribbon.end-q.ribbon.start)*start;
-            part.ribbon.end=q.ribbon.start+(q.ribbon.end-q.ribbon.start)*end;
-            for(int k=0;k<4;++k) { const auto p=part.ribbon.At(k==0||k==3?0:1,k<2?0:1);part.xy[k*2]=static_cast<float>(p.x);part.xy[k*2+1]=static_cast<float>(p.y); }
-        }
-        part.validWidth=std::max(1,static_cast<int>(std::ceil(48*width(part)/std::max(height(part),1.0F))));
-        part.internalEdges=(i>0?1:0)|(i+1<n?2:0);result.push_back(part);
-    }
-    return result;
-}
-bool overlaps_privacy(const Word& word,std::span<const gpu::Region> masks) {
-    const auto box=bounds(word.quad.data());
-    return std::any_of(masks.begin(),masks.end(),[&](const auto& mask) {
-        return box.right>mask.x && box.bottom>mask.y && box.left<mask.x+mask.width && box.top<mask.y+mask.height;
-    });
-}
-void collect_word(std::vector<Word>& output,Index& index,Word word,bool reading_fallback) {
-    const auto box=bounds(word.quad.data());
-    if(reading_fallback && !word.needs_verification && word.confidence>=.8F) {
-        std::vector<size_t> fragments;
-        for(const auto i:index.nearby(box)) {
-            const auto& previous=output[i];if(previous.text.empty())continue;
-            const auto old=bounds(previous.quad.data());
-            const bool agrees=word.text.size()>previous.text.size() && std::search(word.text.begin(),word.text.end(),previous.text.begin(),previous.text.end(),[](unsigned char a,unsigned char b){
-                const auto fold=[](unsigned char c){return c>='A' && c<='Z'?c+('a'-'A'):int(c);};return fold(a)==fold(b);
-            })!=word.text.end();
-            if(agrees && area(box)>=1.25F*area(old) && intersection(box,old)>=.8F*area(old))fragments.push_back(i);
-        }
-        if(fragments.size()>=2) {
-            // All removed observations agree with the independently recognized
-            // larger word. Retain indices until recognition finishes so the
-            // spatial index never references moved or freed entries.
-            for(const auto i:fragments)output[i].text.clear();
-            index.add(box,output.size());output.push_back(std::move(word));return;
-        }
-    }
-    for(const auto i:index.nearby(box)) {
-        auto& previous=output[i];const auto old=bounds(previous.quad.data());
-        if(previous.text.empty())continue;
-        if(intersection(box,old)<.5F*std::min(area(box),area(old)))continue;
-        if(reading_fallback && !word.needs_verification && word.confidence>=.8F &&
-           word.confidence>=previous.confidence && intersection(box,old)>=.8F*area(old) &&
-           ((word.text.size()>previous.text.size() && word.text.find(previous.text)!=std::string::npos) ||
-            (!previous.geometry_valid && area(box)>=1.25F*area(old)))) {
-            // A qualified whole-word retry supersedes its earlier overlapping
-            // suffix, rather than letting that suffix hide the complete word.
-            previous=std::move(word);index.add(box,i);return;
-        }
-        if(word.text==previous.text) {
-            if((word.geometry_valid && !previous.geometry_valid) || (word.from_curve && word.geometry_valid && !previous.from_curve) ||
-                (word.from_curve==previous.from_curve && word.confidence>previous.confidence)) { previous=std::move(word);index.add(box,i); }return;
-        }
-        // A larger phrase may legitimately overlap individual CTC words; keep
-        // only the clearer overlapping reading, never concatenate guesses.
-        if(intersection(box,old)>.7F*std::max(area(box),area(old))) {
-            if(word.confidence>previous.confidence+.05F) { previous=std::move(word);index.add(box,i); }
-            else if(std::abs(word.confidence-previous.confidence)<=.05F)previous.needs_verification=true;
-            return;
-        }
-    }
-    if(output.size()>=maximum_words)throw std::length_error("Recognized text exceeds this prototype's safe result bound.");
-    index.add(box,output.size());output.push_back(std::move(word));
 }
 
 ClockRequest& DeviceClocks::of(int device) {
@@ -331,23 +147,19 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     const auto opts=AnalyzeOptions::from_env();
     // Spare detector contexts are created between requests, never during one
     // (create_spare_contexts). A creation still in flight finishes before any inference.
-    p.detector.adopt_requested_contexts();if(p.proposal)p.proposal->adopt_requested_contexts();
+    p.adopt_spare_contexts();
     struct Drain { const Stream& stream;~Drain() { stream.wait(); } } drain{p.stream};
-    if(!image.surface || image.width<1 || image.height<1 || image.width>30720 || image.height>30720 ||
+    if(!image.surface || image.width<1 || image.height<1 || image.width>snapshot_limits::display_extent || image.height>snapshot_limits::display_extent ||
         (scale!=1 && scale!=2) || masks.size()>128 || !std::isfinite(image.white_nits) || image.white_nits<=0 || image.white_nits>10000)
         throw std::invalid_argument("Unsupported image or privacy metadata.");
     for(const auto& mask:masks)if(mask.x<0 || mask.y<0 || mask.width<1 || mask.height<1 || mask.x>image.width-mask.width || mask.y>image.height-mask.height)
         throw std::invalid_argument("Privacy mask is outside the source.");
 
-    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v15:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam-label-retries-normalized-native-detail-square-labels-spacing-split-lines-vertical-stack-inverted-columns");
-    verified::u64(authority,opts.seam_windows_enabled);verified::u64(authority,opts.pack_seam_windows);
+    verified::Bytes authority;verified::u64(authority,p.cache.epoch);verified::string(authority,"OkuRead pipeline v18:atlas-v1.1-small48-doubt050095-medium-tall-fixedW1024-batch8-seam-label-retries-normalized-native-detail-square-labels-spacing-split-lines-vertical-stack-inverted-columns");
     verified::u64(authority,blank_veto_min_width);
     verified::append(authority,&blank_veto_threshold,sizeof(blank_veto_threshold));
-    verified::u64(authority,opts.blank_veto);
-    verified::u64(authority,opts.retry_batch);verified::u64(authority,!opts.rec_unpadded);
-    {const auto& pack=opts.pack;verified::u64(authority,static_cast<std::uint64_t>(pack.gap+1));verified::u64(authority,static_cast<std::uint64_t>(pack.row_crops));verified::u64(authority,static_cast<std::uint64_t>(pack.row_columns));verified::u64(authority,static_cast<std::uint64_t>(pack.dense_crops));verified::u64(authority,pack.medium);verified::u64(authority,pack.small_runs);verified::u64(authority,pack.compact_labels);}
-    {const auto& route=opts.route;verified::string(authority,"detector-scale-route-v1");verified::u64(authority,route.enabled);verified::u64(authority,static_cast<std::uint64_t>(route.rule.height));
-     verified::u64(authority,static_cast<std::uint64_t>(route.rule.halo));verified::u64(authority,route.rule.tiles);verified::u64(authority,route.rule.tall_tiles);verified::u64(authority,route.rule.mixed);verified::u64(authority,static_cast<std::uint64_t>(route.rule.floor));}
+    verified::string(authority,"detector-scale-route-v1");
+    for(const auto field:opts.cache_fields())verified::u64(authority,field);
     verified::u64(authority,p.extra_models_enabled);verified::u64(authority,image.width);verified::u64(authority,image.height);verified::u64(authority,image.fp16);
     verified::append(authority,&image.white_nits,sizeof(image.white_nits));verified::u64(authority,scale);verified::u64(authority,curved);
     verified::string(authority,p.proposal?p.proposal->plan_digest():"no-tiny");verified::string(authority,p.small_recognizer?p.small_recognizer->plan_digest():"no-small");
@@ -552,7 +364,8 @@ double okuread::prototype::Pipeline::test_request_warmup_ms() const {
 }
 
 void okuread::prototype::Pipeline::create_spare_contexts() noexcept {
-    impl_->detector.create_requested_contexts();if(impl_->proposal)impl_->proposal->create_requested_contexts();
+    auto& p=*impl_;
+    for(auto* model:{&p.detector,p.proposal.get(),&p.recognizer,p.small_recognizer.get()})if(model)model->create_requested_contexts();
 }
 
 void okuread::prototype::Pipeline::request_wake(const Cancel& stop){
@@ -561,7 +374,7 @@ void okuread::prototype::Pipeline::request_wake(const Cancel& stop){
     // A spare context still being created after the previous request finishes
     // here, on the wake thread while the screen is captured, not in the read.
     // The scratch load below can then never overlap that creation.
-    p.detector.adopt_requested_contexts();if(p.proposal)p.proposal->adopt_requested_contexts();
+    p.adopt_spare_contexts();
     // Posted, never awaited. With the driver's clock request ready the GPU is at
     // full clock within about 20 ms and no scratch inference is needed. The load
     // below remains for a pipeline that has not analysed yet (it also absorbs the

@@ -50,6 +50,7 @@ struct ModelSpec {
     bool is_detection() const noexcept { return kind==ModelKind::detector; }
     bool is_medium() const noexcept { return std::string_view(tier)=="medium"; }
     bool is_tiny() const noexcept { return std::string_view(tier)=="tiny"; }
+    const PlanBuild& plan() const noexcept { return is_detection()?detector_plan:recognizer_plan; }
 };
 constexpr ModelSpec kDetMedium{ModelKind::detector,"medium","eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1","7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871",dictionary_hash,0};
 constexpr ModelSpec kDetSmall{ModelKind::detector,"small","d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e","193f435274bf9f0b5f71a929bbfbcf148282df7e633b34e7c373e8f44741b516",dictionary_hash,0};
@@ -281,7 +282,7 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
         if(config->getFlag(BuilderFlag::kTF32)!=tf32)throw std::runtime_error("Diagnostic TF32 flag mismatch.");
     }
     config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && spec.is_medium()?1024ULL:256ULL)*1024*1024);
-    config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(2);config->setProfileStream(stream);
+    config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(spec.plan().optimization_level);config->setProfileStream(stream);
     // Strict device verification. A refused cache only loses the reuse.
     if(build_tuning.timing_cache)if(auto* cache=timing_cache(lib,device))(void)config->setTimingCache(*cache,false);
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
@@ -324,25 +325,28 @@ Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelS
         :detection?"N1-C3-HW32..960-opt544x960"
         :!bucket_experiment()?"N1..8-C3-H48-W1024"
         :spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512";
-    return digest_text(std::format("okuread-prototype-engine-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}.{}\n{}\n{}\n{}\n{}",
-        spec.model_hash,spec.config_hash,spec.dict_hash,
+    // Every change to this text makes each user prepare the model again. An
+    // intended one also raises the version in plan_version.hpp.
+    return digest_text(std::format("okuread-prototype-engine-v{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}.{}\n{}\n{}\n{}\nopt{}-workspace256MiB-aux0-{}",
+        spec.plan().version,spec.model_hash,spec.config_hash,spec.dict_hash,
         lib.version,lib.inference_digest,identity,runtime,properties.major,properties.minor,bf16?"FP16":"FP32",refusal,
-        profile,
-        bf16?"opt2-workspace256MiB-aux0-native-fp16-graph-v1":
-        refusal==strict_fp32_receipt?"opt2-workspace256MiB-aux0-diagnostic-fp32-no-tf32-v1":
-        refusal==tf32_receipt?"opt2-workspace256MiB-aux0-diagnostic-fp32-allow-tf32-v1":
-        "opt2-workspace256MiB-aux0-native-bf16-conv-matmul-v1"));
+        profile,spec.plan().optimization_level,
+        bf16?"native-fp16-graph-v1":
+        refusal==strict_fp32_receipt?"diagnostic-fp32-no-tf32-v1":
+        refusal==tf32_receipt?"diagnostic-fp32-allow-tf32-v1":
+        "native-bf16-conv-matmul-v1"));
 }
 // payload: sha256(plan), already computed for the engine's plan digest.
-std::vector<std::byte> envelope(std::span<const std::byte> plan,const Digest& payload,const Digest& key,const Digest& source,unsigned refusal) {
-    std::vector<std::byte> result(envelope_size+plan.size());std::memcpy(result.data(),"ORENG001",8);
+std::vector<std::byte> envelope(unsigned version,std::span<const std::byte> plan,const Digest& payload,const Digest& key,const Digest& source,unsigned refusal) {
+    const auto magic=plan_magic(version);
+    std::vector<std::byte> result(envelope_size+plan.size());std::memcpy(result.data(),magic.data(),magic.size());
     std::memcpy(result.data()+8,key.data(),32);std::memcpy(result.data()+40,source.data(),32);
     std::memcpy(result.data()+72,payload.data(),32);
     const auto size=static_cast<std::uint64_t>(plan.size());std::memcpy(result.data()+104,&size,8);
     const auto reason=static_cast<std::uint32_t>(refusal);std::memcpy(result.data()+112,&reason,4);
     std::memcpy(result.data()+envelope_size,plan.data(),plan.size());return result;
 }
-std::optional<PlanBytes> cached(const std::filesystem::path& root,const Digest& key,const Digest& source,unsigned refusal,bool repair,std::string* payload_sha) {
+std::optional<PlanBytes> cached(const std::filesystem::path& root,unsigned version,const Digest& key,const Digest& source,unsigned refusal,bool repair,std::string* payload_sha) {
     if(!std::filesystem::exists(root))return std::nullopt;
     const auto prefix=hex_digest(key)+"-";std::vector<std::filesystem::path> choices;
     for(const auto& item:std::filesystem::directory_iterator(root)) {
@@ -358,11 +362,11 @@ std::optional<PlanBytes> cached(const std::filesystem::path& root,const Digest& 
         if(name.size()!=64+1+64+5)throw std::runtime_error("Invalid OCR plan cache filename.");
         if(auto resident=model_bytes().read(path,plan_limit)){
             if(hex_digest(resident->digest())!=name.substr(65,64))throw std::runtime_error("Prepared OCR plan cache digest mismatch.");
-            return unwrap_plan(std::move(resident),key,source,refusal,payload_sha);
+            return unwrap_plan(std::move(resident),version,key,source,refusal,payload_sha);
         }else{
             auto verified=read_verified(path,plan_limit);
             if(hex_digest(verified.digest)!=name.substr(65,64))throw std::runtime_error("Prepared OCR plan cache digest mismatch.");
-            return unwrap_plan(std::move(verified.bytes),key,source,refusal,payload_sha);
+            return unwrap_plan(std::move(verified.bytes),version,key,source,refusal,payload_sha);
         }
       } catch(const std::exception&) {
         model_bytes().discard(path);
@@ -415,11 +419,11 @@ PlanBytes lookup_plan(const std::filesystem::path& data,const Libraries& lib,con
     const unsigned refusal=float_receipt(precision,properties.major);PlanBytes plan;
     if(precision==EnginePrecision::preferred && properties.major>=8) {
         const auto key=recipe(lib,properties,spec,true,0);
-        if(auto bytes=cached(plan_root(data,spec),key,source,0,repair,&sha)) { plan=std::move(*bytes);bf16=true; }
+        if(auto bytes=cached(plan_root(data,spec),spec.plan().version,key,source,0,repair,&sha)) { plan=std::move(*bytes);bf16=true; }
     }
     if(plan.empty()) {
         const auto key=recipe(lib,properties,spec,false,refusal);
-        if(auto bytes=cached(plan_root(data,spec),key,source,refusal,repair,&sha))plan=std::move(*bytes);
+        if(auto bytes=cached(plan_root(data,spec),spec.plan().version,key,source,refusal,repair,&sha))plan=std::move(*bytes);
     }
     return plan;
 }
@@ -440,7 +444,7 @@ bool replay_test(const wchar_t* name) {
     static const bool private_test=on_isolated_test_desktop();if(!private_test)return false;
     wchar_t value[4]{};return GetEnvironmentVariableW(name,value,4)==1 && value[0]==L'1';
 }
-// Extra detector execution contexts sharing the engine workspace. Each one
+// Extra execution contexts sharing the engine workspace. Each one
 // keeps its own captured graph, so alternating tile shapes stop re-capturing
 // (TensorRT: one execution context per captured graph). Spares are created
 // after the request whose shape changes asked for them. One spare per engine
@@ -448,8 +452,8 @@ bool replay_test(const wchar_t* name) {
 // desktops may set OKUREAD_TEST_SHAPE_CONTEXTS=0..7 for same-binary ablation,
 // and OKUREAD_TEST_SHAPE_CONTEXT_ENGINES=d (Medium detector only) or p (Tiny
 // proposer only) to measure each engine's share.
+// A recognizer uses one for its short batch, if the caller asks for it.
 unsigned spare_shape_contexts(bool detection,bool proposal) {
-    if(!detection)return 0;
     static const unsigned value=[] {
         wchar_t text[4]{};
         if(on_isolated_test_desktop() && GetEnvironmentVariableW(L"OKUREAD_TEST_SHAPE_CONTEXTS",text,4)==1 && text[0]>=L'0' && text[0]<=L'7')
@@ -461,6 +465,7 @@ unsigned spare_shape_contexts(bool detection,bool proposal) {
         if(on_isolated_test_desktop() && GetEnvironmentVariableW(L"OKUREAD_TEST_SHAPE_CONTEXT_ENGINES",text,4)==1 && (text[0]==L'd' || text[0]==L'p'))return text[0];
         return L'b';
     }();
+    if(!detection)return engines==L'b'?std::min(value,1U):0;
     if((engines==L'd' && proposal) || (engines==L'p' && !proposal))return 0;
     return value;
 }
@@ -846,7 +851,7 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
         refusal==tf32_receipt?PlanPrecision::tf32_allowed:PlanPrecision::fallback_float;
     p.replay=!allowPreparation && !diagnostic && p.bf16 && !replay_test(L"OKUREAD_TEST_GRAPH_DISABLED");
     // Spare contexts only share the user-managed workspace; they add no activation memory.
-    p.device=device;p.spare_limit=p.replay && p.activation?spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
+    p.device=device;p.spare_limit=p.replay && p.activation?spec.compact?0U:spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
     if(timing)timing->context_ms=elapsed_ms(phase);
     phase=std::chrono::steady_clock::now();std::optional<Digest> payload;
     if(p.plan_sha.empty()){payload=sha256(plan.view());p.plan_sha=hex_digest(*payload);}
@@ -854,7 +859,7 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     if(needsBuild) {
         if(preparation)preparation(spec.is_detection(),PreparationPhase::saving);
         const auto key=recipe(p.lib,properties,spec,p.bf16,p.bf16?0:refusal);
-        const auto bytes=envelope(plan.view(),payload?*payload:sha256(plan.view()),key,sourceHash,p.bf16?0:refusal);
+        const auto bytes=envelope(spec.plan().version,plan.view(),payload?*payload:sha256(plan.view()),key,sourceHash,p.bf16?0:refusal);
         const ArtifactIdentity identity{key,sha256(bytes),bytes.size()};
         if(publish_artifact(plan_root(data,spec),identity,bytes,plan_limit)==Publication::refused)
             throw std::runtime_error("Prepared OCR engine could not be published safely.");
@@ -959,6 +964,8 @@ size_t Engine::memory_bytes() const noexcept {
 }
 size_t Engine::replay_reservation_bytes() const noexcept {return impl_->replay?Impl::replay_charge:0;}
 ReplayStats Engine::replay_stats() const noexcept {return impl_->stats;}
+void Engine::want_second_shape() noexcept {if(impl_->parked.empty())impl_->spares_wanted=1;}
+bool Engine::keeps_two_shapes() const noexcept {return !impl_->parked.empty();}
 void Engine::create_requested_contexts() noexcept {impl_->create_wanted();}
 void Engine::adopt_requested_contexts() noexcept {impl_->adopt_spares();}
 void Engine::test_fail_next_bind(){if(!on_isolated_test_desktop())throw std::logic_error("Binding fault requires a private test desktop.");impl_->fail_bind=true;}

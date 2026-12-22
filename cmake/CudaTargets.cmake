@@ -1,0 +1,41 @@
+# The msvc-cuda-release preset is the single authority for the shipping CUDA
+# targets. CMake defaults, runtime packaged_gpu, tools/setup_local.py and
+# installer/build_msi.py read it; the MSI's CAB IDs and verify_msi.ps1 keep
+# independent declarations that tools/cuda_targets.py --check compares with it.
+set(_okuread_presets "${CMAKE_SOURCE_DIR}/CMakePresets.json")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_okuread_presets}")
+file(READ "${_okuread_presets}" _okuread_presets_json)
+string(JSON _okuread_preset_count LENGTH "${_okuread_presets_json}" configurePresets)
+math(EXPR _okuread_preset_last "${_okuread_preset_count} - 1")
+set(OKUREAD_SHIPPING_CUDA_ARCHITECTURES "")
+foreach(_okuread_index RANGE ${_okuread_preset_last})
+  string(JSON _okuread_name GET "${_okuread_presets_json}" configurePresets ${_okuread_index} name)
+  if(_okuread_name STREQUAL "msvc-cuda-release")
+    string(JSON OKUREAD_SHIPPING_CUDA_ARCHITECTURES GET "${_okuread_presets_json}"
+      configurePresets ${_okuread_index} cacheVariables CMAKE_CUDA_ARCHITECTURES)
+  endif()
+endforeach()
+if(OKUREAD_SHIPPING_CUDA_ARCHITECTURES MATCHES "(^;|;;|;$)")
+  message(FATAL_ERROR "msvc-cuda-release has an empty CUDA target.")
+endif()
+set(OKUREAD_SHIPPING_SMS "")
+set(_okuread_seen_targets "")
+foreach(_okuread_target IN LISTS OKUREAD_SHIPPING_CUDA_ARCHITECTURES)
+  if(_okuread_target IN_LIST _okuread_seen_targets)
+    message(FATAL_ERROR "Duplicate msvc-cuda-release CUDA target '${_okuread_target}'.")
+  endif()
+  list(APPEND _okuread_seen_targets "${_okuread_target}")
+  if(NOT _okuread_target MATCHES "^([1-9][0-9]*)-(real|virtual)$")
+    message(FATAL_ERROR "msvc-cuda-release CUDA target '${_okuread_target}' must be <sm>-real or <sm>-virtual.")
+  endif()
+  if(CMAKE_MATCH_2 STREQUAL "real")
+    list(APPEND OKUREAD_SHIPPING_SMS "${CMAKE_MATCH_1}")
+  endif()
+endforeach()
+if(NOT OKUREAD_SHIPPING_SMS)
+  message(FATAL_ERROR "msvc-cuda-release must list the shipping CUDA architectures.")
+endif()
+# Runtime and setup must see the shipping set even in native or CPU-only builds.
+list(JOIN OKUREAD_SHIPPING_SMS "," _okuread_packaged_sms)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/packaged_gpu.hpp.in"
+  "${CMAKE_BINARY_DIR}/generated/okuread/prototype/packaged_gpu.hpp" @ONLY)

@@ -881,7 +881,7 @@ __global__ void fitRibbons(const float* map,const int* labels, const Component* 
     auto& q=quads[index];const bool straight_eligible=q.score>=.4f;
     // Preserve rectangle qualification before ribbon scoring replaces score.
     // The host consumes this bit before recognition-window edge flags exist.
-    q.internalEdges=straight_eligible?4:0;
+    SetDetectorEligibility(q,straight_eligible);
     if(!straight_eligible)q.score=0;
     const int root=q.componentRoot;
     if(root<0||root>=w*h) return;
@@ -956,7 +956,7 @@ __global__ void fitRibbonsParallel(const float* map,const int* labels, const Com
     auto& q=quads[index];const bool straight_eligible=q.score>=.4f;
     // Preserve rectangle qualification before ribbon scoring replaces score.
     // The host consumes this bit before recognition-window edge flags exist.
-    q.internalEdges=straight_eligible?4:0;
+    SetDetectorEligibility(q,straight_eligible);
     if(!straight_eligible)q.score=0;
     const int root=q.componentRoot;
     if(root<0||root>=w*h) return;

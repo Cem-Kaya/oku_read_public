@@ -20,7 +20,7 @@ inline bool source_detached_marks(std::string_view text) noexcept {
 inline bool unwarped_ink_retry_word(const Word& word) noexcept {
     return (word.geometry_valid || word.independently_qualified_rectangle) &&
         (!word.reading_fallback || word.independently_qualified_rectangle) &&
-        !word.from_curve && !word.needs_verification && std::isfinite(word.confidence) && word.confidence>=.8F;
+        !word.from_curve && verified_reading(word.confidence,word.needs_verification);
 }
 inline bool unwarped_ink_retry_authority(const Word& word,const gpu::Colors& colors) noexcept {
     return unwarped_ink_retry_word(word) && colors.valid==1;

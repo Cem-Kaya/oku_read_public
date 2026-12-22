@@ -15,6 +15,7 @@ from pathlib import Path
 import re
 import struct
 import subprocess
+import sys
 import time
 import uuid
 import xml.etree.ElementTree as ET
@@ -23,13 +24,10 @@ NS = "http://wixtoolset.org/schemas/v4/wxs"
 ET.register_namespace("", NS)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
+sys.path.insert(0, str(REPO_ROOT / "tools"))
+from cuda_targets import builder_targets, installer_media, release_architectures  # noqa: E402
 PROGRAMS = ("oku_read.exe", "oku_read_worker.exe", "oku_read_document.exe",
             "oku_read_snapshot_decoder.exe", "oku_read_setup_gpu.exe")
-# One cabinet per large builder resource, matching Package.wxs. PTX is
-# supplemental. First-read preparation needs the native DLL for each SM.
-BUILDER_DISKS = {"ptx": "3", "sm89": "4", "sm75": "6", "sm86": "7", "sm120": "8"}
-BUILDER_FILES = {f"nvinfer_builder_resource_{target}_11.dll": disk for target, disk in BUILDER_DISKS.items()}
-TRT = ("nvinfer_11.dll", "nvonnxparser_11.dll", *BUILDER_FILES)
 CRT = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
 
@@ -120,7 +118,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.34")
+    p.add_argument("--version", default="0.2.35")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v3.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
@@ -131,10 +129,10 @@ def main():
     if "OKUREAD_INSTALLED_LAYOUT:BOOL=ON" not in cache or "OKUREAD_BUILD_INSTALLER:BOOL=ON" not in cache:
         raise ValueError("Package only a build explicitly configured for installed layout and installer helpers.")
     architectures = re.search(r"^CMAKE_CUDA_ARCHITECTURES:[^=]+=(.+)$", cache, re.MULTILINE)
-    targets = architectures[1].split(";") if architectures else []
-    native = {"sm" + target.removesuffix("-real") for target in targets if not target.endswith("-virtual")}
-    if native != BUILDER_DISKS.keys() - {"ptx"}:
-        raise ValueError("Shipping CUDA architectures must match the native TensorRT builders. Use msvc-prototype.")
+    shipping = release_architectures()
+    if not architectures or sorted(architectures[1].strip().split(";")) != sorted(shipping):
+        raise ValueError(f"Package only the msvc-cuda-release CUDA targets {shipping}. Use msvc-prototype.")
+    media = installer_media(builder_targets(shipping))
     out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
     payload = out / "payload"; payload.mkdir()
     identities = []
@@ -160,7 +158,7 @@ def main():
                 pins_path = candidate
                 break
     pins = json.loads(pins_path.read_text())["files"] if pins_path else {}
-    for name in TRT:
+    for name in media.tensorrt:
         expected = pins.get("bin/" + name)
         if pins_path and not expected:
             raise ValueError(f"TensorRT pin missing for {name}. Regenerate the SDK manifest.")
@@ -213,16 +211,9 @@ def main():
             if any("qt6" in dep or "onnxruntime" in dep or "python" in dep for dep in dependencies):
                 raise ValueError("Shipping payload acquired an unintended framework dependency.")
     t_audited = time.perf_counter()
-    def disk_id_for(relative):
-        if relative == "runtime/nvinfer_11.dll":
-            return "2"
-        if relative.startswith("runtime/"):
-            return BUILDER_FILES.get(relative.removeprefix("runtime/"), "5")
-        return "1"
-
     runtime_hasher = hashlib.sha256()
     for row in sorted(identities, key=lambda r: r["path"]):
-        if disk_id_for(row["path"]) != "1":
+        if media.disk_id_for(row["path"]) != media.app:
             runtime_hasher.update(f"{row['path']}:{row['sha256']}\n".encode("ascii"))
     runtime_key = runtime_hasher.hexdigest()[:16]
 
@@ -244,7 +235,7 @@ def main():
         key = "F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24]
         ref = ET.SubElement(fragment, "{" + NS + "}DirectoryRef", Id=directories[parent])
         component = ET.SubElement(ref, "{" + NS + "}Component", Id=key, Guid=str(uuid.uuid5(uuid.NAMESPACE_URL, "okuread-msi/" + row["path"])).upper())
-        ET.SubElement(component, "{" + NS + "}File", Id=key + "File", Source=str(payload / row["path"]), DiskId=disk_id_for(row["path"]))
+        ET.SubElement(component, "{" + NS + "}File", Id=key + "File", Source=str(payload / row["path"]), DiskId=media.disk_id_for(row["path"]))
         ET.SubElement(component, "{" + NS + "}RegistryValue", Root="HKCU", Key=r"Software\OkuRead\Installer\Components", Name=key, Type="string", Value=a.version, KeyPath="yes")
         if parent not in removable:
             ET.SubElement(component, "{" + NS + "}RemoveFolder", Id=key + "Folder", Directory=directories[parent], On="uninstall")

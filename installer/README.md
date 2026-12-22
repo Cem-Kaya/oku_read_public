@@ -44,7 +44,11 @@ including a redirected desktop. Both shortcuts launch the idle controls without
 startup or diagnostic flags. Uninstall removes these shortcuts; it does not
 remove the desktop folder or other desktop files.
 
-Plans belong to their GPU, runtime, driver, model, precision and profile recipe.
+Plans belong to their GPU, runtime, model, precision and profile recipe.
+An update copies intact plans of a current version into the new generation, so
+the next read prepares only what is missing. Repair prepares them all again.
+[Decision 0030](../docs/decisions/0030-prepared-model-versions.md) says when to
+raise a plan version.
 No developer-machine plan is bundled. The Windows x64 installer targets RTX
 desktop, laptop and workstation GPUs. Each native CUDA target (SM75, SM86,
 SM89 and SM120) needs its own TensorRT 11.4 builder DLL in `runtime` for
@@ -52,8 +56,12 @@ offline first-read preparation. Loading the PTX resource alone can succeed
 even when builder creation fails. A missing native file now leads to the
 repair instruction. SM75 uses FP32. Driver and free-memory checks still apply.
 
-Keep the release preset, `packaged_gpu`, builder cabinets and MSI validation
-in sync. Run `tools/setup_local.py` to generate the expanded
+The `msvc-cuda-release` preset in `CMakePresets.json` is the only list of
+shipping CUDA targets. CMake defaults, `packaged_gpu`, `tools/setup_local.py`
+and `build_msi.py` read it. The packager reads cabinet IDs from `Package.wxs`.
+The `shipping_cuda_targets` test (`tools/cuda_targets.py --check`) checks
+both those cabinets and the independent MSI audit against the preset.
+Run `tools/setup_local.py` to generate the expanded
 `local-assets-v3.json` when using the pinned SDK archive. The older inventory
 only covered SM89 and PTX. Verify each new package with `verify_msi.ps1`.
 Test first-read preparation with an empty plan cache and no SDK on PATH,
@@ -83,9 +91,11 @@ files. Major-upgrade removal must not delete the replacement's models.
 
 The runtime uses `%LOCALAPPDATA%\OkuRead\assets\active.txt`, not developer
 drive letters. The UI stores the refresh interval, appearance, GPU and RAM
-retention, Extra models, Cover original letters and customized global shortcuts
-in `settings.txt`. Capture, text and image persistence
-remain off; network code is confined to the installer custom-action DLL.
+retention, Extra models, Cover original letters, Auto-hide and customized
+global shortcuts in `settings.txt`. The app saves no screenshots or recognized
+text. Report an issue can open a GitHub draft in the default browser after
+confirmation and optionally copy a comparison image to the clipboard.
+Networking code remains confined to the installer custom-action DLL.
 
 Start with Windows is off by default and uses a separate per-user Run value,
 not `settings.txt`. Its `--startup` launch opens only the tray, with models on

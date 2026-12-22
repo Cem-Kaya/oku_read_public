@@ -271,7 +271,7 @@ void Application::exclusions(bool publication_commit)
     if (!shown)
         return;
     RECT controls{};
-    if (!controls_minimized)
+    if (!strip_absent())
         GetWindowRect(root, &controls);
     for (const auto &line : shown->surfaces)
         if (line)
@@ -512,7 +512,7 @@ void Application::publish_reused_planes(okuread::RequestToken token)
             auto &fresh = *view->group_surfaces[i];
             auto &old = *retained_view->group_surfaces[reused.planes[i]];
             RECT controls{};
-            if (!controls_minimized)
+            if (!strip_absent())
                 GetWindowRect(root, &controls);
             std::unique_ptr<std::remove_pointer_t<HRGN>, RegionDelete> transition(CreateRectRgn(0, 0, 0, 0));
             demand(transition && CombineRgn(transition.get(), old.words, fresh.words, RGN_OR) != ERROR, "Retained drawing clip union failed.");

@@ -16,7 +16,8 @@ struct Rect {
 enum class Rotation { identity, clockwise90, clockwise180, clockwise270 };
 struct AxisTile { int origin{}, padded{}, valid{}; };
 struct Tile { Rect scaled; Rect valid; unsigned scale{1}; };
-[[nodiscard]] std::vector<AxisTile> tile_axis(int length);
+// Uniform tiles of at most 960 pixels, or at least `least` of them.
+[[nodiscard]] std::vector<AxisTile> tile_axis(int length, int least = 1);
 [[nodiscard]] std::vector<Tile> tile_screen(Size size, unsigned scale = 1);
 [[nodiscard]] Point source_point(Point upright, Size source, Rotation rotation);
 [[nodiscard]] Size upright_size(Size source, Rotation rotation) noexcept;

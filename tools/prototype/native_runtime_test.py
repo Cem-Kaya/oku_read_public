@@ -341,6 +341,122 @@ def _case_hotkey_toggle(h: Harness):
         h.inspect(blob=h.oracle)
         doc = h.document()
         h.inspect('--document-pid', str(doc[1]), blob=h.oracle)
+    _auto_hide_checks(h)
+
+
+def _auto_hide_checks(h: Harness):
+    """Decision 0027: the strip hides while idle by default; off keeps it shown.
+    The private desktop has no keyboard or pointer, so use is stated with test
+    properties, and the idle time is shortened (without it the strip never
+    hides here, which keeps every other generated UI check unchanged)."""
+    u = h.user
+    limit = 0.4
+    read, controls, hold, toggle, show_text, pause = 2101, 2102, 2104, 2111, 2114, 2115
+    def command(action):
+        u.SendMessageW(h.root, 0x8000 + 150, action, 0)
+    def visible():
+        return bool(u.IsWindowVisible(h.root))
+    def hidden_by_idle():
+        return not visible() and h.prop(h.root, 'OkuRead.App.ControlsAutoHidden')
+    def shown_again():
+        return visible() and not h.prop(h.root, 'OkuRead.App.ControlsAutoHidden')
+    def stays_visible():
+        hides = h.prop(h.root, 'OkuRead.App.AutoHides')
+        time.sleep(limit * 3)
+        assert shown_again() and h.prop(h.root, 'OkuRead.App.AutoHides') == hides
+    def read_now():
+        starts = h.prop(h.root, 'OkuRead.App.ReadStarts')
+        command(read)
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.ReadStarts') > starts)
+        h.ready()
+    def settings_choice(on):
+        u.SendMessageW(h.root, 0x0111, 1007, 0)
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.SettingsOpen'))
+        popup = h.wait(lambda: (h.windows(h.app.pid, 'OkuReadSettings-v1') or [[None]])[0][0])
+        stays_visible()  # Settings open is use.
+        item = u.GetDlgItem(popup, 1150)
+        assert u.SendMessageW(item, 0x00f0, 0, 0) == (0 if on else 1)
+        u.SendMessageW(item, 0x00f1, 1 if on else 0, 0)
+        u.SendMessageW(popup, 0x0111, 1150, item)
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.AutoHide') == (1 if on else 0))
+        u.PostMessageW(popup, 0x0111, 1105, 0)
+        h.wait(lambda: not h.prop(h.root, 'OkuRead.App.SettingsOpen'))
+
+    assert h.prop(h.root, 'OkuRead.App.AutoHide') == 1 and h.prop(h.root, 'OkuRead.App.CoverLetters') == 1
+    assert visible() and not h.prop(h.root, 'OkuRead.App.AutoHides')
+    u.SetPropW(h.root, 'OkuRead.Test.AutoHideMs', int(limit * 1000))
+    # A manual read shows the strip. Once the text is drawn and nothing uses
+    # the strip it hides, saying once how to bring it back.
+    spoken = h.prop(h.root, 'OkuRead.App.StatusSpoken')
+    read_now()
+    h.wait(hidden_by_idle, timeout=4)
+    assert h.prop(h.root, 'OkuRead.App.AutoHides') == 1
+    line = h.status_text()
+    assert line.startswith('Controls hidden \u00b7 ') and line.endswith(' shows them')
+    assert h.prop(h.root, 'OkuRead.App.StatusSpoken') > spoken
+    # Overlay text, reading targets and Read document stay available.
+    assert h.prop(h.root, 'OkuReadLines.Generation') and h.prop(h.root, 'OkuReadLines.Count')
+    assert any(u.IsWindowVisible(x[0]) for x in h.windows(h.app.pid, 'OkuReadSourceReadingBlock-v1'))
+    h.document(invoke=False)
+    assert hidden_by_idle()
+    # Show controls brings it back with the keyboard and the current status,
+    # and it stays while the keyboard or the pointer is in it.
+    for use in ('OkuRead.Test.KeyboardInside', 'OkuRead.Test.PointerInside'):
+        command(controls)
+        h.wait(shown_again)
+        assert not h.status_text().startswith('Controls hidden')
+        u.SetPropW(h.root, use, 1)
+        stays_visible()
+        spoken = h.prop(h.root, 'OkuRead.App.StatusSpoken')
+        u.SetPropW(h.root, use, None)
+        h.wait(hidden_by_idle, timeout=4)
+        # Said once per run: later hides are silent.
+        assert h.prop(h.root, 'OkuRead.App.StatusSpoken') == spoken
+        assert not h.status_text().startswith('Controls hidden')
+    # A Refresh shortcut shows the strip during the read; it hides again after.
+    hides = h.prop(h.root, 'OkuRead.App.AutoHides')
+    read_now()
+    h.wait(lambda: hidden_by_idle() and h.prop(h.root, 'OkuRead.App.AutoHides') > hides, timeout=4)
+    # Off: the strip stays visible while the overlay is open, after reads and
+    # shortcuts too.
+    command(controls)
+    h.wait(shown_again)
+    settings_choice(False)
+    stays_visible()
+    read_now()
+    stays_visible()
+    for action in (hold, hold, show_text, show_text):
+        command(action)
+    stays_visible()
+    command(pause)
+    h.wait(lambda: h.prop(h.root, 'OkuRead.App.Paused'))
+    stays_visible()
+    command(pause)
+    h.wait(lambda: not h.prop(h.root, 'OkuRead.App.Paused') and h.prop(h.root, 'OkuReadLines.Generation'))
+    stays_visible()
+    # Explicit Close and Minimize keep their rules.
+    command(toggle)
+    h.wait(lambda: not visible() and not h.prop(h.root, 'OkuReadLines.Generation'), timeout=4)
+    time.sleep(limit * 3)
+    assert not visible()
+    starts = h.prop(h.root, 'OkuRead.App.ReadStarts')
+    command(toggle)
+    h.wait(lambda: h.prop(h.root, 'OkuRead.App.ReadStarts') > starts)
+    h.ready()
+    stays_visible()
+    u.SendMessageW(h.root, 0x0111, 1014, 0)
+    h.wait(lambda: not visible() and h.prop(h.root, 'OkuRead.App.ControlsMinimized'))
+    assert not h.prop(h.root, 'OkuRead.App.ControlsAutoHidden')
+    read_now()
+    assert not visible() and h.prop(h.root, 'OkuRead.App.ControlsMinimized')
+    command(controls)
+    h.wait(shown_again)
+    # On again: it hides once more.
+    settings_choice(True)
+    h.wait(hidden_by_idle, timeout=4)
+    ipc.event('native_auto_hide', passed=True, default_on=True, idle_hides=True, show_controls_restores=True,
+              keyboard_and_pointer_keep=True, settings_keeps=True, off_keeps_visible=True, explicit_close_kept=True,
+              minimize_kept=True, simulated_use=True, private_desktop=True, capture_used=False)
 
 
 def _case_pause_ready(h: Harness):
@@ -520,6 +636,17 @@ def _case_auto_retained(h: Harness):
         assert not targets_now()
         u.SendMessageW(h.root, 0x0312, 4, 0)
         h.wait(lambda: pump() and not h.prop(h.root, 'OkuRead.App.Paused'))
+        assert targets_now()
+        # The idle strip stays hidden across a successful automatic read.
+        u.SetPropW(h.root, 'OkuRead.Test.AutoHideMs', 400)
+        u.SendMessageW(h.root, 0x8000 + 150, 2102, 0)
+        h.wait(lambda: pump() and h.prop(h.root, 'OkuRead.App.ControlsAutoHidden'))
+        generation = h.prop(h.root, 'OkuReadLines.Generation')
+        auto(True)
+        h.wait(lambda: pump() and h.prop(h.root, 'OkuReadLines.Generation') > generation)
+        auto(False)
+        settled()
+        assert not u.IsWindowVisible(h.root) and h.prop(h.root, 'OkuRead.App.ControlsAutoHidden')
         assert targets_now()
         h.close_overlay()
         pump()
@@ -760,16 +887,27 @@ def _case_settings_persist(h: Harness):
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1101), 0x0147, 0, 0) == 6
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1103), 0x0147, 0, 0) == 2
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1110), 0x00f0, 0, 0) == 1
+    # Decision 0027: Cover original letters and Auto-hide controls start on.
+    assert u.SendMessageW(u.GetDlgItem(hwnd, 1115), 0x00f0, 0, 0) == 1
+    assert u.SendMessageW(u.GetDlgItem(hwnd, 1150), 0x00f0, 0, 0) == 1
+    assert h.prop(h.root, 'OkuRead.App.CoverLetters') == 1 and h.prop(h.root, 'OkuRead.App.AutoHide') == 1
     pick(hwnd, 1101, 7)
     h.wait(lambda: h.settings_file.exists() and b'interval_ms=5000' in h.settings_file.read_bytes())
     text = import_text()
     assert len(text) < 256 and not set(text) - set('abcdefghijklmnopqrstuvwxyz-_=0123456789\n')
-    assert sorted(line.split('=')[0] for line in text.splitlines()[1:]) == ['appearance', 'extra_models', 'gpu_ms', 'interval_ms', 'memory_ms']
-    assert 'extra_models=1' in text.splitlines()
+    assert sorted(line.split('=')[0] for line in text.splitlines()[1:]) == ['appearance', 'auto_hide', 'cover_letters', 'extra_models', 'gpu_ms', 'interval_ms', 'memory_ms']
+    assert {'extra_models=1', 'cover_letters=1', 'auto_hide=1'} <= set(text.splitlines())
     item = u.GetDlgItem(hwnd, 1110)
     u.SendMessageW(item, 0x00f1, 0, 0)
     u.SendMessageW(hwnd, 0x0111, 1110, item)
     h.wait(lambda: b'extra_models=0' in h.settings_file.read_bytes())
+    # Explicit off choices are written and must survive a restart.
+    for control in (1115, 1150):
+        item = u.GetDlgItem(hwnd, control)
+        u.SendMessageW(item, 0x00f1, 0, 0)
+        u.SendMessageW(hwnd, 0x0111, control, item)
+    h.wait(lambda: b'cover_letters=0\n' in h.settings_file.read_bytes() and b'auto_hide=0\n' in h.settings_file.read_bytes())
+    assert h.prop(h.root, 'OkuRead.App.CoverLetters') == 0 and h.prop(h.root, 'OkuRead.App.AutoHide') == 0
     u.PostMessageW(h.root, 0x0111, 1008, 0)
     h.app.wait(timeout=9)
     assert h.app.returncode == 0
@@ -779,6 +917,14 @@ def _case_settings_persist(h: Harness):
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1101), 0x0147, 0, 0) == 7
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1110), 0x00f0, 0, 0) == 0
     assert 'extra_models=0' in import_text().splitlines()
+    assert u.SendMessageW(u.GetDlgItem(hwnd, 1115), 0x00f0, 0, 0) == 0
+    assert u.SendMessageW(u.GetDlgItem(hwnd, 1150), 0x00f0, 0, 0) == 0
+    assert h.prop(h.root, 'OkuRead.App.CoverLetters') == 0 and h.prop(h.root, 'OkuRead.App.AutoHide') == 0
+    assert {'cover_letters=0', 'auto_hide=0'} <= set(import_text().splitlines())
+    # Role, name, help, keyboard path and announcements of the new checkbox. It
+    # toggles twice (Space, Enter), so the saved off choice is kept.
+    h.inspect('--settings-option', '1150')
+    h.wait(lambda: h.prop(h.root, 'OkuRead.App.AutoHide') == 0 and b'auto_hide=0\n' in h.settings_file.read_bytes())
     u.PostMessageW(hwnd, 0x0111, 1105, 0)
     h.wait(lambda: not h.prop(h.root, 'OkuRead.App.SettingsOpen'))
     h.inspect('--toolbar', '0', '1', '1')
@@ -1071,6 +1217,24 @@ def _case_reflow_or_theme(h: Harness):
     h.inspect(blob=h.oracle)
     h.inspect('--geometry', *work)
     h.ui_menu_image(60000 + variant)
+    # Check the full consent dialog in high contrast and at large text sizes.
+    # Only dispatch messages to this fixture's own controls. Never approve export.
+    assert u.PostMessageW(h.root, 0x0111, 1015, 0)
+    dialog = h.wait(lambda: [x[0] for x in h.windows(h.app.pid, '#32770') if u.IsWindowVisible(x[0])])[0]
+    cancel = u.GetDlgItem(dialog, 2)
+    h.wait(lambda: h.focused() == cancel)
+    frame = w.RECT()
+    assert u.GetWindowRect(dialog, c.byref(frame))
+    bottom = frame.top
+    for control in (1303, 1304, 1301, 1302, 2):
+        item = u.GetDlgItem(dialog, control)
+        bounds = w.RECT()
+        assert u.IsWindowVisible(item) and u.GetWindowRect(item, c.byref(bounds))
+        assert frame.left <= bounds.left < bounds.right <= frame.right
+        assert bottom <= bounds.top < bounds.bottom <= frame.bottom
+        bottom = bounds.bottom
+    assert u.PostMessageW(cancel, 0x0100, 0x1b, 0)
+    h.wait(lambda: not u.IsWindow(dialog) and h.prop(h.root, 'OkuRead.App.ReportChoice') == 3)
     h.inspect('--invoke', '1007')
     h.wait(lambda: h.prop(h.root, 'OkuRead.App.SettingsOpen'))
     collapsed = 10000 + variant
@@ -1146,6 +1310,77 @@ def _case_reflow_or_theme(h: Harness):
     ipc.event('native_toolbar_view', passed=True, case=h.case, private_desktop=True, capture_used=False)
 
 
+def _case_report_issue(h: Harness):
+    """Report an issue on the private desktop: the question only. The private
+    app never captures, copies or opens a browser (decision 0027)."""
+    u = h.user
+    h.read()
+    h.ready()
+    starts = h.prop(h.root, 'OkuRead.App.ReadStarts')
+    strip_policy = w.DWORD()
+    assert u.GetWindowDisplayAffinity(h.root, c.byref(strip_policy))
+
+    def question():
+        asked = h.prop(h.root, 'OkuRead.App.ReportAsked')
+        assert u.PostMessageW(h.root, 0x0111, 1015, 0)
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.ReportAsked') > asked)
+        dialog = h.wait(lambda: [x[0] for x in h.windows(h.app.pid, '#32770') if u.IsWindowVisible(x[0])])[0]
+        policy = w.DWORD()
+        assert u.GetWindowDisplayAffinity(dialog, c.byref(policy)) and policy.value == 0x11
+        cancel = u.GetDlgItem(dialog, 2)
+        h.wait(lambda: h.focused() == cancel)
+        assert h.prop(h.root, 'OkuRead.App.ReportOpen')
+        assert h.text_of(u.GetDlgItem(dialog, 1301)) == 'Open GitHub with &screenshots copied'
+        assert h.text_of(u.GetDlgItem(dialog, 1302)) == 'Open &without screenshots'
+        assert h.text_of(cancel) == 'Cancel'
+        assert not u.IsWindowEnabled(h.root)
+        return dialog, cancel
+
+    def answered(dialog, choice):
+        h.wait(lambda: not u.IsWindow(dialog) and not h.prop(h.root, 'OkuRead.App.ReportOpen'))
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.ReportChoice') == choice)
+        assert u.IsWindowEnabled(h.root)
+
+    # Escape cancels, and no read starts while the question is open.
+    dialog, cancel = question()
+    u.PostMessageW(h.root, 0x0111, 1005, 0)
+    time.sleep(.2)
+    assert h.prop(h.root, 'OkuRead.App.ReadStarts') == starts and u.IsWindow(dialog)
+    assert u.PostMessageW(cancel, 0x0100, 0x1b, 0)
+    answered(dialog, 3)
+    assert 'cancelled' in h.status_text()
+    # Enter chooses the default, Cancel.
+    dialog, cancel = question()
+    assert u.PostMessageW(cancel, 0x0100, 0x0d, 0)
+    answered(dialog, 3)
+    # Without screenshots: refused in a test run, nothing opened.
+    dialog, _ = question()
+    assert u.PostMessageW(dialog, 0x0111, 1302, 0)
+    answered(dialog, 2)
+    assert 'test run' in h.status_text()
+    # With screenshots: exclusion is verified and restored, never captured.
+    dialog, _ = question()
+    assert u.PostMessageW(dialog, 0x0111, 1301, 0)
+    answered(dialog, 1)
+    assert h.prop(h.root, 'OkuRead.App.ReportExcluded') == 1 and not h.prop(h.root, 'OkuRead.App.ReportCaptures')
+    assert 'test run' in h.status_text()
+    restored = w.DWORD()
+    assert u.GetWindowDisplayAffinity(h.root, c.byref(restored)) and restored.value == strip_policy.value
+    assert h.prop(h.root, 'OkuRead.App.ReadStarts') == starts
+    # Changing desktops revokes an unanswered prompt, even in the modal loop.
+    dialog, _ = question()
+    u.SendMessageW(h.root, 0x8000 + 167, 0, 0)
+    h.wait(lambda: not u.IsWindow(dialog) and not h.prop(h.root, 'OkuRead.App.ReportOpen'))
+    assert not h.prop(h.root, 'OkuRead.App.ReportCaptures') and not u.IsWindowVisible(h.root)
+    u.SendMessageW(h.root, 0x8000 + 167, 1, 0)
+    h.wait(lambda: u.IsWindowVisible(h.root))
+    # Reads work again once the question is gone.
+    h.read()
+    h.ready()
+    ipc.event('native_report_issue', passed=True, case=h.case, private_desktop=True, capture_used=False,
+              clipboard_used=False, browser_opened=False)
+
+
 CASES = {
     'snapshot': _case_snapshot,
     'document': _case_document,
@@ -1163,6 +1398,7 @@ CASES = {
     'virtual_desktop_manual': _case_virtual_desktop_manual,
     'theme_contrast': _case_reflow_or_theme,
     'reflow_225': _case_reflow_or_theme,
+    'report_issue': _case_report_issue,
 }
 
 

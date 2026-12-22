@@ -8,14 +8,14 @@
 #include "compact_retries.hpp"
 #include "reading_geometry.hpp"
 #include "clock_request.hpp"
-#include "proposal_bound.hpp"
-#include "recognition_words.hpp"
+#include "analysis_options.hpp"
 #include "line_appearance.hpp"
 #include "peripheral_ink.hpp"
 #include <okuread/prototype/text_style.hpp>
+#include <okuread/prototype/snapshot_limits.hpp>
 #include "verified_cache.hpp"
 #include "verified_proposals.hpp"
-#include "detection_merge.hpp"
+#include "candidate_merge.hpp"
 #include "isolated_desktop.hpp"
 #include <okuread/ocr/install_paths.hpp>
 #include "paper_cover.hpp"
@@ -38,8 +38,6 @@
 namespace okuread::prototype {
 
 FILE* diagnostic_output();
-constexpr size_t maximum_candidates = 16384;
-constexpr size_t maximum_words = 32768;
 constexpr size_t maximum_text_bytes = 2 * 1024 * 1024;
 constexpr size_t maximum_ink_masks = 4096;
 constexpr size_t ink_mask_state_bytes = 4ULL * 1024 * 1024;
@@ -51,78 +49,6 @@ constexpr float blank_veto_threshold = 0.35F;
 inline constexpr std::array<float, 8> probability_thresholds{
     .00001F, .0001F, .0005F, .005F, .05F, .1F, .2F, .3F
 };
-
-struct PackPolicy {
-    int gap{-1}, row_crops{}, row_columns{640}, dense_crops{dense_run_minimum};
-    bool medium{}, small_runs{}, compact_labels{};
-};
-struct RoutePolicy {
-    bool enabled{};
-    ScaleRouteRule rule;
-};
-PackPolicy recognizer_pack_policy();
-RoutePolicy detector_route_policy();
-unsigned retry_batch_policy();
-
-struct AnalyzeOptions {
-    bool diagnostic_trace{};
-    bool profile_oriented_ink{};
-    bool seam_windows_enabled{true};
-    bool pack_seam_windows{true};
-    bool blank_veto{true};
-    bool audit_blanks{};
-    bool probability_evidence{};
-    bool fast_detector_post{true};
-    bool rec_unpadded{};
-    unsigned retry_batch{8};
-    PackPolicy pack;
-    RoutePolicy route;
-    static AnalyzeOptions from_env();
-};
-
-struct Box { float left{}, top{}, right{}, bottom{}; };
-Box bounds(const float* points);
-float area(Box a);
-float intersection(Box a, Box b);
-float width(const gpu::Quad& q);
-float height(const gpu::Quad& q);
-
-struct Candidate {
-    gpu::Quad quad;
-    bool edge{}, recognition_retry{}, fragment_retry{}, reframed{}, clipped{};
-    unsigned char cut{};
-    DetectionTileEnds tile_ends;
-    unsigned seam_group{};
-    bool seam_window{};
-};
-
-class Index {
-public:
-    std::vector<size_t> nearby(Box box) const;
-    void add(Box box, size_t index);
-private:
-    template<class Callback> static void visit(Box box, Callback callback) {
-        constexpr float cell = 128;
-        const int x0 = static_cast<int>(std::floor(box.left / cell));
-        const int x1 = static_cast<int>(std::floor(box.right / cell));
-        const int y0 = static_cast<int>(std::floor(box.top / cell));
-        const int y1 = static_cast<int>(std::floor(box.bottom / cell));
-        if(x1 < x0 || y1 < y0 || static_cast<std::int64_t>(x1 - x0 + 1) * (y1 - y0 + 1) > 16384)
-            throw std::length_error("Text geometry exceeds its spatial bound.");
-        for(int y = y0; y <= y1; ++y)
-            for(int x = x0; x <= x1; ++x)
-                callback((static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) | static_cast<std::uint32_t>(y));
-    }
-    std::unordered_map<std::uint64_t, std::vector<size_t>> buckets_;
-};
-
-gpu::Quad union_frame(const gpu::Quad& a, const gpu::Quad& b);
-void collect(std::vector<Candidate>& output, Index& index, Candidate candidate, bool join_seam_pieces = false);
-void drop_seam_slivers(std::vector<Candidate>& candidates);
-bool split_stylized_line(const Candidate& a, const Candidate& b);
-std::vector<gpu::Quad> windows(const gpu::Quad& q);
-bool overlaps_privacy(const Word& word, std::span<const gpu::Region> masks);
-void collect_word(std::vector<Word>& output, Index& index, Word word, bool reading_fallback = false);
 
 struct DeviceClocks {
     std::mutex mutex;
@@ -390,7 +316,7 @@ struct Pipeline::Impl {
         std::chrono::steady_clock::time_point started;
         std::chrono::steady_clock::time_point phase;
         const verified::Bytes& authority;
-        AnalyzeOptions opts;
+        const AnalyzeOptions opts;
         GpuTiming gpu_timing;
         GpuTiming ink_timing;
         OcrResult result;
@@ -398,7 +324,8 @@ struct Pipeline::Impl {
         // Detection -> recognition -> appearance handoff state.
         std::vector<Candidate> candidates, flat_fallbacks;
         Index fallback_index;
-        std::vector<Box> unsupported, cut_unsupported, retry_sources;
+        std::vector<std::array<float, 8>> unsupported, cut_unsupported;
+        std::vector<Box> retry_sources;
         std::vector<std::vector<gpu::Quad>> seam_choices;
         bool ahead{};
 
@@ -419,7 +346,13 @@ struct Pipeline::Impl {
         }
     };
 
+    void adopt_spare_contexts() noexcept {
+        for(auto* model:{&detector,proposal.get(),&recognizer,small_recognizer.get()})
+            if(model)model->adopt_requested_contexts();
+    }
+
     static void run_detection_stage(AnalyzeContext& ctx, bool regional_reuse);
+    template<class Publish> struct RecognitionBatch;
     static void run_recognition_stage(AnalyzeContext& ctx, bool regional_reuse);
     static void run_appearance_stage(AnalyzeContext& ctx);
 };

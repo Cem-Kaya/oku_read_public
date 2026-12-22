@@ -6,8 +6,12 @@ import json
 import os
 import pathlib
 import struct
+import sys
 import uuid
 import zipfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # Also under python -I.
+from cuda_targets import builder_dll, builder_targets, release_architectures  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 DATA = pathlib.Path(os.environ.get("OKUREAD_WORK_DIR") or (ROOT / ".work"))
@@ -42,12 +46,7 @@ def main() -> None:
     if digest(archive) != pins["tensorrt"]["sha256"]:
         raise RuntimeError("Pinned TensorRT archive digest mismatch.")
     sdk = args.tensorrt_root
-    presets = json.loads((ROOT / "CMakePresets.json").read_text())["configurePresets"]
-    release = next(p for p in presets if p["name"] == "msvc-cuda-release")
-    targets = release["cacheVariables"]["CMAKE_CUDA_ARCHITECTURES"].split(";")
-    builders = {f"nvinfer_builder_resource_sm{target.removesuffix('-real')}_11.dll"
-                for target in targets if not target.endswith("-virtual")}
-    builders.add("nvinfer_builder_resource_ptx_11.dll")
+    builders = {builder_dll(target) for target in builder_targets(release_architectures())}
     manifest = {"schema": 1, "tensorrt_archive_sha256": pins["tensorrt"]["sha256"], "files": {}}
     with zipfile.ZipFile(archive) as bundle:
         for entry in bundle.infolist():

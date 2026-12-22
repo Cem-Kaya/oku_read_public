@@ -29,19 +29,27 @@ int main(){
     {CaptureExposure e;(void)barrier(e);CompositionPacer p([]{std::this_thread::sleep_for(40ms);return true;});
      check(p.settle(0ms));e.note();p.request();check(p.settle(2000ms));check(p.flushes()==1);check(!e.composed(e.current()));check(barrier(e));check(!barrier(e));}
     // A pending flush is reported, never waited past the bound: the caller fails closed.
-    {CompositionPacer p([]{std::this_thread::sleep_for(300ms);return true;});
-     p.request();std::this_thread::sleep_for(20ms);check(!p.settle(10ms));check(p.settle(3000ms));}
+    {std::atomic<bool> entered{};
+     CompositionPacer p([&]{entered.store(true);std::this_thread::sleep_for(300ms);return true;});
+     p.request();
+     const auto wait_enter=std::chrono::steady_clock::now()+2000ms;
+     while(!entered.load() && std::chrono::steady_clock::now()<wait_enter)std::this_thread::sleep_for(1ms);
+     check(entered.load());check(!p.settle(10ms));check(p.settle(3000ms));}
     {CompositionPacer p([]{return false;});p.request();check(p.settle(2000ms));check(p.flushes()==1);} // a failed flush still settles
     {auto* p=new CompositionPacer([]{std::this_thread::sleep_for(50ms);return true;});p->request();delete p;check(true);} // stops cleanly
     // Shutdown is bounded even when the flush does not return in time; the
     // abandoned thread owns its state and finishes later without touching freed memory.
-    {std::atomic<bool> release{},finished{};
-     auto* p=new CompositionPacer([&]{while(!release.load())std::this_thread::sleep_for(1ms);finished.store(true);return true;},50ms);
-     p->request();std::this_thread::sleep_for(20ms);check(!p->settle(10ms));
+    {std::atomic<bool> entered{},release{},finished{};
+     auto* p=new CompositionPacer([&]{entered.store(true);while(!release.load())std::this_thread::sleep_for(1ms);finished.store(true);return true;},50ms);
+     p->request();
+     const auto wait_enter=std::chrono::steady_clock::now()+2000ms;
+     while(!entered.load() && std::chrono::steady_clock::now()<wait_enter)std::this_thread::sleep_for(1ms);
+     check(entered.load());check(!p->settle(10ms));
      const auto start=std::chrono::steady_clock::now();delete p;
      check(std::chrono::steady_clock::now()-start<1500ms);
      check(!finished.load());release.store(true);
-     for(int i=0;i<2000 && !finished.load();++i)std::this_thread::sleep_for(1ms);
+     const auto wait_finish=std::chrono::steady_clock::now()+2000ms;
+     while(!finished.load() && std::chrono::steady_clock::now()<wait_finish)std::this_thread::sleep_for(1ms);
      check(finished.load());std::this_thread::sleep_for(20ms);}
     std::printf("{\"event\":\"native_capture_exposure\",\"checks\":%u,\"failures\":%u}\n",checks,failures);
     return failures?1:0;

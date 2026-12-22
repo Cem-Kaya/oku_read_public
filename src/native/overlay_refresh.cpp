@@ -180,7 +180,7 @@ bool Application::automatic_start_allowed() const noexcept
 {
     return auto_refresh.enabled() && !auto_refresh.paused() && !flyout.opened() &&
            !workflow.paused() && !busy && !workflow.active_request() && !publishing &&
-           !clearing_view && !closing_overlay && !closing && !channel_failed;
+           !clearing_view && !closing_overlay && !closing && !channel_failed && !reporting;
 }
 
 void Application::auto_tick()
@@ -343,14 +343,6 @@ void Application::finish_refresh(bool failed, bool defer_latency)
         finish_latency();
 }
 
-void Application::toggle_overlay()
-{
-    if (workflow.overlay_open())
-        close_overlay();
-    else
-        refresh_request();
-}
-
 void Application::refresh_request()
 {
     if (desktop_changing)
@@ -360,6 +352,14 @@ void Application::refresh_request()
     }
     if (!refreshable || publishing || clearing_view || closing_overlay || closing || channel_failed)
         return;
+    // Report an issue's question or capture is open: no read starts under it,
+    // so its pictures and the exclusion it holds stay as the person agreed.
+    if (reporting)
+    {
+        if (!auto_request)
+            announce(L"Report an issue is open \u00b7 Close it to read");
+        return;
+    }
     if (workflow.paused() && workflow.snapshot())
     {
         resuming_for_read = true;
@@ -379,8 +379,12 @@ void Application::refresh_request()
         pause_control();
         apply_retention();
     }
-    if (effect.show_controls && !controls_minimized && (!auto_request || !IsWindowVisible(root)))
+    // An automatic read never brings back a strip that Auto-hide put away.
+    if (effect.show_controls && !controls_minimized && (!auto_request || (!IsWindowVisible(root) && !controls_auto_hidden)))
+    {
         ShowWindow(root, SW_SHOWNOACTIVATE);
+        strip_shown(); // Also when it was already shown, e.g. opened from the tray before this read.
+    }
     if (effect.cancel)
     {
         end_preparation();
@@ -394,6 +398,7 @@ void Application::refresh_request()
 
 void Application::begin_refresh(okuread::RequestToken token)
 {
+    last_read_request = token.request;
     end_preparation();
     for (const auto *key : {L"OkuRead.App.PreparationComponent", L"OkuRead.App.PreparationComponents", L"OkuRead.App.PreparationPhase"})
         SetPropW(root, key, nullptr);

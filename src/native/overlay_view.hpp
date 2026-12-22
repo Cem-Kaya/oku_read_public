@@ -5,6 +5,7 @@
 //   - overlay_refresh.cpp      (refresh lifecycle, session authority, pause, auto-refresh)
 //   - overlay_presentation.cpp (build_surfaces, reuse/restore/publish, exclusions, palette)
 //   - overlay_toolbar.cpp      (status, hints, preparation, theme, settings flyout, DPI layout)
+//   - overlay_report.cpp       (Report an issue: question, capture preconditions, browser)
 #include "source_lines.hpp"
 #include "overlay_surface.hpp"
 #include "native_blocks.hpp"
@@ -13,6 +14,7 @@
 #include "drawing_blocks.hpp"
 #include "control_placement.hpp"
 #include "auto_refresh.hpp"
+#include "control_auto_hide.hpp"
 #include "capture_exposure.hpp"
 #include "settings_flyout.hpp"
 #include "preparation_window.hpp"
@@ -57,7 +59,7 @@ using native::text_id;
 inline constexpr wchar_t control_class[] = L"OkuReadSourceLinesControl-v1";
 inline constexpr unsigned close_id = 1002, targets_id = 1003, status_id = 1004, refresh_id = 1005;
 inline constexpr unsigned document_id = 1006, more_id = 1007, quit_id = quit_control_id, auto_refresh_id = 1009,
-                          show_text_id = 1010, pause_id = 1013, minimize_id = 1014;
+                          show_text_id = 1010, pause_id = 1013, minimize_id = 1014, report_id = 1015;
 
 struct CoverageNumbers
 {
@@ -92,6 +94,10 @@ struct Application
         std::function<void()> status_changed;
         std::function<void(bool reading)> resumed;
         std::function<void()> capture_changed;
+        // Report an issue (overlay_report.cpp). The barrier composes every
+        // exposure before the report's capture, like a read's; the document
+        // hook says whether Read document is shown without capture exclusion.
+        std::function<bool()> report_barrier, report_document_capturable;
     } hooks;
 
     struct Presentation
@@ -129,7 +135,13 @@ struct Application
     std::unique_ptr<Presentation> view;
     Presentation *retained_view{};
     HWND root{}, close{}, targets{}, status{}, refresh{};
-    HWND more_button{}, minimize_button{}, quit_button{};
+    HWND more_button{}, minimize_button{}, quit_button{}, report_button{};
+    // Report an issue: its question or capture is in progress (no reentry,
+    // no read starts). Only the real runtime may capture, copy or open a
+    // browser; the private desktop and fixtures never do (decision 0027).
+    bool reporting{}, report_allowed{};
+    HWND report_dialog{};
+    std::uint64_t last_read_request{};
     HWND hints{};
     std::wstring hint_text;
     HFONT font{}, brand_font{}, glyph_font{};
@@ -143,6 +155,9 @@ struct Application
     bool resuming_for_read{};
     bool deferred_refresh{}, planes_pending{};
     bool desktop_changing{}, desktop_controls_visible{}, desktop_manual_refresh{}, controls_minimized{};
+    // Auto-hide (decision 0027): hidden by idle, not by the person; said once per run.
+    bool controls_auto_hidden{}, auto_hide_said{}, private_desktop{};
+    AutoRefreshPolicy::Time strip_active_since{};
     bool screenshots{true};
     bool screenshot_testing{true};
     HWND auto_button{}, show_button{}, pause_button{}, brand_label{}, testing_label{};
@@ -254,7 +269,6 @@ struct Application
     void stop_refresh_timers() noexcept;
     void fail_refresh(okuread::RequestToken token, okuread::prototype::WorkflowFailure cause, bool cancel = false);
     void finish_refresh(bool failed, bool defer_latency = false);
-    void toggle_overlay();
     void refresh_request();
     void begin_refresh(okuread::RequestToken token);
     std::optional<RefreshUpdate> next_update() { return hooks.take ? hooks.take() : std::nullopt; }
@@ -284,12 +298,23 @@ struct Application
     void publish_reused_planes(okuread::RequestToken token);
     void build_surfaces(bool restoring = false, Presentation *previous = nullptr);
 
+    // Report an issue: question, pictures and browser (overlay_report.cpp)
+    void report_issue();
+
     // Window lifecycle, WndProc, message routing, virtual desktop, screenshots (overlay_window.cpp)
     void close_overlay(bool quit = false);
     bool leave_virtual_desktop();
     void enter_virtual_desktop();
     void minimize_controls();
     void show_controls(bool focus = true);
+    // Auto-hide (overlay_window.cpp)
+    [[nodiscard]] bool strip_absent() const noexcept { return controls_minimized || controls_auto_hidden; }
+    [[nodiscard]] okuread::prototype::AutoHideFacts auto_hide_facts() const;
+    [[nodiscard]] std::chrono::milliseconds auto_hide_limit() const;
+    void arm_auto_hide();
+    void auto_hide_tick();
+    void strip_shown();
+    void auto_hide_changed();
     bool share_screenshots(bool enabled);
     void screenshots_allowed(bool allowed);
     static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM wp, LPARAM lp) noexcept;

@@ -2,8 +2,9 @@
 // CPU CTC word decoding, shared by the worker and its window-free tests.
 // Whitespace boundaries normalize to document word spacing; literal letters
 // and punctuation are never removed or split to rescue confidence.
-#include "pipeline.hpp"
-#include "detection_merge.hpp"
+#include "ocr_word.hpp"
+#include "candidate_geometry.hpp"
+#include <okuread/prototype/orientation.hpp>
 #include <algorithm>
 #include <array>
 #include <optional>
@@ -64,7 +65,7 @@ inline bool clipped_fragment_of_word(const Word& fragment,const gpu::Quad& fragm
     if(!clipped || whole_edge || fragment.text.empty() || fragment.text.size()>2 ||
        whole.text.size()<=fragment.text.size() || whole.text.find(fragment.text)==std::string::npos ||
        fragment.needs_verification || whole.needs_verification || !fragment.geometry_valid || !whole.geometry_valid ||
-       fragment.from_curve || whole.from_curve || fragment.confidence<.8F || whole.confidence<fragment.confidence ||
+       fragment.from_curve || whole.from_curve || fragment.confidence<minimum_reading_confidence || whole.confidence<fragment.confidence ||
        !std::isfinite(fragment.confidence) || !std::isfinite(whole.confidence) ||
        fragment_crop.ribbon.valid || fragment_crop.ribbon.unsupported || whole_crop.ribbon.valid || whole_crop.ribbon.unsupported)
         return false;
@@ -108,7 +109,7 @@ inline bool clipped_fragment_of_word(const Word& fragment,const gpu::Quad& fragm
 // A single clipped prefix or suffix is free to grow.
 inline bool seam_window_keeps_reading(std::span<const Word* const> tile,std::span<const Word* const> window) {
     const auto credible=[](const Word& word) {
-        return !word.text.empty() && std::isfinite(word.confidence) && word.confidence>=.8F && !word.needs_verification;
+        return !word.text.empty() && verified_reading(word.confidence,word.needs_verification);
     };
     if(std::none_of(window.begin(),window.end(),[&](const Word* word){return credible(*word);}))
         return std::none_of(tile.begin(),tile.end(),[&](const Word* word){return credible(*word);});
@@ -183,12 +184,6 @@ inline bool joined_seam_duplicate(const Word& joined,const Word& first,const Wor
         std::abs(right.a1-left.length)<=slack && right.a0-left.a1>=2.F;
 }
 
-inline float recognition_width(const gpu::Quad& q) {
-    return q.ribbon.valid ? static_cast<float>(q.ribbon.Width()) : std::hypot(q.xy[2]-q.xy[0],q.xy[3]-q.xy[1]);
-}
-inline float recognition_height(const gpu::Quad& q) {
-    return q.ribbon.valid ? static_cast<float>(q.ribbon.Height()) : std::hypot(q.xy[6]-q.xy[0],q.xy[7]-q.xy[1]);
-}
 inline std::array<float,2> recognition_at(const gpu::Quad& q,double u,double v) {
     if(q.ribbon.valid) { const auto p=q.ribbon.At(u,v);return {static_cast<float>(p.x),static_cast<float>(p.y)}; }
     return {static_cast<float>(q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v),
@@ -225,7 +220,7 @@ struct FlatReading {
     bool ready{};
 
     [[nodiscard]] bool matches(const gpu::Quad& part) const noexcept {
-        return ready && !part.internalEdges && !part.ribbon.valid && !part.ribbon.unsupported &&
+        return ready && gpu::WholeWindow(part) && !part.ribbon.valid && !part.ribbon.unsupported &&
                part.validWidth==source.validWidth &&
                std::equal(std::begin(part.xy),std::end(part.xy),std::begin(source.xy));
     }
@@ -240,12 +235,30 @@ inline std::span<const size_t> medium_tail(const RecognizerCall& call,std::span<
     return order.subspan(call.first);
 }
 
+// Word projection uses the valid CTC prefix. The readout can be narrower
+// than the bound input width for the compact recognizer.
+inline int recognition_steps(int steps,int readout,int valid_width) {
+    return static_cast<int>(std::ceil(steps*std::min(readout,valid_width)/double(readout)));
+}
+
 inline int packed_crop_width(int valid_width) noexcept { return std::clamp(valid_width,1,gpu::pack_width); }
+
+// Evidence for proposing a retry differs from the evidence needed to
+// replace the original. Keep the word-level and mean thresholds distinct.
+namespace trial_policy {
+inline constexpr int minimum_cells=3, maximum_cells=10;
+inline constexpr float stack_witness=.94F, stack_hint_floor=.75F;
+inline constexpr double stack_mean=.965;
+inline constexpr float directional_word=.90F, tracking_word=.93F, spacing_word=.97F;
+inline constexpr double directional_mean=.94, direction_gain=.03, skip_inversion_mean=.97;
+inline constexpr float upright_word=.95F;
+inline constexpr float lone_glyph_aspect=2.2F;
+}
 
 // Reverse the reading direction of the same footprint, retaining the
 // corner winding. Split windows cannot be reversed independently.
 inline std::optional<gpu::Quad> reversed_crop(const gpu::Quad& q) noexcept {
-    if(q.internalEdges || q.ribbon.unsupported ||
+    if(!gpu::WholeWindow(q) || q.ribbon.unsupported ||
        !(recognition_height(q)>=2 && recognition_width(q)>=1.6F*recognition_height(q)))return {};
     auto other=q;
     for(int i=0;i<4;++i)std::swap(other.xy[i],other.xy[i+4]);
@@ -265,16 +278,33 @@ inline std::optional<gpu::Quad> reversed_crop(const gpu::Quad& q) noexcept {
 
 // A near-vertical component's principal axis has no reliable sign.
 inline std::optional<gpu::Quad> opposite_vertical(const gpu::Quad& q) noexcept {
-    if(std::abs(q.xy[3]-q.xy[1])<8*std::abs(q.xy[2]-q.xy[0]))return {};
+    if(!orientation::near_vertical(q.xy))return {};
     return reversed_crop(q);
+}
+
+// A single letter or digit is taller than it is wide, so its box has the same
+// near-vertical axis as a short label turned on its side. Read along that
+// axis, an upright 6 is a confident 9. Read a box of that shape upright first.
+inline std::optional<gpu::Quad> lone_glyph_frame(const gpu::Quad& q) noexcept {
+    if(!gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported ||
+       !(std::abs(q.xy[3]-q.xy[1])>=2*std::abs(q.xy[2]-q.xy[0])) ||
+       !(recognition_width(q)<=trial_policy::lone_glyph_aspect*recognition_height(q)))return {};
+    const auto box=bounds(q.xy);
+    const auto w=box.right-box.left,h=box.bottom-box.top;
+    if(!(w>=2 && h>=2))return {};
+    auto upright=q;
+    const float corners[]{box.left,box.top,box.right,box.top,box.right,box.bottom,box.left,box.bottom};
+    std::copy(std::begin(corners),std::end(corners),upright.xy);
+    upright.validWidth=std::max(1,static_cast<int>(std::ceil(48*w/h)));
+    return upright;
 }
 
 // Upside-down type can produce two confident fragments at opposite
 // ends of a line. A large unexplained gap also warrants another look.
 inline bool try_inverted(const gpu::Quad& q,std::span<const Word> words,bool upright_page) {
-    if(q.internalEdges || q.ribbon.unsupported || q.validWidth<104 ||
-       std::abs(q.xy[3]-q.xy[1])>=8*std::abs(q.xy[2]-q.xy[0]))return false;
-    const bool tilted=std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]);
+    if(!gpu::WholeWindow(q) || q.ribbon.unsupported || q.validWidth<104 ||
+       orientation::near_vertical(q.xy))return false;
+    const bool tilted=orientation::tilted(q.xy);
     if(!tilted && upright_page)return false;
     if(words.empty())return recognition_height(q)>=10;
     double confidence{};
@@ -285,26 +315,37 @@ inline bool try_inverted(const gpu::Quad& q,std::span<const Word> words,bool upr
         confidence+=w.needs_verification?0:w.confidence;
         previous=&w;
     }
-    return confidence<.97*words.size();
+    return confidence<trial_policy::skip_inversion_mean*words.size();
+}
+
+// Verified letters of a reading, and their mean confidence.
+struct ReadingEvidence { size_t letters{};double mean{}; };
+inline ReadingEvidence reading_evidence(std::span<const Word> words) {
+    double total{};size_t letters{};
+    for(const auto& word:words) {
+        if(!verified_reading(word.confidence,word.needs_verification))continue;
+        for(const unsigned char c:word.text)if((c&0xc0)!=0x80) {
+            total+=word.confidence;
+            ++letters;
+        }
+    }
+    return {letters,letters?total/letters:0.0};
 }
 
 inline bool prefer_opposite_vertical(std::span<const Word> first,std::span<const Word> other) {
-    const auto quality=[](std::span<const Word> words) {
-        double total{};size_t letters{};
-        for(const auto& word:words) {
-            if(word.needs_verification || !(word.confidence>=.8F))continue;
-            for(const unsigned char c:word.text)if((c&0xc0)!=0x80) {
-                total+=word.confidence;
-                ++letters;
-            }
-        }
-        return std::pair{letters,letters?total/letters:0.0};
-    };
-    const auto [n,a]=quality(first);
-    const auto [m,b]=quality(other);
+    const auto [n,a]=reading_evidence(first);
+    const auto [m,b]=reading_evidence(other);
     // A short high-confidence fragment must not displace a complete line.
     // Prefer the original on ties, and never combine opposite directions.
-    return m>=2 && b>=.94 && m>=n && (b>a+.03 || (m>n && b>=a));
+    return m>=2 && b>=trial_policy::directional_mean && m>=n && (b>a+trial_policy::direction_gain || (m>n && b>=a));
+}
+
+// Only a label of two or more letters shows that its box is turned. One
+// letter on its side is no evidence against the same letter upright.
+inline bool prefer_turned(std::span<const Word> upright,std::span<const Word> turned) {
+    const auto [n,a]=reading_evidence(upright);
+    const auto [m,b]=reading_evidence(turned);
+    return m>=2 && b>=trial_policy::directional_mean && m>=n && (n<2 || b>=a);
 }
 
 inline bool prefer_inverted(std::span<const Word> first,std::span<const Word> other) {
@@ -314,7 +355,7 @@ inline bool prefer_inverted(std::span<const Word> first,std::span<const Word> ot
        [](const Word& a,const Word& b){return a.text==b.text && !a.needs_verification;}))return false;
     size_t letters{};
     for(const auto& w:other) {
-        if(w.needs_verification || !(w.confidence>=.90F))return false;
+        if(w.needs_verification || !(w.confidence>=trial_policy::directional_word))return false;
         for(const auto c:w.text)letters+=(c>='A' && c<='Z') || (c>='a' && c<='z');
     }
     return letters>=4 && prefer_opposite_vertical(first,other);
@@ -323,12 +364,12 @@ inline bool prefer_inverted(std::span<const Word> first,std::span<const Word> ot
 // Test a small number of plausible pitches for a column of upright letters.
 // Only the sampling copy is straightened. No resampled pixels leave the GPU.
 inline std::optional<gpu::Quad> stack_frame(gpu::Quad q) {
-    if(q.internalEdges || q.ribbon.unsupported)return {};
+    if(!gpu::WholeWindow(q) || q.ribbon.unsupported)return {};
     if(q.ribbon.valid && q.ribbon.Error(0,1)>.12*recognition_height(q))return {};
     q.ribbon={};
     const auto h=recognition_height(q),w=recognition_width(q);
     if(!(h>=12 && w>=2.5F*h && w<=10.F*h) ||
-       std::abs(q.xy[3]-q.xy[1])<12*std::abs(q.xy[2]-q.xy[0]))return {};
+       !orientation::stack_vertical(q.xy))return {};
     if(q.xy[3]<q.xy[1])for(int j=0;j<4;++j)std::swap(q.xy[j],q.xy[j+4]);
     return q;
 }
@@ -342,10 +383,10 @@ inline bool capital_letters(std::string_view value) {
 inline std::string stack_hint(std::span<const Word> original) {
     std::string letters;
     for(const auto& word:original) {
-        if(!(word.confidence>=.75F))return {};
+        if(!(word.confidence>=trial_policy::stack_hint_floor))return {};
         std::string_view text=word.text;
         while(!text.empty()) {
-            if(letters.size()==10)return {};
+            if(letters.size()==trial_policy::maximum_cells)return {};
             if(text.front()>='A' && text.front()<='Z') {
                 letters+=text.front();
                 text.remove_prefix(1);
@@ -361,16 +402,16 @@ inline std::string stack_hint(std::span<const Word> original) {
 }
 
 inline std::optional<Word> stack_reading(const gpu::Quad& q,std::span<const Word> words) {
-    const auto cells=q.internalEdges/gpu::Quad::stack_cell_unit;
-    if(cells<3 || cells>10 || words.empty())return {};
+    const auto cells=gpu::StackCells(q);
+    if(cells<trial_policy::minimum_cells || cells>trial_policy::maximum_cells || words.empty())return {};
     Word result;
     double confidence{};
     for(const auto& w:words) {
-        if(w.needs_verification || !(w.confidence>=.90F) || !capital_letters(w.text))return {};
+        if(w.needs_verification || !(w.confidence>=trial_policy::directional_word) || !capital_letters(w.text))return {};
         result.text+=w.text;
         confidence+=w.confidence*double(w.text.size());
     }
-    if(result.text.size()!=size_t(cells) || !(confidence/cells>=.965))return {};
+    if(result.text.size()!=size_t(cells) || !(confidence/cells>=trial_policy::stack_mean))return {};
     result.confidence=static_cast<float>(confidence/cells);
     result.line=words.front().line;
     // The original column is the reading target and the privacy footprint.
@@ -384,35 +425,38 @@ inline std::optional<Word> stack_reading(const gpu::Quad& q,std::span<const Word
 // A tracked heading can decode as one "word" per capital. Only regroup
 // within one straight detection. Wider gaps and nonletters end a run.
 inline void group_tracked_letters(const gpu::Quad& q,std::vector<Word>& words) {
-    if(words.size()<2 || q.internalEdges || q.ribbon.valid || q.ribbon.unsupported ||
-       std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]))return;
+    if(words.size()<2 || !gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported ||
+       orientation::tilted(q.xy))return;
     const auto h=recognition_height(q);
     if(!(h>=12))return;
     const auto eligible=[](const Word& w) {
-        return w.confidence>=.5F && w.text.size()<=4 && capital_letters(w.text);
+        return w.text.size()<=4 && capital_letters(w.text);
     };
     for(size_t i=0;i<words.size();) {
         if(!eligible(words[i])){++i;continue;}
         size_t j=i,count{},singles{};
         double confidence{};
+        bool verified=true;
         while(j<words.size() && eligible(words[j])) {
             const auto& w=words[j];
             if(j>i && w.quad[0]-words[j-1].quad[2]>.82F*h)break;
+            // Leave the whole run available for an independent compact read.
+            // Averaging nearby letters cannot verify an uncertain one.
+            verified &= verified_reading(w.confidence,w.needs_verification);
             count+=w.text.size();
             singles+=w.text.size()==1;
             confidence+=w.confidence*double(w.text.size());
             ++j;
         }
         const auto extent=words[j-1].quad[2]-words[i].quad[0];
-        if(count<3 || count>24 || singles*2<j-i || j==i+1 ||
+        if(!verified || count<3 || count>24 || singles*2<j-i || j==i+1 ||
            (singles<2 && extent<.64*double(count)*h) ||
-           extent<.49*double(count)*h || extent>1.04*double(count)*h || confidence/count<.8) {
+           extent<.49*double(count)*h || extent>1.04*double(count)*h) {
             i=j;continue;
         }
         auto& first=words[i];
         for(size_t k=i+1;k<j;++k)first.text+=words[k].text;
         first.confidence=static_cast<float>(confidence/count);
-        first.needs_verification=false;
         first.tracked_letters=true;
         std::copy_n(words[j-1].quad.begin()+2,4,first.quad.begin()+2);
         std::copy_n(words[j-1].search_quad.begin()+2,4,first.search_quad.begin()+2);
@@ -422,8 +466,8 @@ inline void group_tracked_letters(const gpu::Quad& q,std::vector<Word>& words) {
 }
 
 inline size_t tracking_evidence(const gpu::Quad& q,std::span<const Word> words) {
-    if(q.internalEdges || q.ribbon.valid || q.ribbon.unsupported || q.validWidth<120 ||
-       words.size()<2 || words.size()>24 || std::abs(q.xy[3]-q.xy[1])>.15F*std::abs(q.xy[2]-q.xy[0]))return 0;
+    if(!gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported || q.validWidth<120 ||
+       words.size()<2 || words.size()>24 || orientation::tilted(q.xy))return 0;
     size_t count{},singles{};
     for(const auto& w:words) {
         if(!capital_letters(w.text))return 0;
@@ -459,7 +503,7 @@ inline bool confirm_tracking(std::span<const Word> original,std::span<const Word
     std::string a,b;
     for(const auto& w:original)a+=w.text;
     for(const auto& w:other) {
-        if(w.needs_verification || !(w.confidence>=.93F))return false;
+        if(w.needs_verification || !(w.confidence>=trial_policy::tracking_word))return false;
         b+=w.text;
     }
     return a==b;
@@ -473,7 +517,7 @@ inline bool long_lowercase_run(const Word& w) {
 }
 
 inline bool try_caption_spacing(const gpu::Quad& q,std::span<const Word> words) {
-    if(q.internalEdges || q.ribbon.valid || q.ribbon.unsupported ||
+    if(!gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported ||
        recognition_height(q)<22 || q.validWidth<gpu::pack_width/2 ||
        q.validWidth>=gpu::pack_width || words.size()<2)return false;
     return std::any_of(words.begin(),words.end(),long_lowercase_run);
@@ -487,7 +531,7 @@ inline bool confirm_caption_spacing(std::span<const Word> original,std::span<con
         while(!remaining.empty()) {
             if(retry.empty())return false;
             const auto& next=retry.front();
-            if(next.needs_verification || !(next.confidence>=.97F) || next.text.empty() ||
+            if(next.needs_verification || !(next.confidence>=trial_policy::spacing_word) || next.text.empty() ||
                !remaining.starts_with(next.text))return false;
             if(next.text.size()!=word.text.size() && (next.text.size()<2 || !long_lowercase_run(word)))return false;
             remaining.remove_prefix(next.text.size());
@@ -503,7 +547,7 @@ inline bool confirm_caption_spacing(std::span<const Word> original,std::span<con
 // Enlarge their ink in the 48-pixel model input only. Coordinates used for
 // reading, masking and rendering always come from the original window.
 inline void sample_short_label(gpu::Quad& input) noexcept {
-    if(input.validWidth<=0 || input.validWidth>96 || input.internalEdges ||
+    if(input.validWidth<=0 || input.validWidth>96 || !gpu::WholeWindow(input) ||
        input.ribbon.valid || input.ribbon.unsupported)return;
     const auto height=recognition_height(input);
     if(!(height>0 && height<=48))return;
@@ -527,7 +571,7 @@ inline void sample_short_label(gpu::Quad& input) noexcept {
 // groups with enough weak, isolated detections. Dates in a calendar and
 // ordinary labels can have the same aspect ratio.
 inline bool square_label(const gpu::Quad& q) noexcept {
-    if(q.validWidth<44 || q.validWidth>60 || q.internalEdges || q.ribbon.valid || q.ribbon.unsupported)
+    if(q.validWidth<44 || q.validWidth>60 || !gpu::WholeWindow(q) || q.ribbon.valid || q.ribbon.unsupported)
         return false;
     const auto h=recognition_height(q);
     return h>=14 && h<=48;
@@ -555,7 +599,7 @@ inline gpu::Quad sample_square_label(const gpu::Quad& source,bool retry) noexcep
 
 inline bool conflicting_glyph(char first,std::span<const Word> retry) noexcept {
     return first && retry.size()==1 && retry[0].text.size()==1 && retry[0].text[0]!=first &&
-           retry[0].confidence>=.8F && retry[0].confidence<.9F;
+           retry[0].confidence>=minimum_reading_confidence && retry[0].confidence<.9F;
 }
 
 // The existing dense path handles 256+ crops. Below that threshold, packing
@@ -664,7 +708,7 @@ inline RetryPlan plan_label_retries(std::span<const size_t> retries,std::span<co
     if(count<=batch || retries.size()<2)return {};
     const auto share=[&](size_t i) {
         const auto& q=crops[i];
-        return q.validWidth>0 && q.validWidth<=320 && !q.ribbon.valid && !q.ribbon.unsupported && !q.internalEdges;
+        return q.validWidth>0 && q.validWidth<=320 && !q.ribbon.valid && !q.ribbon.unsupported && gpu::WholeWindow(q);
     };
     RetryPlan plan;
     plan.order.reserve(count);
@@ -734,25 +778,25 @@ inline std::vector<Word> decode_recognition_words(const gpu::Quad& quad,std::spa
         if(!text.empty() && count) {
             const double x0=std::max(0.0,(first-.5)/steps),x1=std::min(1.0,(last+1.5)/steps);
             const double context=2*recognition_height(quad)/std::max(1.0F,recognition_width(quad));
-            const int clipped=quad.internalEdges & ((x0<context?1:0) | (x1>1-context?2:0));
+            const int clipped=gpu::CutEdges(quad) & ((x0<context?gpu::window_cut_left:0) | (x1>1-context?gpu::window_cut_right:0));
             if(!clipped) {
                 Word word;word.text=text;word.confidence=std::clamp(static_cast<float>(confidence/count),0.0F,1.0F);word.line=line;
                 const auto a=recognition_at(quad,x0,0),b=recognition_at(quad,x1,0),c=recognition_at(quad,x1,1),d=recognition_at(quad,x0,1);
                 word.quad={a[0],a[1],b[0],b[1],c[0],c[1],d[0],d[1]};
-                word.needs_verification=word.confidence<.8F;
+                word.needs_verification=word.confidence<minimum_reading_confidence;
                 words.push_back(std::move(word));
                 spans.push_back({x0,x1,std::max(0.0,x0-1.0/steps),std::min(1.0,x1+1.0/steps)});
             } else if(cuts && !quad.ribbon.valid && !quad.ribbon.unsupported) {
                 // Of the words inside a cut margin only the innermost can
                 // cross the shared centre. Never jump a whitespace boundary.
-                auto& part=(clipped&1)?cuts->left:cuts->right;
-                if((clipped&1) || !part.steps) {
+                auto& part=(clipped&gpu::window_cut_left)?cuts->left:cuts->right;
+                if((clipped&gpu::window_cut_left) || !part.steps) {
                     part.steps=steps;
-                    if(clipped==3)cuts->through=true;
+                    if(clipped==gpu::window_cut_edges)cuts->through=true;
                     const auto run=tokens.subspan(run_start,static_cast<size_t>(count));
                     part.tokens.clear();
                     if(count>=minimum_cut_glyphs) {
-                        if(confidence/count>=.8F)part.tokens.assign(run.begin(),run.end());
+                        if(confidence/count>=minimum_reading_confidence)part.tokens.assign(run.begin(),run.end());
                         else cuts->weak=true;
                     }
                 }
@@ -881,8 +925,8 @@ inline std::optional<Word> recover_cut_word(std::span<const gpu::Quad> windows,
         const auto& q=windows[i];
         const auto& cut=i?cuts[i].left:cuts[i].right;
         const bool more=i+1<cuts.size();
-        const int required=(i?1:0)|(more?2:0);
-        if((q.internalEdges&required)!=required || cuts[i].through!=(i!=0 && more) ||
+        const int required=(i?gpu::window_cut_left:0)|(more?gpu::window_cut_right:0);
+        if((gpu::CutEdges(q)&required)!=required || cuts[i].through!=(i!=0 && more) ||
            q.ribbon.valid || q.ribbon.unsupported || cut.tokens.empty() || cut.steps<=0)return {};
         size_t end=cut.tokens.size(),next=0;
         if(more) {
@@ -899,7 +943,7 @@ inline std::optional<Word> recover_cut_word(std::span<const gpu::Quad> windows,
         }
         start=next;
     }
-    if(!(confidence/count>=.8F))return {};
+    if(!(confidence/count>=minimum_reading_confidence))return {};
     word.confidence=std::min(1.F,static_cast<float>(confidence/count));
     word.independently_qualified_rectangle=true;
     const auto project=[&](double padding) {

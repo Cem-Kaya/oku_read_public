@@ -198,8 +198,8 @@ BatchReply run_mode_bytes(std::uint32_t mode_id, const std::vector<std::byte>& b
             if (!accepted) { reply.exit_code = 2; return reply; }
             const auto document = std::wstring(L"Screen snapshot \u2014 capture and OCR are stopped\n") +
                                   reading_text(value, false);
+            if (document.size() > maximum_document_characters) { reply.exit_code = 2; return reply; }
             const auto count = static_cast<std::uint32_t>(document.size());
-            if (count > 524288) { reply.exit_code = 2; return reply; }
             reply.out.resize(sizeof(count) + document.size() * sizeof(wchar_t));
             std::memcpy(reply.out.data(), &count, sizeof(count));
             std::memcpy(reply.out.data() + sizeof(count), document.data(), document.size() * sizeof(wchar_t));
@@ -333,8 +333,8 @@ int main(int argc, char** argv) {
             if (!accepted) return 2;
             const auto document = std::wstring(L"Screen snapshot \u2014 capture and OCR are stopped\n") +
                                   reading_text(value, false);
+            if (document.size() > maximum_document_characters) return 2;
             const auto count = static_cast<std::uint32_t>(document.size());
-            if (count > 524288) return 2;
             return write_all(&count, sizeof(count)) &&
                    write_all(document.data(), document.size() * sizeof(wchar_t)) ? 0 : 1;
         }

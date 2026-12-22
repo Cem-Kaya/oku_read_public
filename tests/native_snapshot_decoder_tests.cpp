@@ -13,6 +13,42 @@
 #include <cstdio>
 #include <limits>
 
+// Pin the independent ORP3 byte layout, including all reserved low bits.
+namespace okuread::prototype::worker_word_flags {
+static_assert([] {
+    for (std::uint32_t flags = 0; flags < 256U; ++flags) {
+        const bool expected_valid = (flags & ~111U) == 0U && !((flags & 64U) != 0U && (flags & 32U) == 0U);
+        if (valid(flags) != expected_valid)
+            return false;
+        if (valid_letter_bands_geometry(flags) != ((flags & 14U) == 8U))
+            return false;
+    }
+    for (unsigned mask = 0; mask < 64U; ++mask) {
+        const Fields f{
+            .needs_verification = (mask & 1U) != 0U,
+            .geometry_valid = (mask & 2U) != 0U,
+            .from_curve = (mask & 4U) != 0U,
+            .ink_fitted = (mask & 8U) != 0U,
+            .letter_bands = (mask & 16U) != 0U,
+            .seeded_bands = (mask & 32U) != 0U,
+        };
+        const std::uint32_t bits = encode(f);
+        const bool letters = f.letter_bands && f.geometry_valid && f.ink_fitted && !f.from_curve;
+        const std::uint32_t expected =
+            (letters ? 32U : 0U) | (letters && f.seeded_bands ? 64U : 0U) |
+            (f.needs_verification ? 1U : 0U) | (f.geometry_valid ? 0U : 2U) |
+            (f.from_curve ? 4U : 0U) | (f.ink_fitted ? 8U : 0U);
+        if (bits != expected || !valid(bits))
+            return false;
+        if (has(bits, letter_bands) && !valid_letter_bands_geometry(bits))
+            return false;
+        if (has(bits, seeded_bands) && !has(bits, letter_bands))
+            return false;
+    }
+    return true;
+}());
+}
+
 namespace {
 using namespace okuread::native_decode;
 using namespace okuread::prototype;
@@ -32,7 +68,7 @@ bool encoding_rejected(const std::string& utf8) {
         return std::string_view(error.what()) == "Invalid recognized text encoding.";
     }
 }
-bool risk(const std::wstring& text) { return high_risk_token(text); }
+bool risk(const okuread::text_string& text) { return high_risk_token(text); }
 
 struct WordSpec {
     std::string utf8{"Token"};
@@ -120,7 +156,7 @@ int main() {
         const auto snapshot=decode_ok(transport);
         check(snapshot.pages[0].words.size()==2 && !snapshot.pages[0].words[0].geometry_valid && !snapshot.pages[0].words[0].ink_fitted,"Wire repair never promotes an approximate precise fit");
         check(snapshot.pages[0].words[0].flat_paper && snapshot.pages[0].words[1].flat_paper,"The worker's paper spread reaches the decoder");
-        check(reading_text(snapshot,false).find(L"Complete\nOther")!=std::wstring::npos,"One bad visual fit does not reject the complete document");
+        check(reading_text(snapshot,false).find(OKUREAD_TEXT("Complete\nOther"))!=okuread::text_string::npos,"One bad visual fit does not reject the complete document");
         check(snapshot.pages[0].words[1].seeded_bands && snapshot.pages[0].words[1].letters.count==5 && snapshot.pages[0].words[1].letters.values[3].left==155,"Worker letter geometry round trip");
         const auto exported=export_source_lines(snapshot,true);
         const auto roundtrip=okuread::reading_fixture::decode_source_lines(okuread::reading_fixture::encode_source_lines(exported.batch));
@@ -148,7 +184,7 @@ int main() {
               "Paper flatness follows the measured spread");
         const auto exported=export_source_lines(snapshot,true,true);
         unsigned flat_words{},drawn{};
-        for(const auto& line:exported.batch.lines)for(const auto& word:line.words){++drawn;flat_words+=word.flat_paper;check(word.flat_paper==(word.text==L"Flat"),"Only the flat word is exported as flat");}
+        for(const auto& line:exported.batch.lines)for(const auto& word:line.words){++drawn;flat_words+=word.flat_paper;check(word.flat_paper==(word.text==OKUREAD_TEXT("Flat")),"Only the flat word is exported as flat");}
         check(drawn==3 && flat_words==1,"Flat paper reaches the drawing source");
         const auto restored=okuread::reading_fixture::decode_source_lines(okuread::reading_fixture::encode_source_lines(exported.batch));
         unsigned restored_flat{};for(const auto& line:restored.lines)for(const auto& word:line.words)restored_flat+=word.flat_paper;
@@ -182,10 +218,10 @@ int main() {
     // --- measured classification tables: spot rules from text_policy.hpp ---
     check(unit_accepted(u'a') && unit_accepted(u'Z') && unit_accepted(u'0'), "ascii letter/digit accepted");
     check(!unit_accepted(u'|'), "bare vertical stroke rejected despite Sm category");
-    check(!risk(L"src/**/tests/{io,ui}/[A-Z]*_fixture.?(spec|test).ts") && !risk(L"(png|jpeg)"),
+    check(!risk(OKUREAD_TEXT("src/**/tests/{io,ui}/[A-Z]*_fixture.?(spec|test).ts")) && !risk(OKUREAD_TEXT("(png|jpeg)")),
           "read printed alternatives without changing punctuation");
-    check(risk(L"|") && risk(L"foo|bar") && risk(L"(I|l)") && risk(L"(aa||bb)") &&
-          risk(L"(aa|bb") && risk(L"(aa|bb)|"), "ambiguous strokes stay restricted");
+    check(risk(OKUREAD_TEXT("|")) && risk(OKUREAD_TEXT("foo|bar")) && risk(OKUREAD_TEXT("(I|l)")) && risk(OKUREAD_TEXT("(aa||bb)")) &&
+          risk(OKUREAD_TEXT("(aa|bb")) && risk(OKUREAD_TEXT("(aa|bb)|")), "ambiguous strokes stay restricted");
     check(!unit_accepted(u'`'), "grave accent not in punctuation set");
     check(unit_accepted(u'~') && unit_accepted(u'<') && unit_accepted(u'>'), "math symbols accepted");
     check(unit_accepted(u'\u00B0') && unit_accepted(u'\u25B3'), "degree and triangle special cases");
@@ -250,30 +286,30 @@ int main() {
     check(encoding_rejected(""), "empty word rejected");
 
     // --- high_risk_token behavior ---
-    check(!risk(L"Token") && !risk(L"don't") && !risk(L"(test)") && !risk(L"100%"), "ordinary tokens pass");
-    check(!risk(L"GRADING\u00B7BY") && !risk(L"LEGAL\u2022CHAKRA\u202220"),
+    check(!risk(OKUREAD_TEXT("Token")) && !risk(OKUREAD_TEXT("don't")) && !risk(OKUREAD_TEXT("(test)")) && !risk(OKUREAD_TEXT("100%")), "ordinary tokens pass");
+    check(!risk(OKUREAD_TEXT("GRADING\u00B7BY")) && !risk(OKUREAD_TEXT("LEGAL\u2022CHAKRA\u202220")),
           "heading punctuation cannot suppress neighbouring words");
-    check(!risk(L"Alpha\u30FBBeta") && !risk(L"Alpha\uFF65Beta") &&
-          !risk(L"\u300cToken\u300d") && !risk(L"Word\u060cWord"),
+    check(!risk(OKUREAD_TEXT("Alpha\u30FBBeta")) && !risk(OKUREAD_TEXT("Alpha\uFF65Beta")) &&
+          !risk(OKUREAD_TEXT("\u300cToken\u300d")) && !risk(OKUREAD_TEXT("Word\u060cWord")),
           "other ordinary punctuation cannot suppress neighbouring words");
-    check(risk(L"x|y"), "pipe is high risk");
-    check(!risk(L"x_2") && !risk(L"a_b") && !risk(L"(io_uring,") && !risk(L"__init__"),
+    check(risk(OKUREAD_TEXT("x|y")), "pipe is high risk");
+    check(!risk(OKUREAD_TEXT("x_2")) && !risk(OKUREAD_TEXT("a_b")) && !risk(OKUREAD_TEXT("(io_uring,")) && !risk(OKUREAD_TEXT("__init__")),
           "printed underscore identifiers remain literal, without inferred subscript layout");
-    check(!risk(L"file_name01.txt") && !risk(L"C:\\path\\to.exe"), "file tokens allow underscore/backslash");
-    check(!risk(L".txt"), "dot plus letters needs no file-token exception");
-    check(!risk(L"_.txt"), "one-char stem still forms a file token");
-    check(!risk(L".tx_") && risk(L"C:\\path\\no_extension"), "underscore needs no extension; backslash keeps its gate");
-    check(!risk(L"  pad  "), "trimmed padding passes");
-    check(risk(L"   "), "all-space token is high risk");
-    check(!risk(L"\u00A0pad\u3000"), "unicode space trim passes");
-    check(risk(L"a\u0301b"), "combining mark is high risk");
-    check(risk(L"a\U0001F600b"), "supplementary emoji stays high risk");
-    check(!risk(L"a\U00020000b") && !risk(L"a\U0002a6d6b"),"supplementary CJK letters retain their literal spelling");
-    check(risk(L"a\U0003ffffb") && risk(L"a\U0010ffffb"),"unassigned supplementary scalars stay high risk");
-    check(risk(std::wstring{L'a',wchar_t(0xd800),L'b'}) && risk(std::wstring{L'a',wchar_t(0xdc00),L'b'}),
+    check(!risk(OKUREAD_TEXT("file_name01.txt")) && !risk(OKUREAD_TEXT("C:\\path\\to.exe")), "file tokens allow underscore/backslash");
+    check(!risk(OKUREAD_TEXT(".txt")), "dot plus letters needs no file-token exception");
+    check(!risk(OKUREAD_TEXT("_.txt")), "one-char stem still forms a file token");
+    check(!risk(OKUREAD_TEXT(".tx_")) && risk(OKUREAD_TEXT("C:\\path\\no_extension")), "underscore needs no extension; backslash keeps its gate");
+    check(!risk(OKUREAD_TEXT("  pad  ")), "trimmed padding passes");
+    check(risk(OKUREAD_TEXT("   ")), "all-space token is high risk");
+    check(!risk(OKUREAD_TEXT("\u00A0pad\u3000")), "unicode space trim passes");
+    check(risk(OKUREAD_TEXT("a\u0301b")), "combining mark is high risk");
+    check(risk(OKUREAD_TEXT("a\U0001F600b")), "supplementary emoji stays high risk");
+    check(!risk(OKUREAD_TEXT("a\U00020000b")) && !risk(OKUREAD_TEXT("a\U0002a6d6b")),"supplementary CJK letters retain their literal spelling");
+    check(risk(OKUREAD_TEXT("a\U0003ffffb")) && risk(OKUREAD_TEXT("a\U0010ffffb")),"unassigned supplementary scalars stay high risk");
+    check(risk(okuread::text_string{OKUREAD_TEXT('a'),okuread::text_unit(0xd800),OKUREAD_TEXT('b')}) && risk(okuread::text_string{OKUREAD_TEXT('a'),okuread::text_unit(0xdc00),OKUREAD_TEXT('b')}),
           "lone surrogates are never accepted as letters");
-    check(!risk(L"\u30b2\u30fc\u30e0") && !risk(L"\u6642\u3005") && !risk(L"\uff76\uff9e"),"Japanese word marks cannot erase the word");
-    check(!risk(L"\u00a5123") && !risk(L"123\u20ba") && !risk(L"\u20b9123"),"literal currencies cannot erase amounts");
+    check(!risk(OKUREAD_TEXT("\u30b2\u30fc\u30e0")) && !risk(OKUREAD_TEXT("\u6642\u3005")) && !risk(OKUREAD_TEXT("\uff76\uff9e")),"Japanese word marks cannot erase the word");
+    check(!risk(OKUREAD_TEXT("\u00a5123")) && !risk(OKUREAD_TEXT("123\u20ba")) && !risk(OKUREAD_TEXT("\u20b9123")),"literal currencies cannot erase amounts");
 
     // --- decode bounds and error codes (snapshot.hpp order) ---
     check(decode_code(payload({WordSpec{}})) == 0, "baseline word decodes");
@@ -413,7 +449,7 @@ int main() {
         check(reading.batch.lines.size()==2,"conflicting rounded source boxes remain bounded lines");
         if(reading.batch.lines.size()==2) {
             const auto& trimmed=reading.batch.lines[1].words[0];
-            check(trimmed.box.x==320 && trimmed.box.width==102 && trimmed.text==L"Beta",
+            check(trimmed.box.x==320 && trimmed.box.width==102 && trimmed.text==OKUREAD_TEXT("Beta"),
                   "reading target trims only the rounded fringe");
             check(trimmed.can_draw() && trimmed.has_quad,"qualified horizontal fringe retains bounded drawing");
         }
@@ -428,7 +464,7 @@ int main() {
         if(neighbour.batch.lines.size()==3) {
             check(neighbour.batch.lines[1].words[0].box.bottom()==100,
                   "reading-only descender clips before the next-row target");
-            check(neighbour.batch.lines[2].words[0].text==L"Gamma" && neighbour.batch.lines[2].words[0].can_draw(),
+            check(neighbour.batch.lines[2].words[0].text==OKUREAD_TEXT("Gamma") && neighbour.batch.lines[2].words[0].can_draw(),
                   "next-row original keeps its drawing authority");
         }else check(false,"three source lines retained after look-ahead trim");
         const auto duplicate=export_source_lines(decode_ok(payload({a,a})),true);
@@ -437,7 +473,7 @@ int main() {
     }
     { // All four fringes, multiple neighbours, and minimum target size.
         using namespace okuread::reading_fixture;
-        const SourceWord word{{10,10,10,10},L"Token"};
+        const SourceWord word{{10,10,10,10},OKUREAD_TEXT("Token")};
         const auto fallback=[&](std::vector<SourceBox> boxes) {return reading_overlap_fallback(word,boxes);};
         for(const auto box:{SourceBox{0,10,11,10},SourceBox{19,10,11,10},SourceBox{10,0,10,11},SourceBox{10,19,10,11}}) {
             const auto value=fallback({box});
@@ -451,20 +487,20 @@ int main() {
               "fringes from multiple accepted neighbours are removed monotonically");
         check(!fallback({{0,10,12,10}}) && !fallback({{10,10,10,10}}) && !fallback({{0,0,100,100}}),
               "two-pixel overlap, duplicate and containment stay refused");
-        SourceWord narrow{{10,10,4,10},L"Tiny"};const std::array<SourceBox,1> edge{{{0,10,11,10}}};
+        SourceWord narrow{{10,10,4,10},OKUREAD_TEXT("Tiny")};const std::array<SourceBox,1> edge{{{0,10,11,10}}};
         check(!reading_overlap_fallback(narrow,edge),"trim cannot make an unusably narrow target");
-        SourceWord negative{{-20,-30,10,10},L"Left"};const std::array<SourceBox,1> negative_edge{{{-30,-30,11,10}}};
+        SourceWord negative{{-20,-30,10,10},OKUREAD_TEXT("Left")};const std::array<SourceBox,1> negative_edge{{{-30,-30,11,10}}};
         const auto n=reading_overlap_fallback(negative,negative_edge);
         check(n && n->box.x==-19 && n->box.width==9,"negative desktop coordinates retain the same fringe rule");
     }
     { // A vertical trim must protect the shared band, including future words.
         using namespace okuread::reading_fixture;
-        const SourceWord word{{30,6,10,10},L"Lower"};const std::array<SourceBox,1> edge{{{30,0,10,7}}};
+        const SourceWord word{{30,6,10,10},OKUREAD_TEXT("Lower")};const std::array<SourceBox,1> edge{{{30,0,10,7}}};
         check(reading_overlap_fallback(word,edge).has_value(),"standalone vertical fringe can be trimmed");
         check(!reading_overlap_fallback(word,edge,6,10),"four-pixel line band cannot be reduced to three");
         const auto trimmed=reading_overlap_fallback(word,edge,6,11);
         check(trimmed && trimmed->box.y==7,"five-pixel line band permits one-pixel trim");
-        const SourceWord upper{{30,0,10,10},L"Upper"};const std::array<SourceBox,1> lower_edge{{{30,9,10,8}}};
+        const SourceWord upper{{30,0,10,10},OKUREAD_TEXT("Upper")};const std::array<SourceBox,1> lower_edge{{{30,9,10,8}}};
         check(!reading_overlap_fallback(upper,lower_edge,6,10),"bottom trim also protects a four-pixel band");
         auto first=WordSpec{},left=WordSpec{},lower=WordSpec{};
         first.utf8="Block";first.quad={30,0,40,0,40,7,30,7};first.line=0;
@@ -483,29 +519,29 @@ int main() {
         const auto snapshot=decode_ok(payload({fragment,whole}));
         // Round 7: the document is built from the reading groups (the fitted
         // whole word); the covered fragment keeps its own line after them.
-        const std::wstring document=L"Monitor 1\nANTALYA\nA\n\n";
-        check(reading_text(snapshot,false)==L"Monitor 1\nA\nANTALYA\n\n","detector-line reading text is unchanged");
+        const okuread::text_string document=OKUREAD_TEXT("Monitor 1\nANTALYA\nA\n\n");
+        check(reading_text(snapshot,false)==OKUREAD_TEXT("Monitor 1\nA\nANTALYA\n\n"),"detector-line reading text is unchanged");
         const auto exported=export_source_lines(snapshot,true);
         check(exported.coverage.recognized_words==2 && exported.coverage.displayed_words==1 && exported.coverage.overlap_words==1,
               "covered reading fragment yields its target to a fitted whole word");
-        check(exported.batch.lines.size()==1 && exported.batch.lines[0].words[0].text==L"ANTALYA" &&
+        check(exported.batch.lines.size()==1 && exported.batch.lines[0].words[0].text==OKUREAD_TEXT("ANTALYA") &&
               exported.batch.lines[0].words[0].can_draw(),"complete word retains its drawing and original source position");
         const auto packet=encode_app_stdout(snapshot);Oan1Header header{};
         check(packet.code==0 && packet.bytes.size()>=sizeof(header),"covered fragment packet encodes");
         if(packet.bytes.size()>=sizeof(header)) {
             std::memcpy(&header,packet.bytes.data(),sizeof(header));
             check(header.recognized==2 && header.words==2 && header.document_characters==document.size() &&
-                  packet.bytes.size()==sizeof(header)+header.source_bytes+document.size()*sizeof(wchar_t) &&
-                  std::memcmp(packet.bytes.data()+sizeof(header)+header.source_bytes,document.data(),document.size()*sizeof(wchar_t))==0,
+                  packet.bytes.size()==sizeof(header)+header.source_bytes+document.size()*sizeof(okuread::text_unit) &&
+                  std::memcmp(packet.bytes.data()+sizeof(header)+header.source_bytes,document.data(),document.size()*sizeof(okuread::text_unit))==0,
                   "reading document keeps both original readings independently of target deduplication");
         }
         using namespace okuread::reading_fixture;
-        SourceWord small{{90,30,10,10},L"a"},full{{10,10,100,50},L"ANTALYA"};
+        SourceWord small{{90,30,10,10},OKUREAD_TEXT("a")},full{{10,10,100,50},OKUREAD_TEXT("ANTALYA")};
         small.drawing=SourceWord::Drawing::unfitted_ink;full.has_quad=true;full.quad={0,0,100,0,100,50,0,50};
         check(fitted_word_covers_reading_fragment(small,full),"covered fragment comparison folds literal ASCII case");
         const std::array<const SourceWord*,2> pair{{&small,&full}};
         check(isolated_fitted_word_covers_reading_fragment(small,pair),"unambiguous one-for-one fitted replacement is eligible");
-        SourceWord blocker{{50,30,10,10},L"Z"};
+        SourceWord blocker{{50,30,10,10},OKUREAD_TEXT("Z")};
         const std::array<const SourceWord*,3> blocked{{&small,&full,&blocker}};
         check(!isolated_fitted_word_covers_reading_fragment(small,blocked),"a separate blocker cannot suppress the fragment without a viable replacement");
         auto duplicate=small;duplicate.box.x=80;
@@ -517,8 +553,8 @@ int main() {
             if(mode==1)b.has_quad=false;
             if(mode==2)b.drawing=SourceWord::Drawing::unfitted_ink;
             if(mode==3)b.drawing=SourceWord::Drawing::curved;
-            if(mode==4)a.text=L"Z";
-            if(mode==5)a.text=L"A!";
+            if(mode==4)a.text=OKUREAD_TEXT("Z");
+            if(mode==5)a.text=OKUREAD_TEXT("A!");
             if(mode==6)a.box.height=26;
             if(mode==7)a.box.width=34;
             if(mode==8)a.box.x=107;
@@ -750,7 +786,7 @@ int main() {
         {
             using okuread::reading_fixture::SourceWord;
             using okuread::reading_fixture::SourceLines;
-            SourceWord fitted{{20, 20, 120, 40}, L"HELLO", 0x101010, 0xffffff, true};
+            SourceWord fitted{{20, 20, 120, 40}, OKUREAD_TEXT("HELLO"), 0x101010, 0xffffff, true};
             fitted.has_quad = true;
             fitted.quad = {0, 0, 120, 0, 120, 40, 0, 40};
             fitted.weight_tier = 2;
@@ -935,11 +971,11 @@ int main() {
             using okuread::reading_fixture::SourceWord;
             using okuread::reading_fixture::SourceLines;
             using okuread::reading_fixture::ApproximateCandidate;
-            SourceWord f1{{20, 40, 80, 30}, L"Hello", 0x101010, 0xffffff, true};
+            SourceWord f1{{20, 40, 80, 30}, OKUREAD_TEXT("Hello"), 0x101010, 0xffffff, true};
             f1.has_quad = true; f1.quad = {0, 0, 80, 0, 80, 30, 0, 30}; f1.weight_tier = 2; f1.origin = 1;
-            SourceWord f2{{220, 40, 80, 30}, L"world", 0x101010, 0xffffff, true};
+            SourceWord f2{{220, 40, 80, 30}, OKUREAD_TEXT("world"), 0x101010, 0xffffff, true};
             f2.has_quad = true; f2.quad = {0, 0, 80, 0, 80, 30, 0, 30}; f2.weight_tier = 2; f2.origin = 2;
-            SourceWord unfitted{{110, 35, 95, 42}, L"brave", 0x101010, 0xffffff, true};
+            SourceWord unfitted{{110, 35, 95, 42}, OKUREAD_TEXT("brave"), 0x101010, 0xffffff, true};
             unfitted.drawing = SourceWord::Drawing::unfitted_ink; unfitted.weight_tier = 0; unfitted.origin = 3;
             SourceLines batch{{{{0, 0, 400, 200}, {f1, unfitted, f2}}}};
             std::vector<ApproximateCandidate> cands;
@@ -985,17 +1021,17 @@ int main() {
             const auto exp_pic = export_source_lines(snap_pic, true, true);
             check(exp_pic.coverage.displayed_words == 6 && exp_pic.coverage.reading_only_words == 3,
                   "isolated picture marks stay in reading tree as reading-only unfitted_ink");
-            auto find_word = [&](const wchar_t* text) -> const okuread::reading_fixture::SourceWord* {
+            auto find_word = [&](const okuread::text_unit* text) -> const okuread::reading_fixture::SourceWord* {
                 for (const auto& l : exp_pic.batch.lines)
                     for (const auto& w : l.words)
                         if (w.text == text) return &w;
                 return nullptr;
             };
-            const auto* w_face = find_word(L"O");
-            const auto* w_sign = find_word(L"SIGN");
-            const auto* w_dot = find_word(L"o");
-            const auto* w_icon = find_word(L"X");
-            const auto* w_row_i = find_word(L"I");
+            const auto* w_face = find_word(OKUREAD_TEXT("O"));
+            const auto* w_sign = find_word(OKUREAD_TEXT("SIGN"));
+            const auto* w_dot = find_word(OKUREAD_TEXT("o"));
+            const auto* w_icon = find_word(OKUREAD_TEXT("X"));
+            const auto* w_row_i = find_word(OKUREAD_TEXT("I"));
             check(w_face && !w_face->can_draw() && w_sign && !w_sign->can_draw() && w_dot && !w_dot->can_draw(),
                   "isolated forehead mark, dim curved sign, and faint dot do not draw");
             check(w_icon && w_icon->can_draw() && w_row_i && w_row_i->can_draw(),

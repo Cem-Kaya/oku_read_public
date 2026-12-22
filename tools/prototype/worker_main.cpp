@@ -231,6 +231,8 @@ int serve(DWORD,bool generated_capture=false) {
             if(command.kind==ipc::Kind::read)scope_targets(command.token.session);
             mark(ipc::WorkerTiming::inventory);timing.monitors=static_cast<unsigned>(monitors.size());
             if(!generated_capture)for(const auto& m:monitors)if(m.route.hybrid())++timing.hybrid_monitors;
+            // The GPUs that own capture and OCR for this read, never the display GPUs.
+            if(!generated_capture && command.kind==ipc::Kind::read)for(const auto& m:monitors)timing.add_frame_adapter(m.route.frame_adapter);
             if(cancel())throw std::runtime_error("Request cancelled.");
             if(command.kind==ipc::Kind::preload) {
                 finish_wake();

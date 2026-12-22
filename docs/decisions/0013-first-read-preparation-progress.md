@@ -12,9 +12,10 @@ a compact modeless **One-time setup for this GPU** card. It reports Preparing, C
 Saving for text detection and recognition. Its stock Windows progress bar
 counts completed components, two per distinct enabled-display GPU. It does
 not present component counts as a percentage of time or show a countdown.
-At the owner's request on 2026-11-05, the card explains: **This may take a
-couple of minutes. Works offline.** This is rough setup-duration guidance,
-not a measured remaining-time estimate. The toolbar says **One-time setup**.
+At the owner's request on 2026-11-05, the card explains how long setup takes.
+It says **This can take several minutes. Works offline.** since 2026-12-22, when
+[decision 0030](0030-prepared-model-versions.md) made preparation slower. This is
+rough setup-duration guidance, not a measured remaining-time estimate. The toolbar says **One-time setup**.
 Warm reads and cached-engine reloads open no preparation card.
 
 UI council round 6 (2026-11-30): a row under the step count shows the measured
@@ -31,7 +32,7 @@ reached. Ready follows validation and safe publication. The worker sends
 bounded numeric metadata, scoped to the current request. The broker coalesces
 UI updates; Close, Pause, cancellation and request replacement revoke old
 updates. Ordinary OCR retains its request deadline. Missing-engine preparation
-has a separate bounded 20-minute watchdog, followed by the ordinary read
+has a separate bounded 40-minute watchdog (20 before 2026-12-22), followed by the ordinary read
 deadline; progress updates do not indefinitely extend preparation.
 
 Cancel and Escape cancel the request. Automatic refresh stops on the resulting

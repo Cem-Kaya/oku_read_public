@@ -10,8 +10,10 @@
 #include <initguid.h>
 #include <knownfolders.h>
 #include <shlobj.h>
+#include <array>
 #include <fstream>
 #include <sstream>
+#include <utility>
 #include <shellapi.h>
 #include <windowsx.h>
 #include <wtsapi32.h>
@@ -19,8 +21,9 @@
 namespace {
 using namespace okuread::native_app;
 using okuread::native_ui::Application;
-using okuread::prototype::workflow_shortcuts;
-using okuread::prototype::toolbar_shortcuts;
+using okuread::prototype::ShortcutAction;
+using okuread::prototype::shortcut_of;
+using okuread::prototype::shortcut_registered;
 using okuread::prototype::all_shortcuts_mask;
 using okuread::prototype::shortcut_count;
 using okuread::prototype::Shortcut;
@@ -28,6 +31,19 @@ using okuread::prototype::ShortcutSet;
 using okuread::prototype::ShortcutChange;
 constexpr UINT tray_message=WM_APP+140,wake_message=WM_APP+141;
 enum Menu:unsigned {read=2101,controls,document,hold,keep,screenshots,continuous,larger,smaller,quit,toggle,settings,auto_refresh,show_text,pause,options};
+// The command each global shortcut runs, by its persisted action. Remapping
+// changes the chord, never the command: the toggle still cancels an open read.
+constexpr auto shortcut_commands=[]{
+    using A=ShortcutAction;
+    constexpr std::pair<A,Menu> map[]{{A::toggle_overlay,Menu::toggle},{A::show_controls,Menu::controls},{A::show_document,Menu::document},
+        {A::pause,Menu::pause},{A::refresh,Menu::read},{A::auto_refresh,Menu::auto_refresh},{A::click_through,Menu::hold},
+        {A::show_text,Menu::show_text},{A::settings,Menu::settings}};
+    static_assert(std::size(map)==shortcut_count);
+    std::array<Menu,shortcut_count> commands{};
+    for(const auto& [action,command]:map)commands[okuread::prototype::shortcut_bit(action)]=command;
+    return commands;
+}();
+static_assert([]{for(const auto command:shortcut_commands)if(command==Menu{})return false;return true;}(),"Every shortcut action needs a command.");
 struct Config {bool isolated{},diagnostics{},screenshots{},keep_models{true},close_publication{},pause_publication{},fail_visual{},close_targets{},fail_target{},preload{},startup{};unsigned scale{},budget{1536},timeout{120000},auto_interval{},work_width{},work_height{};std::wstring fixture,settings_file,image_directory,appearance;bool high_contrast{},persist{true};};
 // Only application preferences are stored here; a damaged file means defaults.
 std::filesystem::path settings_path(const Config& config){
@@ -63,7 +79,9 @@ struct Runtime {
     // The tray repeats the strip's state, because the strip can be hidden.
     std::wstring tray_shown;bool tray_pending{},tray_anchored{},menu_point_known{};POINT menu_point{};
     [[nodiscard]] std::wstring tray_line() const{return tray_status(app->workflow,app->auto_refresh.enabled(),app->preparation.opened());}
-    [[nodiscard]] std::wstring tray_text() const{return tray_tip(tray_line(),app->workflow.overlay_open(),(shortcuts&1U)!=0,app->workflow.paused(),(shortcuts&(1U<<3))!=0,app->preferences.shortcuts);}
+    [[nodiscard]] std::wstring tray_text() const{
+        return tray_tip(app->workflow,app->auto_refresh.enabled(),app->preparation.opened(),shortcuts,app->preferences.shortcuts);
+    }
     // Called for every new status line. It only starts a timer, so the shell is
     // never called from inside a read or its publication.
     void tray_changed(){if(tray && !tray_pending){tray_pending=true;SetTimer(root,10,300,nullptr);}}
@@ -196,7 +214,7 @@ struct Runtime {
                     while(GetPropW(root,L"OkuRead.Test.CaptureDrainHold") && GetTickCount64()<until)Sleep(1);
                 }
                 return flushed;
-            },app->preferences.retention(),config.isolated?std::chrono::milliseconds(config.timeout):std::chrono::minutes(20),app->preferences.extra_models);
+            },app->preferences.retention(),config.isolated?std::chrono::milliseconds(config.timeout):okuread::native_app::maximum_preparation,app->preferences.extra_models);
         registration.start(app->preferences.shortcuts,[this](unsigned id,Shortcut key){return acquire_shortcut(id,key);});
         shortcuts=registration.mask();
         if(!config.isolated){
@@ -217,13 +235,13 @@ struct Runtime {
         wake_thread=std::thread([this,wait_event,stop]{const HANDLE events[]{stop,wait_event};while(WaitForMultipleObjects(2,events,FALSE,INFINITE)==WAIT_OBJECT_0+1)PostMessageW(root,wake_message,0,0);});
         if(!config.isolated && shortcuts!=all_shortcuts_mask){
             std::wstring unavailable;
-            for(unsigned i=0;i<shortcut_count;++i)if(!(shortcuts&(1U<<i))){
+            for(const auto& row:okuread::prototype::shortcut_rows)if(!shortcut_registered(shortcuts,row.id)){
                 if(!unavailable.empty())unavailable+=L", ";
-                unavailable+=app->preferences.shortcuts[i].chord();
+                unavailable+=shortcut_of(app->preferences.shortcuts,row.id).chord();
             }
             app->announce(L"Shortcut unavailable: "+unavailable+L". Change it in Settings, Keyboard shortcuts.");
         }
-        if(!config.isolated && !tray)app->announce((shortcuts&(1U<<1))?L"The tray icon is unavailable. Use "+app->preferences.shortcuts[1].chord()+L" for controls or Quit here to exit."
+        if(!config.isolated && !tray)app->announce(shortcut_registered(shortcuts,ShortcutAction::show_controls)?L"The tray icon is unavailable. Use "+shortcut_of(app->preferences.shortcuts,ShortcutAction::show_controls).chord()+L" for controls or Quit here to exit."
                                                                      :L"The tray icon is unavailable. Use Quit here to exit.");
     }
     // Auto refresh never replaces a document somebody opened to read.
@@ -325,13 +343,17 @@ struct Runtime {
             static_cast<unsigned long long>(app->workflow.snapshot()?app->workflow.snapshot()->token.request:0),app->workflow.snapshot()?app->workflow.snapshot()->words:0);
     }
     void command(unsigned action,bool desktop_checked=false){
+        // Closing cancels immediately. An opening toggle stays a toggle while
+        // queued so it resolves against the current session on delivery.
+        if(action==Menu::toggle && app->workflow.toggle_action()==okuread::prototype::WorkflowCommand::close_overlay){
+            app->close_overlay();
+            return;
+        }
         if(!config.isolated && !desktop_checked &&
            (action==Menu::controls || action==Menu::settings || action==Menu::document || action==Menu::read ||
-            (action==Menu::toggle && !app->workflow.overlay_open())) && desktop_follower.command(action))return;
+             action==Menu::toggle) && desktop_follower.command(action))return;
         switch(action){
         case Menu::toggle:
-            if(app->workflow.overlay_open())app->toggle_overlay();else command(Menu::read,true);
-            break;
         case Menu::read:{DWORD foreground_pid{};GetWindowThreadProcessId(GetForegroundWindow(),&foreground_pid);const auto view=reader.load();document_focus=view && view->owns(foreground_pid);app->refresh_request();break;}
         case Menu::controls:app->show_controls();break;
         case Menu::document:app->close_settings(false);show_document();break;
@@ -359,52 +381,34 @@ struct Runtime {
         // An old WM_HOTKEY may still be queued after an ID has been reused.
         const auto pressed=static_cast<UINT>(LOWORD(detail)) & ~static_cast<UINT>(MOD_NOREPEAT);
         if((!config.isolated || detail) && (HIWORD(detail)!=key.key || pressed!=modifiers(key)))return;
-        if(*bit<workflow_shortcuts.size()){
-            using enum okuread::prototype::WorkflowCommand;
-            switch(workflow_shortcuts[*bit]){
-            case toggle_overlay:command(Menu::toggle);break;
-            case show_controls:command(Menu::controls);break;
-            case show_document:command(Menu::document);break;
-            default:break;
-            }
-        }else{
-            using enum okuread::prototype::ToolbarCommand;
-            switch(toolbar_shortcuts[*bit-workflow_shortcuts.size()]){
-            case pause:command(Menu::pause);break;
-            case refresh:command(Menu::read);break;
-            case auto_refresh:command(Menu::auto_refresh);break;
-            case click_through:command(Menu::hold);break;
-            case show_text:command(Menu::show_text);break;
-            case settings:command(Menu::settings);break;
-            }
-        }
+        command(shortcut_commands.at(*bit));
     }
     void menu(bool desktop_checked=false){
         if(!config.isolated && !desktop_checked && desktop_follower.command(Menu::options))return;
         const auto popup=CreatePopupMenu();require(popup!=nullptr,"Options menu unavailable.");
         const auto item=[&](unsigned id,const std::wstring& text,UINT flags=MF_STRING){AppendMenuW(popup,flags,id,text.c_str());};
-        // A shortcut is shown only when Windows registered it (round 1 audit).
-        const auto keyed=[&](const wchar_t* label,unsigned index){
-            std::wstring text=label;if(!(shortcuts&(1U<<index)))return text;
-            text+=L"\t";text+=app->preferences.shortcuts[index].chord();return text;};
-        // First line: what OkuRead is doing now. It can be read but not chosen.
-        AppendMenuW(popup,MF_STRING|MF_DISABLED,0,tray_menu_status(tray_line()).c_str());AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
-        item(Menu::toggle,keyed(app->workflow.overlay_open()?L"Turn overlay &off":L"Turn overlay &on",0));
-        // The strip's own names and access keys (one vocabulary, UI council round 4).
-        // Settings lists the shortcuts in this menu's order (shortcut_rows in
-        // native_workflow.hpp): keep the two in step.
+        // Tray and Settings share the display order. Derive each menu ID
+        // from the same action that dispatches the registered shortcut.
         namespace labels=okuread::prototype::workflow_labels;
-        item(Menu::read,keyed(labels::refresh.text,4));item(Menu::controls,keyed(app->preparation.opened()?L"Show setup &controls":L"Show &controls",1));
-        item(Menu::pause,keyed(app->workflow.paused()?labels::resume.text:labels::pause.text,3));
-        AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
-        item(Menu::auto_refresh,keyed(labels::auto_refresh.text,5),MF_STRING|(app->auto_refresh.enabled()?MF_CHECKED:0));
-        item(Menu::hold,keyed(labels::click_through.text,6),MF_STRING|(app->workflow.hold_clicks()?0:MF_CHECKED));
-        item(Menu::show_text,keyed(labels::show_text.text,7),MF_STRING|(app->show_drawings?MF_CHECKED:0));
-        if(config.isolated || config.screenshots || config.diagnostics)
-            item(Menu::screenshots,L"Allow screens&hots for testing",MF_STRING|(app->screenshots?MF_CHECKED:0));
-        item(Menu::settings,keyed(labels::settings.text,8));
         const auto advanced=CreatePopupMenu();require(advanced!=nullptr,"Advanced menu unavailable.");
-        AppendMenuW(advanced,MF_STRING,Menu::document,keyed(labels::read_document.text,2).c_str());
+        AppendMenuW(popup,MF_STRING|MF_DISABLED,0,tray_menu_status(tray_line()).c_str());
+        AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
+        for(const auto& row:okuread::prototype::shortcut_rows) {
+            const auto action=row.id;
+            if(action==ShortcutAction::auto_refresh)AppendMenuW(popup,MF_SEPARATOR,0,nullptr);
+            if(action==ShortcutAction::settings && (config.isolated || config.screenshots || config.diagnostics))
+                item(Menu::screenshots,L"Allow screens&hots for testing",MF_STRING|(app->screenshots?MF_CHECKED:0));
+            std::wstring text=row.menu_text;
+            if(action==ShortcutAction::toggle_overlay && app->workflow.overlay_open())text=L"Turn overlay &off";
+            if(action==ShortcutAction::show_controls && app->preparation.opened())text=L"Show setup &controls";
+            if(action==ShortcutAction::pause && app->workflow.paused())text=labels::resume.text;
+            if(shortcut_registered(shortcuts,action))text+=L"\t"+shortcut_of(app->preferences.shortcuts,action).chord();
+            const bool checked=(action==ShortcutAction::auto_refresh && app->auto_refresh.enabled()) ||
+                               (action==ShortcutAction::click_through && !app->workflow.hold_clicks()) ||
+                               (action==ShortcutAction::show_text && app->show_drawings);
+            const auto parent=action==ShortcutAction::show_document?advanced:popup;
+            AppendMenuW(parent,MF_STRING|(checked?MF_CHECKED:0),shortcut_commands.at(row.bit()),text.c_str());
+        }
         AppendMenuW(advanced,MF_STRING|MF_GRAYED,0,(L"Models: "+app->models_text).c_str());
         // The same words and keys as the two buttons in Read document.
         AppendMenuW(advanced,MF_STRING,Menu::larger,L"&Larger text in Read document");
@@ -625,6 +629,23 @@ struct Runtime {
         };
         h.extra_models=[this](bool enabled){if(broker)broker->extra_models(enabled);};
         h.capture_changed=[this]{capture_changed();};
+        // Report an issue (decision 0027). The real runtime only: a private
+        // desktop or fixture never reaches a capture.
+        h.report_barrier=[this]{
+            if(config.isolated)return false;
+            // Drain the previous publication. The capture module then performs
+            // its own bounded flush after verifying the exclusion policy.
+            return !pacer || pacer->settle(std::chrono::milliseconds(2000));
+        };
+        // Read document follows the screenshot switch (decision 0025): while
+        // screenshots are allowed a shown document could be in the pictures.
+        h.report_document_capturable=[this]{
+            if(!app->screenshots)return false;
+            for(HWND window=FindWindowExW(nullptr,nullptr,L"OkuReadNativeDocument-v1",nullptr);window;
+                window=FindWindowExW(nullptr,window,L"OkuReadNativeDocument-v1",nullptr))
+                if(IsWindowVisible(window))return true;
+            return false;
+        };
         h.status_changed=[this]{tray_changed();};
         h.automatic_hint_allowed=[this](bool allowed){if(broker)broker->automatic_hint_allowed(allowed);};
         h.retention=[this](okuread::prototype::ModelRetention value,bool automatic){if(broker)broker->retention(value,automatic);};
@@ -721,6 +742,8 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
         if(config.appearance==L"dark")app.test_appearance=okuread::prototype::Appearance::dark;
         else if(config.appearance==L"light")app.test_appearance=okuread::prototype::Appearance::light;
         Runtime runtime(config,event);runtime.app=&app;app.hooks=runtime.hooks();app.screenshots=config.screenshots;app.screenshot_testing=config.screenshots;app.diagnostics_enabled=config.diagnostics;app.test_close_publication=config.close_publication;app.test_pause_publication=config.pause_publication;app.test_fail_visual=config.fail_visual;app.test_close_targets=config.close_targets;app.test_fail_target=config.fail_target;
+        // Only the real runtime may capture, copy or open a browser for a report.
+        app.report_allowed=!config.isolated && config.fixture.empty() && !okuread::prototype::on_isolated_test_desktop();
         result=app.run(false);
     }catch(...){result=2;}
     if(result && !config.isolated)MessageBoxW(nullptr,L"OkuRead closed after an interface error. Capture and OCR have stopped. Reopen OkuRead to try again.",L"OkuRead",MB_OK|MB_ICONERROR|MB_TOPMOST);

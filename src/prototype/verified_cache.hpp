@@ -4,10 +4,12 @@
 #include <okuread/prototype/gpu.hpp>
 #include "verified_source_key.hpp"
 #include "isolated_desktop.hpp"
+#include "settled_frames.hpp"
 #include <bcrypt.h>
 #include <array>
 #include <vector>
 #include <list>
+#include <unordered_map>
 #include <span>
 #include <string>
 #include <cstring>
@@ -115,17 +117,19 @@ public:
 class Cache {
  struct Entry {Digest key;std::uint64_t hint;std::unique_ptr<unsigned char[]> payload;size_t bytes;};
  std::list<Entry> entries;size_t used{},cap{},count_cap{};bool collisions{};
+ // Entries by hint. Different keys can share one, so compare the whole key.
+ std::unordered_multimap<std::uint64_t,std::list<Entry>::iterator> index;
  std::uint64_t hint(const Digest& d)const{std::uint64_t h{};if(!collisions)std::memcpy(&h,d.data(),8);return h;}
 public:
  size_t hits{},misses{},evictions{},rejections{};
  explicit Cache(size_t count=1024,size_t bytes=16*1024*1024,bool force=false):cap(bytes),count_cap(count),collisions(force){}
- void clear()noexcept{entries.clear();used=0;}
+ void clear()noexcept{index.clear();entries.clear();used=0;}
  size_t bytes()const{return used;}size_t size()const{return entries.size();}
  bool contains(const Digest& key)const{
-  const auto h=hint(key);
-  return std::any_of(entries.begin(),entries.end(),[&](const Entry& e){return e.hint==h && e.key==key;});
+  const auto [first,last]=index.equal_range(hint(key));
+  return std::any_of(first,last,[&](const auto& e){return e.second->key==key;});
  }
- bool get(const Digest& key,Bytes& out){for(auto it=entries.begin();it!=entries.end();++it)if(it->hint==hint(key)){
+ bool get(const Digest& key,Bytes& out){const auto [first,last]=index.equal_range(hint(key));for(auto found=first;found!=last;++found){const auto it=found->second;
   if(it->key!=key){++rejections;continue;}out.assign(it->payload.get(),it->payload.get()+it->bytes);entries.splice(entries.begin(),entries,it);++hits;return true;
  }++misses;return false;}
  void put(const Digest& key,std::span<const unsigned char> value){
@@ -134,17 +138,23 @@ public:
   // Allocate before mutation. Failure leaves no partial entry; caller clears
   // the request transaction on exception. No GPU readers refer to entries.
   std::unique_ptr<unsigned char[]> p;try{p=std::make_unique<unsigned char[]>(value.size());}catch(const std::bad_alloc&){return;}std::copy(value.begin(),value.end(),p.get());
-  while(!entries.empty()&&(entries.size()>=count_cap||used>cap-charge)){used-=entries.back().bytes+metadata;entries.pop_back();++evictions;}
-  try{entries.push_front({key,hint(key),std::move(p),value.size()});used+=charge;}catch(const std::bad_alloc&){return;}
+  while(!entries.empty()&&(entries.size()>=count_cap||used>cap-charge)){
+   const auto oldest=std::prev(entries.end());const auto [first,last]=index.equal_range(oldest->hint);
+   index.erase(std::find_if(first,last,[&](const auto& e){return e.second==oldest;}));
+   used-=oldest->bytes+metadata;entries.pop_back();++evictions;}
+  try{entries.push_front({key,hint(key),std::move(p),value.size()});}catch(const std::bad_alloc&){return;}
+  try{index.emplace(entries.front().hint,entries.begin());used+=charge;}catch(const std::bad_alloc&){entries.pop_front();}
  }
 };
 struct State {
  bool enabled{},testing{on_isolated_test_desktop()};size_t previous_work{};std::uint64_t epoch{};Digest token_identity{};Hasher hasher;ImageHasher image_hasher;Digest source_identity{};bool source_ready{};
  Cache detector{limit(L"OKUREAD_TEST_CACHE_ENTRIES",1024),limit(L"OKUREAD_TEST_CACHE_BYTES",16*1024*1024),flag(L"OKUREAD_TEST_CACHE_COLLISION")};
- Cache recognizer{limit(L"OKUREAD_TEST_CACHE_ENTRIES",1024),limit(L"OKUREAD_TEST_CACHE_BYTES",16*1024*1024),flag(L"OKUREAD_TEST_CACHE_COLLISION")};
+ // One entry per label, for a few crowded screens. Readings are small.
+ Cache recognizer{limit(L"OKUREAD_TEST_CACHE_ENTRIES",8192),limit(L"OKUREAD_TEST_CACHE_BYTES",16*1024*1024),flag(L"OKUREAD_TEST_CACHE_COLLISION")};
  Cache source_keys{limit(L"OKUREAD_TEST_SOURCE_ENTRIES",1024),limit(L"OKUREAD_TEST_SOURCE_BYTES",16*1024*1024),flag(L"OKUREAD_TEST_CACHE_COLLISION")};
+ SettledFrames frames;
  Bytes authority;Digest dictionary{};size_t source_bytes{},source_transfers{},det_preprocess_skipped{},rec_preprocess_skipped{};double source_ms{};size_t transfers{},hashed{},det_new{},rec_new{},det_hits{},rec_hits{};double overhead_ms{};
- void clear()noexcept{detector.clear();recognizer.clear();source_keys.clear();authority.clear();token_identity={};source_ready=false;source_identity={};previous_work=0;}
+ void clear()noexcept{detector.clear();recognizer.clear();source_keys.clear();frames.clear();authority.clear();token_identity={};source_ready=false;source_identity={};previous_work=0;}
  static constexpr bool fits_budget(size_t known_gpu_bytes) noexcept {
   return known_gpu_bytes<(1536ULL-128)*1024*1024;
  }

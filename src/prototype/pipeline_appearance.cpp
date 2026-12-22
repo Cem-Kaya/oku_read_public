@@ -62,17 +62,16 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         for(size_t i=0;i<result.words.size();++i) {
             std::copy(result.words[i].quad.begin(),result.words[i].quad.end(),original[i].xy);
             std::copy(result.words[i].search_quad.begin(),result.words[i].search_quad.end(),search[i].xy);
-            if(result.words[i].reading_fallback)search[i].internalEdges=gpu::strict_foreground_fit;
-            if(!source_detached_marks(result.words[i].text))search[i].internalEdges|=gpu::no_detached_ink_fit;
+            if(result.words[i].reading_fallback)gpu::SetSearchFlags(search[i],gpu::strict_foreground_fit);
+            if(!source_detached_marks(result.words[i].text))gpu::AddSearchFlags(search[i],gpu::no_detached_ink_fit);
             const auto& text=result.words[i].text;
             if(simple_letter_run(text)) {
-                if(result.words[i].tracked_letters)search[i].internalEdges|=gpu::tracked_letter_fit;
-                search[i].internalEdges |= static_cast<int>(text.size()) << 8;
+                if(result.words[i].tracked_letters)gpu::AddSearchFlags(search[i],gpu::tracked_letter_fit);
                 const auto quote=text.find(char(0x27));
-                if (quote!=std::string::npos) search[i].internalEdges |= static_cast<int>(quote+1) << 16;
-                if (text.back()=='!') search[i].internalEdges |= 1 << 21;
+                gpu::AddSearchFlags(search[i],gpu::LetterRunFlags(static_cast<int>(text.size()),
+                    quote!=std::string::npos?static_cast<int>(quote+1):0,text.back()=='!'));
             }
-            if(skip_outline_palette)search[i].internalEdges|=gpu::test_skip_outline_palette;
+            if(skip_outline_palette)gpu::AddSearchFlags(search[i],gpu::test_skip_outline_palette);
         }
         // The foreground-band retry and the peripheral retry depend on the
         // primary fit only through host decisions; their GPU inputs (search
@@ -89,10 +88,10 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         if(speculative.size()>speculative_ink_limit || result.words.size()+2*speculative.size()>maximum_words)speculative.clear();
         for(size_t j=0;j<speculative.size();++j) {
             const auto i=speculative[j];speculative_slot[i]=static_cast<int>(j);
-            search.push_back(search[i]);search.back().internalEdges|=gpu::foreground_band_fit|gpu::strict_foreground_fit;original.push_back(original[i]);
+            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit);original.push_back(original[i]);
         }
         for(const auto i:speculative) {
-            search.push_back(search[i]);search.back().internalEdges|=gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit;original.push_back(original[i]);
+            search.push_back(search[i]);gpu::AddSearchFlags(search.back(),gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit);original.push_back(original[i]);
         }
         const auto total=static_cast<int>(search.size()),band_base=n,peripheral_base=n+static_cast<int>(speculative.size());
         check(cudaMemcpyAsync(p.crops.get(),original.data(),original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"upload_word_geometry");
@@ -127,7 +126,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             const auto& word=result.words[i];const auto& fit=p.host_fits.get()[i];
             if(fit.reason!=gpu::OrientedFitReason::UnanchoredInk || !fit.propagationComplete || fit.fitted ||
                !unwarped_ink_retry_authority(word,p.host_colors.get()[i]))continue;
-            retry_indices.push_back(i);retry_search.push_back(search[i]);retry_search.back().internalEdges|=gpu::foreground_band_fit|gpu::strict_foreground_fit;
+            retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit);
             retry_original.push_back(original[i]);retry_colors.push_back(p.host_colors.get()[i]);
         }
         // Every retry candidate holds the word-only authority, so it is either
@@ -165,7 +164,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             retry_search.clear();retry_original.clear();retry_colors.clear();
             for(const auto index:peripheral_indices) {
                 retry_search.push_back(search[index]);
-                retry_search.back().internalEdges|=gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit;
+                gpu::AddSearchFlags(retry_search.back(),gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit);
                 retry_original.push_back(original[index]);retry_colors.push_back(p.host_colors.get()[index]);
             }
             const auto m=static_cast<int>(peripheral_indices.size());
@@ -203,7 +202,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 if(!word.geometry_valid)palette_confirmation_required[index]=true;
                 if(refuse_palette_measurement && !word.geometry_valid && word.independently_qualified_rectangle){++refused_measurements;continue;}
                 if(!measured_line_palette(measured[j],palette_windows[j]) || word.reading_fallback)continue;
-                retry_indices.push_back(j);retry_search.push_back(palette_windows[j].quad);retry_search.back().internalEdges|=search[index].internalEdges|gpu::foreground_band_fit|gpu::strict_foreground_fit;
+                retry_indices.push_back(j);retry_search.push_back(palette_windows[j].quad);gpu::AddSearchFlags(retry_search.back(),gpu::SearchFlags(search[index])|gpu::foreground_band_fit|gpu::strict_foreground_fit);
                 retry_original.push_back(original[index]);retry_colors.push_back(measured[j]);
             }
             if(!retry_indices.empty()) {
@@ -258,7 +257,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 // The swapped ink is the letters' fill: bound it by fill-
                 // coloured cells in its dominant band, and let no picture
                 // patch touching the outline veto it (outline_fill_fit).
-                retry_indices.push_back(i);retry_search.push_back(search[i]);retry_search.back().internalEdges|=gpu::foreground_band_fit|gpu::strict_foreground_fit|gpu::outline_fill_fit;
+                retry_indices.push_back(i);retry_search.push_back(search[i]);gpu::AddSearchFlags(retry_search.back(),gpu::foreground_band_fit|gpu::strict_foreground_fit|gpu::outline_fill_fit);
                 retry_original.push_back(original[i]);retry_colors.push_back(swapped);retry_band.push_back(band);
                 // A fill spans most of its letter: at least 62% of the dark fit's height.
                 retry_tall.push_back(static_cast<int>(std::ceil(.62*(fit.v1-fit.v0))));
@@ -337,7 +336,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 gpu::Quad out{};const float xy[8]{float(l),float(t),float(r),float(t),float(r),float(b),float(l),float(b)};std::copy(std::begin(xy),std::end(xy),out.xy);
                 return out;
             };
-            auto s=upright(word.search_quad.data());s.internalEdges=search[i].internalEdges;
+            auto s=upright(word.search_quad.data());gpu::SetSearchFlags(s,gpu::SearchFlags(search[i]));
             const auto o=original[i];
             if(s.xy[2]-s.xy[0]<1 || s.xy[5]-s.xy[1]<1)continue;
             upright_indices.push_back(i);upright_search.push_back(s);upright_original.push_back(o);upright_colors.push_back(p.host_colors.get()[i]);upright_tilted.push_back(tilted);

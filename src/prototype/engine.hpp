@@ -123,6 +123,10 @@ public:
     // never count). After a read, create_requested_contexts starts creating,
     // off this thread, the spares that read asked for. Before the
     // next read's first inference, adopt_requested_contexts waits for them.
+    // A recognizer keeps two batch sizes the same way, but only on request:
+    // until keeps_two_shapes, a second one would cost it its captured graph.
+    void want_second_shape() noexcept;
+    [[nodiscard]] bool keeps_two_shapes() const noexcept;
     void create_requested_contexts() noexcept;
     void adopt_requested_contexts() noexcept;
     void disable_replay_before_inference();

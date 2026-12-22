@@ -456,7 +456,7 @@ void report_word_set(const FilePixels& input,const OcrResult& result,bool curved
     for(std::size_t i=0;i<result.words.size();++i){
         const auto& word=result.words[i];ipc::Writer identity;identity.text(key);identity.text(word.text);
         const auto id=okuread::hex_digest(okuread::sha256(identity.bytes));
-        const bool readable=!word.needs_verification && word.confidence>=.8F && !high_risk_token(QString::fromUtf8(word.text));
+        const bool readable=okuread::verified_reading(word.confidence,word.needs_verification) && !high_risk_token(QString::fromUtf8(word.text));
         std::printf("{\"event\":\"offline_word_comparison\",\"curved_enabled\":%s,\"id\":\"%s\",\"raw_index\":%zu,\"readable\":%s,\"positioned\":%s,\"drawn\":%s,\"precise\":%s,\"fallback\":%s,\"recognized_text_saved\":false}\n",
             curved?"true":"false",id.c_str(),i,readable?"true":"false",positioned[i]?"true":"false",drawn[i]?"true":"false",word.geometry_valid && word.ink_fitted?"true":"false",word.reading_fallback?"true":"false");
     }
@@ -751,7 +751,7 @@ template<class Result> void labelled_score(const Result& result) {
     }
     for(size_t w=0;w<result.words.size();++w) {
         const auto& word=result.words[w];const auto text=QString::fromUtf8(word.text);
-        const bool readable=!word.needs_verification && word.confidence>=.8F && !high_risk_token(text);
+        const bool readable=okuread::verified_reading(word.confidence,word.needs_verification) && !high_risk_token(text);
         std::printf("{\"event\":\"prediction_numeric\",\"index\":%zu,\"characters\":%lld,\"confidence\":%.9g,\"overlap\":%s,\"assigned\":%s,\"readable\":%s}\n",w,static_cast<long long>(text.toUcs4().size()),word.confidence,overlaps[w]?"true":"false",used[w]?"true":"false",readable?"true":"false");
     }
     std::printf("{\"event\":\"label_false_words\",\"count\":%zu,\"predictions\":%zu}\n",std::count(overlaps.begin(),overlaps.end(),false),result.words.size());
@@ -1005,7 +1005,7 @@ int wmain(int argc,wchar_t** argv) {
                     std::printf("{\"event\":\"offline_final_geometry\",\"curved_enabled\":%s,\"fallback\":%s,\"ink_fitted\":%s,\"geometry_valid\":%s,\"colors_valid\":%d,\"word\":[",curved?"true":"false",word.reading_fallback?"true":"false",word.ink_fitted?"true":"false",word.geometry_valid?"true":"false",word.colors.valid);
                     for(unsigned i=0;i<8;++i)std::printf("%s%.5f",i?",":"",word.quad[i]);std::printf("]}\n");
                 }
-                const bool readable=!word.needs_verification && word.confidence>=.8F && !high_risk_token(QString::fromUtf8(word.text));const bool draw=readable && word.geometry_valid && word.ink_fitted;confident+=readable;eligible+=draw;
+                const bool readable=okuread::verified_reading(word.confidence,word.needs_verification) && !high_risk_token(QString::fromUtf8(word.text));const bool draw=readable && word.geometry_valid && word.ink_fitted;confident+=readable;eligible+=draw;
                 const auto value=compact(word.text);for(size_t i=0;i<expected.size();++i)if(value==expected[i]) {
                     found[i]=true;readable_found[i]=readable_found[i] || readable;placed[i]=placed[i] || draw;
                     std::printf("{\"event\":\"offline_expected_instance\",\"curved_enabled\":%s,\"index\":%zu,\"raw_index\":%u,\"readable\":%s,\"precise_fit\":%s}\n",curved?"true":"false",i,final_geometry_count-1,readable?"true":"false",draw?"true":"false");
@@ -1035,7 +1035,7 @@ int wmain(int argc,wchar_t** argv) {
                 return word.reading_fallback && word.geometry_valid;
             });
             const bool guarded=std::all_of(result.words.begin(),result.words.end(),[](const auto& word){
-                return !word.reading_fallback || !word.geometry_valid || (word.ink_fitted && !word.from_curve && !word.needs_verification && word.confidence>=.8F && word.colors.valid==1);
+                return !word.reading_fallback || !word.geometry_valid || (word.ink_fitted && !word.from_curve && okuread::verified_reading(word.confidence,word.needs_verification) && word.colors.valid==1);
             });
             if(!guarded)throw std::runtime_error("An unfitted fallback acquired drawing authority.");
             std::printf("{\"event\":\"offline_fallback_drawing_guard\",\"curved_enabled\":%s,\"fallback_words\":%zu,\"drawable_fallback_words\":%zu,\"passed\":true}\n",

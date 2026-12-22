@@ -1,5 +1,5 @@
 #pragma once
-#include <okuread/prototype/gpu.hpp>
+#include <okuread/prototype/ocr_types.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -21,10 +21,11 @@ inline bool box(double left,double top,double right,double bottom,int w,int h,gp
  if(r<=l || b<=t)return false;out={l,t,r-l,b-t};return true;
 }
 inline bool detector(gpu::DetectorRegion region,int w,int h,gpu::Region& out){
- const auto r=region.scaled;const auto s=region.scale;
- if(w<1 || h<1 || w>30720 || h>30720 || (s!=1 && s!=2) ||
+ const auto r=region.scaled;const double s=double(region.scale)/region.divisor;
+ if(w<1 || h<1 || w>30720 || h>30720 || (region.scale!=1 && region.scale!=2) ||
+    (region.divisor!=1 && (region.divisor!=3 || region.scale!=2)) ||
     r.x<0 || r.y<0 || r.width<1 || r.height<1 ||
-    r.width>960 || r.height>960 || r.x>w*s-r.width || r.y>h*s-r.height)return false;
+    r.width>960 || r.height>960 || r.x>region.extent(w)-r.width || r.y>region.extent(h)-r.height)return false;
  return box(double(r.x)/s,double(r.y)/s,double(r.x+r.width)/s,double(r.y+r.height)/s,w,h,out);
 }
 // TextGate with both thresholds at one marks every 32x32 cell containing

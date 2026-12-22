@@ -4,6 +4,7 @@
 #include "engine.hpp"
 #include "pipeline.hpp"
 #include <okuread/prototype/gpu.hpp>
+#include <okuread/prototype/packaged_gpu.hpp>
 #include <atomic>
 #include <set>
 #include <cmath>

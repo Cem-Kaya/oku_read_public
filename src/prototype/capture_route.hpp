@@ -25,10 +25,6 @@ struct DisplayPath {
     auto operator<=>(const DisplayPath&) const = default;
 };
 
-inline constexpr bool packaged_gpu(int sm) noexcept {
-    return sm==75 || sm==86 || sm==89 || sm==120;
-}
-
 // Prefer any local path in a clone group. If all are on other adapters,
 // keep the actual source identity even when Windows supplies a remote frame.
 template<class Adapters,class Probe>

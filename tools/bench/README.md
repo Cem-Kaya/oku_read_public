@@ -348,6 +348,22 @@ Use `--suite inverted` to extend the three isolated phrases beyond 90
 degrees. Each is rendered at ±95, ±110, ±135, ±160 and 180 degrees.
 The score is exact document text on the 27 images.
 
+Use `--suite slanted-lines` for 50 images with several lines on one tilted
+card or page. The other rotation suites turn one line at a time, so they
+cannot show two neighbouring lines being joined. The set holds 24 short
+notes in plain and rainbow ink, ten long pages, three posters with mixed
+type sizes and four steep signs. Five more repeat a word on every line, and
+four stack long single words. Every group except the steep signs has
+upright controls with the same words. The report counts how many tilted
+lines stay in one piece. The re-render benchmark accepts this suite too.
+
+Use `--suite user-hard` for screens that a user reported as unreadable.
+The pictures can show a private desktop, so they live in
+`private/user-hard-cases` of the private repository only. The suite stops
+with a message where that folder is missing. Add a picture and an entry in
+`cases.json` for each new report, then add a generated case for the same
+failure to a public suite. Reports still hold counts and case names only.
+
 Run `--suite separators` as a separate check on 18 short uppercase
 headings such as “A NEW” and “TYPE A”. Their ordinary word spaces
 should survive any changes to grouping widely spaced capitals.

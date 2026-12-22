@@ -6,20 +6,20 @@
 
 namespace okuread::reading_fixture
 {
-inline std::wstring drawing_folded_alnum(std::wstring_view text)
+inline text_string drawing_folded_alnum(text_view text)
 {
-    std::wstring out;
+    text_string out;
     out.reserve(text.size());
-    for (const wchar_t c : text)
-        if (std::iswalnum(c))
-            out.push_back(static_cast<wchar_t>(std::towlower(c)));
+    for (const text_unit c : text)
+        if (text_is_alnum(c))
+            out.push_back(static_cast<text_unit>(text_lower(c)));
     return out;
 }
 
-inline bool drawing_same_vertical_stem(std::wstring_view a, std::wstring_view b) noexcept
+inline bool drawing_same_vertical_stem(text_view a, text_view b) noexcept
 {
-    const auto is_stem = [](std::wstring_view s) noexcept {
-        return s.size() == 1 && (s[0] == L'i' || s[0] == L'l' || s[0] == L'1');
+    const auto is_stem = [](text_view s) noexcept {
+        return s.size() == 1 && (s[0] == OKUREAD_TEXT('i') || s[0] == OKUREAD_TEXT('l') || s[0] == OKUREAD_TEXT('1'));
     };
     return is_stem(a) && is_stem(b);
 }
@@ -37,20 +37,20 @@ inline bool word_is_drawn(const SourceLines &source, std::size_t line_index, std
         return true;
 
     const auto fold = drawing_folded_alnum(word.text);
-    const auto text_matches = [&](const std::wstring &other_fold, std::size_t min_len) {
+    const auto text_matches = [&](const text_string &other_fold, std::size_t min_len) {
         if (fold.empty() || other_fold.empty())
             return false;
         if (fold == other_fold)
             return true;
         const std::size_t shorter = std::min(fold.size(), other_fold.size());
         if (shorter >= min_len &&
-            (other_fold.find(fold) != std::wstring::npos || fold.find(other_fold) != std::wstring::npos))
+            (other_fold.find(fold) != text_string::npos || fold.find(other_fold) != text_string::npos))
             return true;
         // Catch 1-character OCR typos on duplicate detections (e.g. a 5+ char
         // word sharing a 4-character contiguous run over the same ink).
         if (shorter >= 4)
             for (std::size_t p = 0; p + 4 <= fold.size(); ++p)
-                if (other_fold.find(std::wstring_view(fold).substr(p, 4)) != std::wstring::npos)
+                if (other_fold.find(text_view(fold).substr(p, 4)) != text_string::npos)
                     return true;
         return false;
     };
@@ -80,13 +80,16 @@ inline bool word_is_drawn(const SourceLines &source, std::size_t line_index, std
                 const auto o = other.box;
                 if (o.x >= expanded.right() || expanded.x >= o.right() || o.y >= expanded.bottom() || expanded.y >= o.bottom())
                     continue;
+                const auto other_fold = drawing_folded_alnum(other.text);
+                if (detail::beside_tilted_line(own, fold, other, other_fold))
+                    continue;
                 const auto iw = std::max<std::int64_t>(0, std::min(o.right(), own.right()) - std::max(o.x, own.x));
                 const auto ih = std::max<std::int64_t>(0, std::min(o.bottom(), own.bottom()) - std::max(o.y, own.y));
                 const std::int64_t inter = iw * ih;
                 if (other.has_quad)
                     fitted_cover += inter;
                 const std::size_t min_len = fold.size() == 1 ? 1 : 3;
-                if (inter * 4 >= own_area && text_matches(drawing_folded_alnum(other.text), min_len))
+                if (inter * 4 >= own_area && text_matches(other_fold, min_len))
                     return false;
             }
         }
@@ -117,8 +120,12 @@ inline bool word_is_drawn(const SourceLines &source, std::size_t line_index, std
             {
                 const auto ov_x = std::min(b.right(), o.right()) - std::max(b.x, o.x);
                 const auto gap_y = std::max<std::int64_t>(0, std::max(b.y - o.bottom(), o.y - b.bottom()));
-                if (ov_x > 0 && ov_x * 2 >= b.width && gap_y <= 2 && text_matches(drawing_folded_alnum(other.text), 3))
-                    return false;
+                if (ov_x > 0 && ov_x * 2 >= b.width && gap_y <= 2)
+                {
+                    const auto other_fold = drawing_folded_alnum(other.text);
+                    if (text_matches(other_fold, 3) && !detail::beside_tilted_line(source_box(word), fold, other, other_fold))
+                        return false;
+                }
             }
             // B2: Single-character clipped duplicate touching (<= 1 px) an adjacent
             // drawn single-character word with identical glyph/stem on the same row.
@@ -177,10 +184,10 @@ inline std::optional<SourceWord> drawing_trimmed_word(const SourceLines &source,
         for (unsigned k = 1; k <= 2 && k + 2 <= bands.count; ++k)
         {
             const std::size_t first = leading ? 0 : word.text.size() - k;
-            if (!std::all_of(word.text.begin() + first, word.text.begin() + first + k, [](wchar_t c) { return std::iswalnum(c) != 0; }))
+            if (!std::all_of(word.text.begin() + first, word.text.begin() + first + k, [](text_unit c) { return text_is_alnum(c) != 0; }))
                 continue;
             // The dropped letters, folded, and the text drawn without them.
-            const auto dropped = drawing_folded_alnum(std::wstring_view(word.text).substr(first, k));
+            const auto dropped = drawing_folded_alnum(text_view(word.text).substr(first, k));
             const auto rest = leading ? word.text.substr(k) : word.text.substr(0, word.text.size() - k);
             const auto rest_fold = drawing_folded_alnum(rest);
             if (dropped.size() != k || rest_fold.size() < 2)

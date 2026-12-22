@@ -118,7 +118,7 @@ inline unsigned stabilize_overlay(const SourceLines& displayed,SourceLines& fres
     };
     // Index current text only for this publication. Unique labels no longer
     // compare strings against all 2048 old words on the UI thread.
-    std::unordered_map<std::wstring_view,std::vector<std::size_t>> old_text;
+    std::unordered_map<text_view,std::vector<std::size_t>> old_text;
     for(std::size_t o=0;o<old.size();++o)old_text[displayed.lines[old[o].line].words[old[o].word].text].push_back(o);
     const auto old_y=[&](std::size_t o){return displayed.lines[old[o].line].words[old[o].word].box.y;};
     for(auto& [text,indices]:old_text){(void)text;std::sort(indices.begin(),indices.end(),[&](auto a,auto b){return old_y(a)<old_y(b);});}

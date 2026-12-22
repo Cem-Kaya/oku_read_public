@@ -7,8 +7,31 @@
 
 namespace okuread::prototype
 {
-// The order is the persisted action order and the bit order of the registration
-// mask. The tray and Settings have a separate display order (shortcut_rows).
+// Every global shortcut, in persisted v1 order. An action's value is its index in
+// the saved list and its bit in the registration mask, so append only. The tray
+// and Settings have a separate display order (shortcut_rows); the host maps each
+// action to its command in one table (native_app_main.cpp).
+enum class ShortcutAction : unsigned
+{
+    toggle_overlay,
+    show_controls,
+    show_document,
+    pause,
+    refresh,
+    auto_refresh,
+    click_through,
+    show_text,
+    settings
+};
+[[nodiscard]] constexpr unsigned shortcut_bit(ShortcutAction action) noexcept
+{
+    return static_cast<unsigned>(action);
+}
+// Whether Windows registered the action's chord, from the registration mask.
+[[nodiscard]] constexpr bool shortcut_registered(unsigned registered, ShortcutAction action) noexcept
+{
+    return (registered & (1U << shortcut_bit(action))) != 0;
+}
 enum class ShortcutModifiers : unsigned { control_alt, control_alt_shift, control_shift };
 inline constexpr std::array<std::wstring_view, 3> modifier_names{L"Ctrl+Alt", L"Ctrl+Alt+Shift", L"Ctrl+Shift"};
 inline constexpr unsigned first_function_key = 0x70; // VK_F1. Windows reserves F12.
@@ -45,15 +68,44 @@ struct Shortcut
         return std::wstring(modifier_names.at(static_cast<unsigned>(modifiers))) + L"+" + key_name(key);
     }
 };
-inline constexpr auto default_shortcuts = [] {
+struct ShortcutDefault
+{
+    ShortcutAction action;
+    Shortcut key;
+};
+// Each default names its action; the static_assert below keeps this list in
+// ShortcutAction order, so a default can never land on another action's bit.
+inline constexpr auto shortcut_defaults = [] {
+    using enum ShortcutAction;
     using enum ShortcutModifiers;
-    return std::array{Shortcut{'G'}, Shortcut{'O'}, Shortcut{'T'}, Shortcut{'P', control_alt_shift},
-                      Shortcut{'R', control_alt_shift}, Shortcut{'A', control_alt_shift}, Shortcut{'C', control_alt_shift},
-                      Shortcut{'T', control_alt_shift}, Shortcut{'S', control_alt_shift}};
+    return std::array{ShortcutDefault{toggle_overlay, {'G'}},
+                      ShortcutDefault{show_controls, {'O'}},
+                      ShortcutDefault{show_document, {'T'}},
+                      ShortcutDefault{pause, {'P', control_alt_shift}},
+                      ShortcutDefault{refresh, {'R', control_alt_shift}},
+                      ShortcutDefault{auto_refresh, {'A', control_alt_shift}},
+                      ShortcutDefault{click_through, {'C', control_alt_shift}},
+                      ShortcutDefault{show_text, {'T', control_alt_shift}},
+                      ShortcutDefault{settings, {'S', control_alt_shift}}};
 }();
-using ShortcutSet = std::array<Shortcut, default_shortcuts.size()>;
-inline constexpr unsigned shortcut_count = static_cast<unsigned>(default_shortcuts.size());
+inline constexpr unsigned shortcut_count = static_cast<unsigned>(shortcut_defaults.size());
+using ShortcutSet = std::array<Shortcut, shortcut_count>;
 inline constexpr unsigned all_shortcuts_mask = (1U << shortcut_count) - 1;
+inline constexpr auto default_shortcuts = [] {
+    ShortcutSet keys{};
+    for (unsigned i = 0; i < shortcut_count; ++i) keys[i] = shortcut_defaults[i].key;
+    return keys;
+}();
+static_assert([] {
+    for (unsigned i = 0; i < shortcut_count; ++i)
+        if (shortcut_bit(shortcut_defaults[i].action) != i) return false;
+    return true;
+}());
+// The chord bound to an action in a set; use this instead of a numeric index.
+[[nodiscard]] constexpr const Shortcut &shortcut_of(const ShortcutSet &keys, ShortcutAction action)
+{
+    return keys.at(shortcut_bit(action));
+}
 [[nodiscard]] constexpr bool valid_shortcuts(const ShortcutSet &keys) noexcept
 {
     for (auto it = keys.begin(); it != keys.end(); ++it)

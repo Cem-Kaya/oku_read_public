@@ -23,7 +23,7 @@ struct DocumentWord
 {
     std::uint32_t origin{};
     unsigned line{};
-    std::wstring text;
+    text_string text;
     std::array<float, 8> quad{}; // monitor-local detection, never used for drawing
 };
 struct DocumentPage
@@ -34,21 +34,21 @@ struct DocumentPage
 
 // Rows of a group joined into one paragraph. A row that ends in a hyphen
 // before a lower-case continuation ("Mash-" + "ups") joins without a space.
-inline std::wstring paragraph_text(std::wstring_view block)
+inline text_string paragraph_text(text_view block)
 {
-    std::wstring text;
+    text_string text;
     std::size_t start{};
     while (start <= block.size())
     {
-        const auto end = block.find(L'\n', start);
-        const auto row = block.substr(start, end == std::wstring_view::npos ? std::wstring_view::npos : end - start);
+        const auto end = block.find(OKUREAD_TEXT('\n'), start);
+        const auto row = block.substr(start, end == text_view::npos ? text_view::npos : end - start);
         if (!text.empty() && !row.empty())
         {
-            if (!(text.back() == L'-' && std::iswlower(row.front())))
-                text += L' ';
+            if (!(text.back() == OKUREAD_TEXT('-') && text_is_lower(row.front())))
+                text += OKUREAD_TEXT(' ');
         }
         text += row;
-        if (end == std::wstring_view::npos)
+        if (end == text_view::npos)
             break;
         start = end + 1;
     }
@@ -137,18 +137,18 @@ inline DocumentInsertions document_insertions(const SourceLines &batch, const Do
 }
 } // namespace detail
 
-inline std::wstring block_reading_text(const SourceLines &batch, const std::vector<DocumentPage> &pages)
+inline text_string block_reading_text(const SourceLines &batch, const std::vector<DocumentPage> &pages)
 {
     const auto blocks = batch.lines.empty() ? std::vector<ReadingBlock>{} : reading_blocks(batch);
     std::unordered_set<std::uint32_t> placed;
     for (const auto &line : batch.lines)
         for (const auto &word : line.words)
             placed.insert(word.origin);
-    std::wstring text;
+    text_string text;
     for (std::size_t i = 0; i < pages.size(); ++i)
     {
         const auto &page = pages[i];
-        text += L"Monitor " + std::to_wstring(i + 1) + L"\n";
+        text += OKUREAD_TEXT("Monitor ") + text_number(i + 1) + OKUREAD_TEXT("\n");
         std::vector<const ReadingBlock *> groups;
         for (const auto &block : blocks)
             if (same_monitor(batch.lines[block.lines.front()].monitor, page.monitor))
@@ -158,7 +158,7 @@ inline std::wstring block_reading_text(const SourceLines &batch, const std::vect
         std::optional<unsigned> line;
         const auto append = [&](const DocumentWord &word) {
             if (any)
-                text += line == word.line ? L' ' : L'\n';
+                text += line == word.line ? OKUREAD_TEXT(' ') : OKUREAD_TEXT('\n');
             text += word.text;
             line = word.line;
             any = true;
@@ -171,7 +171,7 @@ inline std::wstring block_reading_text(const SourceLines &batch, const std::vect
             if (j == groups.size())
                 break;
             if (any)
-                text += L'\n';
+                text += OKUREAD_TEXT('\n');
             text += paragraph_text(groups[j]->text);
             line.reset();
             any = true;
@@ -179,7 +179,7 @@ inline std::wstring block_reading_text(const SourceLines &batch, const std::vect
         line.reset();
         for (const auto *word : extra.unplaced)
             append(*word);
-        text += L"\n\n";
+        text += OKUREAD_TEXT("\n\n");
     }
     return text;
 }

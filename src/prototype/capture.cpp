@@ -2,6 +2,7 @@
 #include "gpu_copy.hpp"
 #include "isolated_desktop.hpp"
 #include "read_failure.hpp"
+#include <okuread/prototype/packaged_gpu.hpp>
 #include <cuda_d3d11_interop.h>
 #include <dxgi1_6.h>
 #include <d3d11_4.h>

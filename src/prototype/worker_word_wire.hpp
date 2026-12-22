@@ -1,6 +1,7 @@
 #pragma once
 #include "protocol.hpp"
 #include "reading_geometry.hpp"
+#include "worker_word_flags.hpp"
 #include <okuread/prototype/text_style.hpp>
 #include "paper_cover.hpp"
 #include <okuread/prototype/ink_cover.hpp>
@@ -11,14 +12,23 @@ template<class Word>inline void append_worker_word(ipc::Writer& output,const Wor
     if(!geometry)throw std::runtime_error("Recognized text has no usable source coordinates.");
     output.text(word.text);for(const auto coordinate:geometry->quad)output.value(coordinate);
     output.value(std::clamp(word.confidence,0.F,1.F));
-    const bool letters=word.letters.count && word.geometry_valid && word.ink_fitted && !word.from_curve && !geometry->approximate;
-    output.value((letters?32U:0U)|(letters && word.seeded_core?64U:0U)|(word.needs_verification?1U:0U)|((word.geometry_valid && !geometry->approximate)?0U:2U)|
-                 (word.from_curve?4U:0U)|((word.ink_fitted && !geometry->approximate)?8U:0U));
+    const bool geometry_valid=word.geometry_valid && !geometry->approximate;
+    const bool ink_fitted=word.ink_fitted && !geometry->approximate;
+    const auto flags=worker_word_flags::encode({
+        .needs_verification=word.needs_verification,
+        .geometry_valid=geometry_valid,
+        .from_curve=word.from_curve,
+        .ink_fitted=ink_fitted,
+        .letter_bands=word.letters.count!=0,
+        .seeded_bands=word.seeded_core,
+    });
+    output.value(flags);
     output.value(word.line);
     const auto rgb=[](const int* p){return (static_cast<unsigned>(p[0])<<16)|(static_cast<unsigned>(p[1])<<8)|static_cast<unsigned>(p[2]);};
     output.value(rgb(word.colors.foreground));output.value(rgb(word.colors.background));
     output.value(encode_color_flags(word.colors.valid,word.paper_spread));output.value(word.curve_error);
-    if(letters)for(unsigned i=0;i<word.letters.count;++i)output.value(word.letters.values[i]);
+    if(worker_word_flags::has(flags,worker_word_flags::letter_bands))
+        for(unsigned i=0;i<word.letters.count;++i)output.value(word.letters.values[i]);
 }
 template<class Word>inline WordStyle worker_word_style(const Word& word) noexcept {
     WordStyle style;

@@ -1,4 +1,5 @@
 #include "overlay_view.hpp"
+#include <okuread/prototype/snapshot_limits.hpp>
 #include <winrt/Windows.UI.h>
 #include <winrt/Windows.UI.ViewManagement.h>
 #include <algorithm>
@@ -6,9 +7,37 @@
 
 namespace okuread::native_ui
 {
+namespace
+{
+using okuread::prototype::ShortcutAction;
+// The one map from a strip control to the global shortcut its hints name and
+// the label whose help it extends. Minimize has its own help (minimize_help).
+struct KeyedControl
+{
+    HWND control;
+    ShortcutAction action;
+    const okuread::prototype::WorkflowLabel *label;
+};
+[[nodiscard]] std::array<KeyedControl, 8> keyed_controls(const Application &app)
+{
+    namespace labels = okuread::prototype::workflow_labels;
+    return {{{app.pause_button, ShortcutAction::pause, &labels::pause},
+             {app.refresh, ShortcutAction::refresh, &labels::refresh},
+             {app.auto_button, ShortcutAction::auto_refresh, &labels::auto_refresh},
+             {app.targets, ShortcutAction::click_through, &labels::click_through},
+             {app.show_button, ShortcutAction::show_text, &labels::show_text},
+             {app.more_button, ShortcutAction::settings, &labels::settings},
+             {app.minimize_button, ShortcutAction::show_controls, nullptr},
+             {app.close, ShortcutAction::toggle_overlay, &labels::close_overlay}}};
+}
+} // namespace
+
 std::wstring Application::window_title() const
 {
-    std::wstring title = (shortcut_mask & 1U) ? L"OkuRead — " + preferences.shortcuts[0].chord() : L"OkuRead";
+    using namespace okuread::prototype;
+    std::wstring title = shortcut_registered(shortcut_mask, ShortcutAction::toggle_overlay)
+                             ? L"OkuRead — " + shortcut_of(preferences.shortcuts, ShortcutAction::toggle_overlay).chord()
+                             : L"OkuRead";
     if (screenshots && screenshot_testing)
         title += L" (screenshots allowed)";
     if (diagnostics_enabled)
@@ -78,28 +107,33 @@ void Application::shortcut_hints(unsigned available)
     if (!names)
         return;
     using namespace okuread::prototype;
-    namespace labels = workflow_labels;
     const auto set = [&](HWND control, const MSAAPROPID &property, const std::wstring &value) {
         (void)names->SetHwndPropStr(control, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, value.c_str());
     };
-    const auto hint = [&](HWND control, const WorkflowLabel &lbl, unsigned bit) {
-        const bool enabled = (available & (1U << bit)) != 0;
-        const auto chord = preferences.shortcuts.at(bit).chord();
-        set(control, PROPID_ACC_DESCRIPTION, control_help(lbl, chord, enabled, HelpFor::description));
-        set(control, HelpText_Property_GUID, control_help(lbl, chord, enabled, HelpFor::help_text));
-        set(control, AcceleratorKey_Property_GUID, enabled ? chord : L"");
-    };
-    if (minimize_button)
+    for (const auto &item : keyed_controls(*this))
     {
-        const auto back = minimize_help((available & (1U << 1)) != 0, tray_available, preferences.shortcuts);
-        set(minimize_button, PROPID_ACC_DESCRIPTION, back);
-        set(minimize_button, HelpText_Property_GUID, back);
+        if (!item.control)
+            continue;
+        const bool enabled = shortcut_registered(available, item.action);
+        if (!item.label)
+        {
+            const auto back = minimize_help(enabled, tray_available, preferences.shortcuts);
+            set(item.control, PROPID_ACC_DESCRIPTION, back);
+            set(item.control, HelpText_Property_GUID, back);
+            continue;
+        }
+        const auto chord = shortcut_of(preferences.shortcuts, item.action).chord();
+        set(item.control, PROPID_ACC_DESCRIPTION, control_help(*item.label, chord, enabled, HelpFor::description));
+        set(item.control, HelpText_Property_GUID, control_help(*item.label, chord, enabled, HelpFor::help_text));
+        set(item.control, AcceleratorKey_Property_GUID, enabled ? chord : L"");
     }
-    hint(close, labels::close_overlay, 0);
-    const std::array<HWND, 6> buttons{pause_button, refresh, auto_button, targets, show_button, more_button};
-    const std::array<WorkflowLabel, 6> labels_for{labels::pause, labels::refresh, labels::auto_refresh, labels::click_through, labels::show_text, labels::settings};
-    for (unsigned i = 0; i < buttons.size(); ++i)
-        hint(buttons[i], labels_for[i], static_cast<unsigned>(workflow_shortcuts.size()) + i);
+    // Report an issue has no global shortcut: its help says what it asks first.
+    if (report_button)
+    {
+        const std::wstring help = okuread::prototype::workflow_labels::report_issue.help;
+        set(report_button, PROPID_ACC_DESCRIPTION, help);
+        set(report_button, HelpText_Property_GUID, help);
+    }
 }
 
 void Application::create_hints()
@@ -119,8 +153,14 @@ void Application::create_hints()
         hints = nullptr;
         return;
     }
-    for (const auto control : {pause_button, refresh, auto_button, targets, show_button, more_button, minimize_button, close})
+    const auto tools = keyed_controls(*this);
+    std::array<HWND, std::tuple_size_v<decltype(tools)> + 1> hinted{};
+    std::transform(tools.begin(), tools.end(), hinted.begin(), [](const KeyedControl &item) { return item.control; });
+    hinted.back() = report_button;
+    for (const auto control : hinted)
     {
+        if (!control)
+            continue;
         TOOLINFOW tool{};
         tool.cbSize = TTTOOLINFOW_V2_SIZE;
         tool.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
@@ -160,16 +200,11 @@ std::wstring Application::hint_for(HWND control) const
     using namespace okuread::prototype;
     auto text = control_text(control);
     std::erase(text, L'&');
-    unsigned bit = shortcut_count;
-    const std::array<HWND, 6> buttons{pause_button, refresh, auto_button, targets, show_button, more_button};
-    for (unsigned i = 0; i < buttons.size(); ++i)
-        if (buttons[i] == control)
-            bit = static_cast<unsigned>(workflow_shortcuts.size()) + i;
-    if (control == close) bit = 0;
-    if (control == minimize_button) bit = 1;
-    if (bit == shortcut_count || !(shortcut_mask & (1U << bit)))
+    const auto controls = keyed_controls(*this);
+    const auto item = std::find_if(controls.begin(), controls.end(), [&](const auto &c) { return c.control == control; });
+    if (item == controls.end() || !shortcut_registered(shortcut_mask, item->action))
         return text;
-    const auto chord = preferences.shortcuts[bit].chord();
+    const auto chord = shortcut_of(preferences.shortcuts, item->action).chord();
     if (control == minimize_button && preparation.opened())
         return text + L" (" + chord + L" focuses Cancel)";
     return text + L" (" + chord + (control == minimize_button ? L" shows them again)" : L")");
@@ -207,7 +242,9 @@ HWND Application::resting_focus() const
 std::wstring Application::setup_line() const
 {
     std::wstring line = L"One-time setup";
-    line += (shortcut_mask & (1U << 1)) ? L" · " + preferences.shortcuts[1].chord() + L" for Cancel" : L" · F6 for Cancel";
+    line += okuread::prototype::shortcut_registered(shortcut_mask, ShortcutAction::show_controls)
+                ? L" · " + okuread::prototype::shortcut_of(preferences.shortcuts, ShortcutAction::show_controls).chord() + L" for Cancel"
+                : L" · F6 for Cancel";
     return line;
 }
 
@@ -372,7 +409,10 @@ void Application::preferences_changed(const okuread::prototype::UiSettings &valu
 {
     const bool appearance_changed = value.appearance != preferences.appearance;
     const bool cover_changed = value.cover_letters != preferences.cover_letters;
+    const bool auto_hide_toggled = value.auto_hide_controls != preferences.auto_hide_controls;
     preferences = value;
+    if (auto_hide_toggled)
+        auto_hide_changed();
     if (cover_changed)
     {
         SetPropW(root, L"OkuRead.App.CoverLetters", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(value.cover_letters)));
@@ -439,6 +479,8 @@ void Application::place_toolbar_controls()
     place(brand_label, toolbar.brand);
     place(pause_button, toolbar.pause);
     place(minimize_button, toolbar.minimize);
+    if (report_button)
+        place(report_button, toolbar.report);
     if (testing_label && !testing_notice().empty())
         place(testing_label, testing_box);
     const std::array<HWND, 3> commands{refresh, more_button, close};
@@ -503,8 +545,11 @@ void Application::layout_toolbar()
         }
         in.close_size = std::max(style.scale(28), in.brand_height + style.scale(4));
         in.close_floor = style.scale(28);
+        in.report = report_button != nullptr;
         const auto status_value = control_text(status);
-        in.status_width = std::max<int>(text_extent(dc, L"Ready \u00b7 65536 words").cx, std::min<int>(text_extent(dc, status_value).cx, text_extent(dc, L"Ready \u00b7 65536 words").cx * 2));
+        const auto longest = L"Ready \u00b7 " + std::to_wstring(snapshot_limits::recognized_words) + L" words";
+        const auto base_width = text_extent(dc, longest).cx;
+        in.status_width = std::clamp(text_extent(dc, status_value).cx, base_width, 2 * base_width);
         status_line = text_extent(dc, L"M").cy;
         in.status_row_height = status_line;
         in.status_height = [&](int width) { return text_extent(dc, status_value, std::max(width, 1)).cy; };
@@ -578,7 +623,7 @@ void Application::rescale_controls(int dpi)
     const auto previous_brand = brand_font;
     if (next_brand)
         brand_font = next_brand;
-    for (const auto child : {status, testing_label, refresh, pause_button, more_button, minimize_button, close, auto_button, targets, show_button})
+    for (const auto child : {status, testing_label, refresh, pause_button, more_button, minimize_button, report_button, close, auto_button, targets, show_button})
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
     SendMessageW(brand_label, WM_SETFONT, reinterpret_cast<WPARAM>(brand_font ? brand_font : font), FALSE);
     hint_style();

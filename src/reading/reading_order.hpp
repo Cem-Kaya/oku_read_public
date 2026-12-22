@@ -50,7 +50,9 @@ class PageOrder {
                 if(count>votes) { votes=count;c.paper=row.paper; }
             }
         }
-        if(votes*2<ids.size())c.paper=ReadingRow::unknown;
+        // Alternating row stripes can split a column evenly. Then neither
+        // colour is the paper of the column.
+        if(votes*2<=ids.size())c.paper=ReadingRow::unknown;
         c.prose=phrases*2>=ids.size();
         std::sort(heights.begin(),heights.end());
         c.height=heights[heights.size()/2];

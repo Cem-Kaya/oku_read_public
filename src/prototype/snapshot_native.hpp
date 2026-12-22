@@ -10,9 +10,11 @@
 //                                      OAN1 packet assembly for --native-app-stdout)
 // Implemented in src/prototype/snapshot_native.cpp.
 #include "protocol.hpp"
+#include "reading_confidence.hpp"
 #include "source_lines.hpp"
 #include "text_policy_native.hpp"
 #include <okuread/prototype/ink_cover.hpp>
+#include <okuread/prototype/native_snapshot_wire.hpp>
 #include <okuread/display/geometry.hpp>
 #include <algorithm>
 #include <array>
@@ -28,7 +30,7 @@ namespace okuread::native_decode {
 unsigned snapshot_error_code(std::string_view message) noexcept;
 
 struct Word {
-    std::wstring text; // UTF-16 units (wchar_t is two bytes on Windows)
+    text_string text; // UTF-16 units (okuread/prototype/text_unit.hpp)
     std::array<float, 8> quad{};
     float confidence{}, curve_error{};
     bool verification{}, from_curve{}, geometry_valid{true}, ink_fitted{}, has_colors{};
@@ -56,7 +58,7 @@ struct Word {
         return {(double)x, (double)y, (double)x + (double)w, (double)y + (double)h, w <= 0 || h <= 0};
     }
     bool can_read(bool include_uncertain = false) const {
-        return include_uncertain || (!verification && confidence >= .8F);
+        return include_uncertain || verified_reading(confidence, verification);
     }
     bool can_draw() const { return can_read() && geometry_valid && ink_fitted; }
 };
@@ -71,7 +73,7 @@ struct Snapshot {
 };
 
 Snapshot decode_snapshot(prototype::ipc::Reader& r);
-std::wstring reading_text(const Snapshot& snapshot, bool uncertain);
+text_string reading_text(const Snapshot& snapshot, bool uncertain);
 
 struct Coverage {
     unsigned monitors{}, recognized_words{}, displayed_words{}, displayed_lines{};
@@ -83,7 +85,7 @@ struct Coverage {
                invalid_box_words + overlap_words + budget_words;
     }
     void validate() const {
-        if (!monitors || monitors > 32 || recognized_words > 65536 ||
+        if (!monitors || monitors > snapshot_limits::monitors || recognized_words > native_snapshot_wire::maximum_recognized_words ||
             displayed_words + omitted_words() != recognized_words ||
             displayed_words > reading_fixture::maximum_source_batch_words ||
             displayed_lines > reading_fixture::maximum_source_lines || reading_only_words > displayed_words ||
@@ -96,24 +98,24 @@ struct Export {
     Coverage coverage;
 };
 
-Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool best_effort = false);
+Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
+                           bool best_effort = false, bool preserve_unfitted_quad = false);
 std::vector<reading_fixture::SourceLine> source_candidates(const Snapshot& snapshot);
 std::vector<std::byte> source_line(const Snapshot& snapshot);
 
-// OAN1 packet assembly identical to snapshot_check --native-app-stdout.
-inline constexpr std::uint32_t oan1_magic = 0x314e414f;
-inline constexpr std::size_t maximum_document_characters = 524288;
-struct Oan1Header {
-    std::uint32_t magic{oan1_magic}, source_bytes{}, document_characters{}, recognized{}, uncertain{}, words{}, lines{}, reserved{};
-    std::uint64_t session{}, request{};
-};
-static_assert(sizeof(Oan1Header) == 48);
-static_assert(sizeof(wchar_t) == 2);
+// OAN1 packet assembly identical to snapshot_check --native-app-stdout,
+// using the authoritative wire contract in native_snapshot_wire.hpp.
+inline constexpr std::uint32_t oan1_magic = native_snapshot_wire::snapshot_magic;
+inline constexpr std::size_t maximum_document_characters = native_snapshot_wire::maximum_document_characters;
+inline constexpr std::uint32_t maximum_recognized_words = native_snapshot_wire::maximum_recognized_words;
+using Oan1Header = native_snapshot_wire::Header;
+static_assert(sizeof(Oan1Header) == native_snapshot_wire::header_bytes);
+static_assert(sizeof(text_unit) == native_snapshot_wire::document_character_bytes);
 
 struct EncodedAppStdout {
     int code{}; // 0 ok, 2 document exceeds bound (mirrors oracle exit 2)
     std::vector<std::byte> bytes;
 };
-EncodedAppStdout encode_app_stdout(const Snapshot& value);
+EncodedAppStdout encode_app_stdout(const Snapshot& value, bool best_effort = true);
 
 } // namespace okuread::native_decode

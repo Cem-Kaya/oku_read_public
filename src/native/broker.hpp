@@ -15,6 +15,9 @@ namespace okuread::native_app {
 inline constexpr UINT model_preload_message=WM_APP+142;
 inline constexpr UINT model_residency_message=WM_APP+149;
 inline constexpr UINT model_preparation_message=WM_APP+157;
+// A first read that prepares models is stopped after this long. Each finished
+// model is saved, so the next read continues from there.
+inline constexpr std::chrono::milliseconds maximum_preparation=std::chrono::minutes(40);
 struct PreparationUpdate {RequestToken token;prototype::PreparationProgress progress;};
 // GPU/decoder I/O and deadlines never run on a window/provider thread.
 class Broker final {
@@ -40,7 +43,7 @@ public:
     Broker(HWND owner,std::filesystem::path directory,std::wstring fixture={},unsigned budget=1536,
            std::chrono::milliseconds request_budget=std::chrono::milliseconds(120000),std::function<bool()> before_read={},
            bool keep_models=true,bool preload=false,std::function<bool()> composition_barrier={},prototype::ModelRetention retention={},
-           std::chrono::milliseconds preparation_budget=std::chrono::minutes(20),bool extra_models=true);
+           std::chrono::milliseconds preparation_budget=maximum_preparation,bool extra_models=true);
     ~Broker();
     Broker(const Broker&)=delete;Broker& operator=(const Broker&)=delete;
     void read(RequestToken token,HWND source);

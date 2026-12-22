@@ -509,7 +509,7 @@ struct Window {
         refresh=CreateWindowExW(0,L"BUTTON",labels::refresh.text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_MULTILINE,0,0,1,1,root,reinterpret_cast<HMENU>(1005),type.hInstance,nullptr);
         close=CreateWindowExW(0,L"BUTTON",labels::close_overlay.text,WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_MULTILINE,0,0,1,1,root,reinterpret_cast<HMENU>(1002),type.hInstance,nullptr);
         require(summary && edit && size_status && smaller && larger && refresh && close,"Reading controls failed.");
-        require(SendMessageW(edit,EM_SETTEXTMODE,TM_PLAINTEXT,0)==0,"Reading plain-text mode failed.");SendMessageW(edit,EM_SETUNDOLIMIT,0,0);SendMessageW(edit,EM_EXLIMITTEXT,0,524289);
+        require(SendMessageW(edit,EM_SETTEXTMODE,TM_PLAINTEXT,0)==0,"Reading plain-text mode failed.");SendMessageW(edit,EM_SETUNDOLIMIT,0,0);SendMessageW(edit,EM_EXLIMITTEXT,0,static_cast<LPARAM>(okuread::native_snapshot_wire::maximum_document_characters+1));
         require(SetWindowTextW(edit,text.c_str())!=FALSE,"Reading text publication failed.");
         if(SUCCEEDED(CoCreateInstance(CLSID_AccPropServices,nullptr,CLSCTX_INPROC_SERVER,__uuidof(IAccPropServices),names.put_void()))){
             (void)names->SetHwndPropStr(edit,static_cast<DWORD>(OBJID_CLIENT),CHILDID_SELF,PROPID_ACC_NAME,no_text()?labels::document_status_name:labels::document_text_name);
@@ -603,9 +603,9 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
     try{
         Window window;window.points=points;window.default_points=default_points;window.isolated=isolated;window.placed=placed;window.text_scale=text_scale;window.place=place;auto exact=[](void* out,std::size_t n){auto* cursor=static_cast<std::byte*>(out);while(n){DWORD got{};if(!ReadFile(GetStdHandle(STD_INPUT_HANDLE),cursor,static_cast<DWORD>(std::min<std::size_t>(n,65536)),&got,nullptr) || !got)return false;cursor+=got;n-=got;}return true;};
         require(exact(&window.header,sizeof(window.header)),"Reading header missing.");auto& h=window.header;
-        require(h.magic==0x33444e4f && h.characters && h.characters<=524288 && h.owner_pid && h.owner_window && h.generation && (h.flags&~(document_flags_all|okuread::prototype::document_failure_mask|document_flag_quiet_capture))==0 && (!(h.flags&document_flag_quiet_capture) || (h.flags&1U)) && (!(h.flags&okuread::prototype::document_failure_mask) || okuread::prototype::document_failure(h.flags)) && h.words<=h.characters && h.lines<=h.characters,"Reading header invalid.");
+        require(h.magic==0x33444e4f && h.characters && h.characters<=okuread::native_snapshot_wire::maximum_document_characters && h.owner_pid && h.owner_window && h.generation && (h.flags&~(document_flags_all|okuread::prototype::document_failure_mask|document_flag_quiet_capture))==0 && (!(h.flags&document_flag_quiet_capture) || (h.flags&1U)) && (!(h.flags&okuread::prototype::document_failure_mask) || okuread::prototype::document_failure(h.flags)) && h.words<=h.characters && h.lines<=h.characters,"Reading header invalid.");
         DWORD pid{};GetWindowThreadProcessId(reinterpret_cast<HWND>(h.owner_window),&pid);require(pid==h.owner_pid,"Reading owner unavailable.");
-        window.text.resize(h.characters);require(exact(window.text.data(),window.text.size()*2),"Reading text truncated.");
+        window.text.resize(h.characters);require(exact(window.text.data(),window.text.size()*okuread::native_snapshot_wire::document_character_bytes),"Reading text truncated.");
         require(valid_document_text(window.text),"Reading text invalid.");
         require(SUCCEEDED(OleInitialize(nullptr)),"Reading accessibility unavailable.");window.apartment=true;return window.run();
     }catch(...){return 2;}

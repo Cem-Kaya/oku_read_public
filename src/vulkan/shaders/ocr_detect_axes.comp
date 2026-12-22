@@ -1,0 +1,50 @@
+#version 450
+// Pass 4 of Vulkan detector post-processing (counterpart of axes() in
+// cuda/ocr_detect_post.cu). Computes each component's principal axis using
+// high-precision double moments reconstructed from (lo, hi) pairs.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) buffer Components {
+    Component comps[];
+};
+
+layout(push_constant) uniform Params {
+    int n;
+} p;
+
+double from_s64(uint lo, uint hi) {
+    return double(int(hi)) * 4294967296.0 + double(lo);
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.n || comps[i].n < 9) {
+        return;
+    }
+    double count = double(comps[i].n);
+    double x = from_s64(comps[i].x_lo, comps[i].x_hi);
+    double y = from_s64(comps[i].y_lo, comps[i].y_hi);
+    double xx = from_s64(comps[i].xx_lo, comps[i].xx_hi);
+    double yy = from_s64(comps[i].yy_lo, comps[i].yy_hi);
+    double xy = from_s64(comps[i].xy_lo, comps[i].xy_hi);
+
+    double num = 2.0 * (xy - x * y / count);
+    double den = (xx - x * x / count) - (yy - y * y / count);
+    float a = 0.5 * atan(float(num), float(den));
+    comps[i].c = cos(a);
+    comps[i].s = sin(a);
+}

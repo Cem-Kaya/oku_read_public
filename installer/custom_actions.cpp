@@ -72,15 +72,15 @@ fs::path assets_root(HANDLE token) {
     fs::path result=fs::path(value)/L"OkuRead/assets";CoTaskMemFree(value);ordinary_ancestors(result);return result;
 }
 struct Context {
-    std::string id;fs::path root,application;std::wstring sid;bool interactive{},prepare_gpu{},extra_models{true},save_extra_models{};
+    std::string id;fs::path root,application;std::wstring sid;bool interactive{},prepare_gpu{},extra_models{true},save_extra_models{},keep_plans{};
 };
 Context context(MSIHANDLE session) {
     const auto value=property(session,L"CustomActionData");std::vector<std::wstring> fields;size_t offset{};
     for(size_t i=0;i<=value.size();++i)if(i==value.size() || value[i]==L'\n'){fields.push_back(value.substr(offset,i-offset));offset=i+1;}
-    require(fields.size()==8 && (fields[7]==L"0" || fields[7]==L"1") && (fields[6]==L"0" || fields[6]==L"1") && (fields[4]==L"0" || fields[4]==L"1") && (fields[5]==L"0" || fields[5]==L"1"),"Invalid installer transaction data.");
+    require(fields.size()==9 && (fields[8]==L"0" || fields[8]==L"1") && (fields[7]==L"0" || fields[7]==L"1") && (fields[6]==L"0" || fields[6]==L"1") && (fields[4]==L"0" || fields[4]==L"1") && (fields[5]==L"0" || fields[5]==L"1"),"Invalid installer transaction data.");
     require(fields[0].size()==32 && fields[0].find_first_not_of(L"0123456789abcdef")==std::wstring::npos,"Invalid installer transaction identity.");
     std::string id;for(const auto c:fields[0])id.push_back(static_cast<char>(c));
-    Context c{std::move(id),fields[1],fields[2],fields[3],fields[4]==L"1",fields[5]==L"1",fields[6]==L"1",fields[7]==L"1"};
+    Context c{std::move(id),fields[1],fields[2],fields[3],fields[4]==L"1",fields[5]==L"1",fields[6]==L"1",fields[7]==L"1",fields[8]==L"1"};
     require(installation::generation_id(c.id),"Invalid installer transaction identity.");
     auto token=user_token();require(token_sid(token.get())==c.sid && assets_root(token.get())==c.root,"Setup will not use a different user's folders.");
     ordinary_ancestors(c.application);require(c.application.is_absolute(),"Invalid installation folder.");return c;
@@ -199,8 +199,11 @@ extern "C" __declspec(dllexport) UINT __stdcall ScheduleModels(MSIHANDLE session
         require(prepare.empty() || prepare==L"0" || prepare==L"1","Invalid GPU preparation option.");
         const auto extras=property(session,L"OKUREAD_EXTRA_MODELS");
         const auto option=property(session,L"REMOVE")==L"ALL"?ExtraModelsOption{true,false}:extra_models_option(root,extras);
+        // Repair must be able to replace a plan that no longer works, so it
+        // prepares them all again. Updates keep them.
+        const bool repair=!property(session,L"REINSTALL").empty();
         const auto id=new_id();const std::wstring wide(id.begin(),id.end());
-        const auto data=wide+L"\n"+root.native()+L"\n"+application+L"\n"+sid+L"\n"+(interactive?L"1":L"0")+L"\n"+(prepare==L"1"?L"1":L"0")+L"\n"+(option.enabled?L"1":L"0")+L"\n"+(option.persist?L"1":L"0");
+        const auto data=wide+L"\n"+root.native()+L"\n"+application+L"\n"+sid+L"\n"+(interactive?L"1":L"0")+L"\n"+(prepare==L"1"?L"1":L"0")+L"\n"+(option.enabled?L"1":L"0")+L"\n"+(option.persist?L"1":L"0")+L"\n"+(repair?L"0":L"1");
         for(const auto name:{L"InstallModels",L"RollbackModels",L"CommitModels",L"RemoveModels"})set_property(session,name,data);
     });
 }
@@ -212,7 +215,7 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
         struct Unlock{HANDLE value;~Unlock(){ReleaseMutex(value);}} unlock{lock.get()};
         const auto started=std::chrono::steady_clock::now();
         bool cancel_requested=false;const Cancel cancel=[&]{
-            require(std::chrono::steady_clock::now()-started<std::chrono::minutes(20),"Model installation exceeded its time budget. Retry with a working connection.");
+            require(std::chrono::steady_clock::now()-started<std::chrono::minutes(40),"Model installation exceeded its time budget. Retry with a working connection.");
             if(!cancel_requested)cancel_requested=!pump(session);return cancel_requested;
         };
         auto transaction=Transaction::begin(c.root,c.id);
@@ -237,11 +240,13 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
         const auto optional=install_optional(transaction.generation(),c.extra_models,[&](const Asset& asset){fetch(asset,true);});
         for(const auto& asset:assets)fetch(asset,false);
         copy_verified(c.application/L"setup/dictionary.bin",transaction.generation()/dictionary.relative,dictionary,cancel);
+        unsigned kept{};
+        if(c.keep_plans && !transaction.previous.empty()){status(session,L"Keeping prepared GPU engines");kept=keep_prepared_plans(previous,transaction.generation(),cancel);}
         if(c.prepare_gpu){run_helper(session,c,L"prepare",cancel);run_helper(session,c,L"inspect",cancel);}
         if(c.save_extra_models)transaction.save_extra_models(c.extra_models);
         status(session,L"Optional Tiny detector: "+std::wstring(optional[0]?L"installed":L"unavailable")+L"; optional Small recognizer: "+(optional[1]?L"installed":L"unavailable"));
         cancelled(cancel);write_new(transaction.generation()/L"ready.txt",std::string(manifest_id)+"\nready\n");
-        status(session,L"Activating verified Medium models");transaction.publish();status(session,c.prepare_gpu?L"Medium models and GPU engines are ready.":L"Medium models are installed. GPU engines will be prepared offline on first read.");
+        status(session,L"Activating verified Medium models");transaction.publish();status(session,c.prepare_gpu?L"Medium models and GPU engines are ready.":L"Medium models are installed. Kept "+std::to_wstring(kept)+L" prepared GPU engines; any missing ones will be prepared offline on first read.");
     });
 }
 extern "C" __declspec(dllexport) UINT __stdcall RollbackModels(MSIHANDLE session) {

@@ -37,32 +37,7 @@ set(OKUREAD_TENSORRT_DIR "${_okuread_trt_default}" CACHE PATH "Global TensorRT S
 if(NOT OKUREAD_TENSORRT_DIR OR NOT EXISTS "${OKUREAD_TENSORRT_DIR}/include/NvInfer.h")
   message(FATAL_ERROR "TensorRT SDK headers (include/NvInfer.h) not found. Set TENSORRT_ROOT or -DOKUREAD_TENSORRT_DIR=<path>.")
 endif()
-add_library(oku_read_ocr_kernels STATIC
-  cuda/ocr_detect_input.cu
-  cuda/ocr_detect_post.cu
-  cuda/ocr_recognize.cu
-  cuda/ocr_palette.cu
-  cuda/ocr_ink_cover.cu
-  cuda/ocr_ink_fit.cu
-  cuda/verified_ocr_hash.cu
-  cuda/verified_source_hash.cu
-  cuda/verified_spatial_hash.cu)
-set_target_properties(oku_read_ocr_kernels PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
-list(LENGTH CMAKE_CUDA_ARCHITECTURES _okuread_cuda_arch_count)
-if(_okuread_cuda_arch_count GREATER 1)
-  target_compile_options(oku_read_ocr_kernels PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:SHELL:--threads ${_okuread_cuda_arch_count}>)
-  cmake_host_system_information(RESULT _okuread_logical_cores QUERY NUMBER_OF_LOGICAL_CORES)
-  math(EXPR _okuread_cuda_pool_depth "${_okuread_logical_cores} / ${_okuread_cuda_arch_count}")
-  if(_okuread_cuda_pool_depth LESS 1)
-    set(_okuread_cuda_pool_depth 1)
-  endif()
-  set_property(GLOBAL APPEND PROPERTY JOB_POOLS "okuread_cuda=${_okuread_cuda_pool_depth}")
-  set_target_properties(oku_read_ocr_kernels PROPERTIES JOB_POOL_COMPILE okuread_cuda)
-endif()
-target_include_directories(oku_read_ocr_kernels PUBLIC include)
-target_include_directories(oku_read_ocr_kernels PRIVATE src/prototype)
-target_compile_definitions(oku_read_ocr_kernels PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-target_link_libraries(oku_read_ocr_kernels PUBLIC CUDA::cudart_static user32)
+include("${CMAKE_CURRENT_LIST_DIR}/OcrKernels.cmake")
 add_library(oku_read_ocr_engine STATIC
   src/prototype/engine.cpp
   src/prototype/pipeline.cpp
@@ -102,7 +77,7 @@ if(Qt6_FOUND)
   add_custom_command(TARGET oku_read_image_diagnostic POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different $<TARGET_RUNTIME_DLLS:oku_read_image_diagnostic> $<TARGET_FILE_DIR:oku_read_image_diagnostic> COMMAND_EXPAND_LISTS)
 
   add_executable(oku_read_snapshot_check tools/prototype/snapshot_check_main.cpp)
-  target_include_directories(oku_read_snapshot_check PRIVATE src/prototype src/native src/reading tools/prototype/minimal_reading)
+  target_include_directories(oku_read_snapshot_check PRIVATE src/prototype src/reading tools/prototype/minimal_reading)
   target_link_libraries(oku_read_snapshot_check PRIVATE oku_read_core Qt6::Gui)
   add_custom_command(TARGET oku_read_snapshot_check POST_BUILD COMMAND "${CMAKE_COMMAND}" -E copy_if_different $<TARGET_RUNTIME_DLLS:oku_read_snapshot_check> $<TARGET_FILE_DIR:oku_read_snapshot_check> COMMAND_EXPAND_LISTS)
 else()
@@ -159,7 +134,7 @@ if(OKUREAD_BUILD_TESTS)
 
   # Only generated, private-app scenarios belong to the isolated-ui selection.
   # Scheduled across CTest-allocated private desktops (1 per active journey).
-  foreach(scenario snapshot document close_paths hotkey_toggle refresh_timeout pause_ready auto_retained auto_stops settings_persist settings_shortcuts settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225)
+  foreach(scenario snapshot document close_paths hotkey_toggle refresh_timeout pause_ready auto_retained auto_stops settings_persist settings_shortcuts settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225 report_issue)
     add_test(NAME native_runtime_${scenario} COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/prototype/native_runtime_test.py" --directory "$<TARGET_FILE_DIR:oku_read>" --case ${scenario})
     set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS "headless;isolated-ui" SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_GROUPS "desktops:1")
   endforeach()

@@ -19,8 +19,8 @@ inline bool fitted_word_covers_reading_fragment(const SourceWord& fragment,const
        fragment.text.empty() || fragment.text.size()>2 || whole.text.size()<fragment.text.size()+3 ||
        !whole.has_quad || !whole.can_draw() || whole.drawing==SourceWord::Drawing::curved ||
        whole.box.width<3LL*fragment.box.width || whole.box.height<2LL*fragment.box.height)return false;
-    const auto fold=[](wchar_t c){return c>=L'A' && c<=L'Z'?wchar_t(c+(L'a'-L'A')):c;};
-    for(const auto c:fragment.text)if(fold(c)<L'a' || fold(c)>L'z')return false;
+    const auto fold=[](text_unit c){return c>=OKUREAD_TEXT('A') && c<=OKUREAD_TEXT('Z')?text_unit(c+(OKUREAD_TEXT('a')-OKUREAD_TEXT('A'))):c;};
+    for(const auto c:fragment.text)if(fold(c)<OKUREAD_TEXT('a') || fold(c)>OKUREAD_TEXT('z'))return false;
     bool agrees=false;
     for(size_t i=0;i+fragment.text.size()<=whole.text.size();++i) {
         bool equal=true;for(size_t j=0;j<fragment.text.size();++j)equal=equal && fold(fragment.text[j])==fold(whole.text[i+j]);
@@ -74,7 +74,7 @@ inline bool fitted_word_covers_partial_reading(const SourceWord& part,const Sour
     }
     const double whole_height=(std::hypot(q[6]-q[0],q[7]-q[1])+std::hypot(q[4]-q[2],q[5]-q[3]))*.5;
     if(part.box.height<.6*whole_height || part.box.height>1.4*whole_height)return false;
-    const auto fold=[](wchar_t c){return c>=L'A' && c<=L'Z'?wchar_t(c+(L'a'-L'A')):c;};
+    const auto fold=[](text_unit c){return c>=OKUREAD_TEXT('A') && c<=OKUREAD_TEXT('Z')?text_unit(c+(OKUREAD_TEXT('a')-OKUREAD_TEXT('A'))):c;};
     for(size_t i=0;i+part.text.size()<=whole.text.size();++i) {
         bool equal=true;for(size_t j=0;equal && j<part.text.size();++j)equal=fold(part.text[j])==fold(whole.text[i+j]);
         if(equal)return true;
@@ -114,7 +114,7 @@ inline bool preserve_horizontal_fringe_drawing(const SourceWord& original,Source
     for(unsigned i=0;i<4;++i)
         if(original.quad[2*i]<-.5001 || original.quad[2*i]>a.width+.5001)return false;
     // Restrict this prototype rescue to ordinary horizontal text baselines.
-    for(const auto edge:{std::pair{0U,1U},std::pair{3U,2U}}) {
+    for(const auto& edge:{std::pair{0U,1U},std::pair{3U,2U}}) {
         const auto dx=original.quad[edge.second*2]-original.quad[edge.first*2];
         const auto dy=original.quad[edge.second*2+1]-original.quad[edge.first*2+1];
         if(dx<=0 || std::abs(dy)*4>dx)return false;

@@ -3,7 +3,12 @@
 #include <okuread/ocr/artifacts.hpp>
 #include <okuread/ocr/install_paths.hpp>
 #include <okuread/analysis/color.hpp>
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -21,6 +26,13 @@ using namespace okuread;
 #define CHECK(...) do { if (!(__VA_ARGS__)) throw std::runtime_error("Check failed at line " + std::to_string(__LINE__) + ": " #__VA_ARGS__); } while(false)
 template<class F> void throws(F&& f) { bool did = false; try { f(); } catch (const std::exception&) { did = true; } CHECK(did); }
 std::span<const std::byte> bytes(const std::string& value) { return std::as_bytes(std::span(value.data(),value.size())); }
+unsigned long process_id() {
+#ifdef _WIN32
+    return GetCurrentProcessId();
+#else
+    return static_cast<unsigned long>(::getpid());
+#endif
+}
 
 void geometry() {
     for (int length : {1, 2, 16, 31, 32, 33, 64, 480, 959, 960, 961, 1080, 1440, 1919, 1920, 1921, 2160, 2560, 3440, 3840, 5120, 7680, 15360, 30719, 30720}) {
@@ -142,7 +154,7 @@ void hashes_cache_precision() {
 void atomic_publication() {
     const auto stamp=std::chrono::steady_clock::now().time_since_epoch().count();
     const auto root=okuread::installation::evidence_root() / L"artifact-tests" /
-        (std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(stamp));
+        (std::to_wstring(process_id())+L"-"+std::to_wstring(stamp));
     const std::string payload="private synthetic artifact fixture";
     ArtifactIdentity id{sha256(bytes("fixed recipe/runtime/model/gpu")),sha256(bytes(payload)),payload.size()};
     std::atomic<unsigned> created{},same{},refused{};
@@ -157,6 +169,7 @@ void atomic_publication() {
     CHECK(created==1 && same==7 && refused==0);
     const auto destination=root/(hex_digest(id.recipe)+"-"+hex_digest(id.content)+".plan");
     CHECK(verify_artifact(destination,id,1024)); CHECK(!verify_artifact(destination,id,1));
+#ifdef _WIN32
     // The published name is visible while the winning rename still owns
     // DELETE access. A losing publisher must wait for that handle to close.
     const auto rename_handle=CreateFileW(destination.c_str(),DELETE,
@@ -167,6 +180,9 @@ void atomic_publication() {
     const auto after_rename=publish_artifact(root,id,bytes(payload),1024);
     rename_finishes.join();
     CHECK(after_rename==Publication::identical_destination);
+#else
+    CHECK(publish_artifact(root,id,bytes(payload),1024)==Publication::identical_destination);
+#endif
     const auto receipt=hash_file(destination,1024);
     CHECK(receipt.content==id.content && receipt.size==payload.size());
     throws([&]{(void)hash_file(destination,payload.size()-1);});
@@ -185,11 +201,37 @@ void atomic_publication() {
     }
     {std::ofstream empty(root/"empty",std::ios::binary);}
     throws([&]{(void)hash_file(root/"empty",1024);});
+#ifdef _WIN32
     const auto locked=CreateFileW(destination.c_str(),GENERIC_WRITE,FILE_SHARE_READ,nullptr,OPEN_EXISTING,0,nullptr);
     CHECK(locked!=INVALID_HANDLE_VALUE);
     throws([&]{(void)hash_file(destination,1024);});
     CHECK(publish_artifact(root,id,bytes(payload),1024)==Publication::refused);
     CloseHandle(locked);
+#else
+    // Linux cannot deny writers. It refuses links and special files in their
+    // place, and never replaces a published name.
+    const auto link=root/"link.plan";
+    std::filesystem::create_symlink(destination,link);
+    throws([&]{(void)hash_file(link,1024);});
+    CHECK(!verify_artifact(link,id,1024));
+    const auto fifo=root/"fifo";
+    CHECK(::mkfifo(fifo.c_str(),0600)==0);
+    throws([&]{(void)hash_file(fifo,1024);}); // refused without blocking
+    std::filesystem::create_directories(root/"real-root");
+    std::filesystem::create_directory_symlink(root/"real-root",root/"linked-root");
+    CHECK(publish_artifact(root/"linked-root",id,bytes(payload),1024)==Publication::refused);
+    CHECK(publish_artifact(root/"linked-root/",id,bytes(payload),1024)==Publication::refused);
+    CHECK(publish_artifact(root/"linked-root"/".",id,bytes(payload),1024)==Publication::refused);
+    CHECK(std::filesystem::is_empty(root/"real-root"));
+    std::filesystem::create_directory_symlink(root/"missing-root",root/"dangling-root");
+    CHECK(publish_artifact(root/"dangling-root",id,bytes(payload),1024)==Publication::refused);
+    CHECK(!std::filesystem::exists(root/"missing-root"));
+    auto other=id;other.recipe[0]^=1;
+    const auto other_destination=root/(hex_digest(other.recipe)+"-"+hex_digest(other.content)+".plan");
+    std::filesystem::create_symlink(destination,other_destination);
+    CHECK(publish_artifact(root,other,bytes(payload),1024)==Publication::refused);
+    CHECK(std::filesystem::is_symlink(other_destination));
+#endif
     auto bad=id;bad.content[0]^=1; CHECK(publish_artifact(root,bad,bytes(payload),1024)==Publication::refused);
     {std::ofstream file(destination,std::ios::binary|std::ios::trunc);file<<"tampered";}
     CHECK(!verify_artifact(destination,id,1024));

@@ -1,8 +1,12 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <shlobj.h>
 #ifdef small
 #undef small
+#endif
+#else
+#include <cstdlib>
 #endif
 #include <filesystem>
 #include <fstream>
@@ -16,6 +20,7 @@ inline constexpr std::string_view medium_manifest="okuread-medium-20261103-v1";
 inline bool generation_id(std::string_view value){
     return value.size()==32 && value.find_first_not_of("0123456789abcdef")==std::string_view::npos;
 }
+#ifdef _WIN32
 inline void ordinary_path(const std::filesystem::path& path){
     if(!path.is_absolute() || path.native().starts_with(L"\\\\"))throw std::runtime_error("OkuRead requires ordinary local model folders. Repair OkuRead in Installed apps.");
     auto current=path.root_path();
@@ -70,6 +75,26 @@ inline std::filesystem::path env_path(const wchar_t* name){
     if(!count || count>=32768)return {};
     return std::filesystem::path(value).lexically_normal();
 }
+#else
+// Linux development layout only. The installed (packaged) Linux layout is not
+// decided yet; see docs/decisions/0028-linux-build.md.
+inline std::filesystem::path module_directory(){
+    std::error_code ec;
+    const auto executable=std::filesystem::read_symlink("/proc/self/exe",ec);
+    if(ec || !executable.is_absolute())throw std::runtime_error("OkuRead's application folder is unavailable.");
+    return executable.parent_path();
+}
+inline std::filesystem::path env_path(const wchar_t* name){
+    std::string narrow;
+    for(auto* c=name;*c;++c){
+        if(*c<=0 || *c>0x7f)return {};
+        narrow.push_back(static_cast<char>(*c));
+    }
+    const char* value=std::getenv(narrow.c_str());
+    if(!value || !*value)return {};
+    return std::filesystem::path(value).lexically_normal();
+}
+#endif
 inline std::filesystem::path work_root(){
     if(const auto override_root=env_path(L"OKUREAD_WORK_DIR");!override_root.empty())return override_root;
     // Derive `<work>` from `<work>/build/<preset>/<exe>` so moving or deleting
@@ -113,6 +138,9 @@ inline std::filesystem::path worktree_common_work(const std::filesystem::path& l
 }
 inline std::filesystem::path data_root(){
 #ifdef OKUREAD_INSTALLED_LAYOUT
+#ifndef _WIN32
+#error "OkuRead has no installed Linux layout yet; build Linux without OKUREAD_INSTALLED_LAYOUT."
+#endif
     return installed_data_root(user_root());
 #else
     if(const auto override_assets=env_path(L"OKUREAD_ASSETS_DIR");!override_assets.empty())return override_assets;
@@ -127,6 +155,7 @@ inline std::filesystem::path evidence_root(){
     return work_root()/L"evidence";
 }
 inline bool is_under_evidence(const std::filesystem::path& candidate){
+#ifdef _WIN32
     if(candidate.empty())return false;
     auto normalized=candidate.lexically_normal();
     normalized.make_preferred();
@@ -137,7 +166,17 @@ inline bool is_under_evidence(const std::filesystem::path& candidate){
     auto prefix=base.wstring();
     if(!prefix.empty() && prefix.back()!=L'\\')prefix.push_back(L'\\');
     return text.size()>prefix.size() && _wcsnicmp(text.c_str(),prefix.c_str(),prefix.size())==0;
+#else
+    // Linux paths are case-sensitive.
+    if(candidate.empty() || !candidate.is_absolute())return false;
+    const auto text=candidate.lexically_normal().native();
+    if(text.find("..")!=std::string::npos)return false;
+    auto prefix=evidence_root().lexically_normal().native();
+    if(!prefix.empty() && prefix.back()!='/')prefix.push_back('/');
+    return text.size()>prefix.size() && text.compare(0,prefix.size(),prefix)==0;
+#endif
 }
+#ifdef _WIN32
 inline std::filesystem::path tensorrt_bin(const std::filesystem::path& development_data){
 #ifdef OKUREAD_INSTALLED_LAYOUT
     (void)development_data;return module_directory()/L"runtime";
@@ -166,4 +205,5 @@ inline std::filesystem::path cuda_bin(const std::filesystem::path& development_d
     throw std::runtime_error("CUDA runtime directory not found. Set CUDA_PATH to your global CUDA Toolkit folder.");
 #endif
 }
+#endif
 } // namespace okuread::installation

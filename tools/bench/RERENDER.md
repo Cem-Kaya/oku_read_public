@@ -84,6 +84,10 @@ suites use OCR and text-only masks. A region can cover a caption or a
 whole card. Outlines and simulated motion trails count as text ink.
 The controls without lettering check for unwanted painting.
 
+Use `--suite slanted-lines` for 50 tilted cards, pages and posters with
+several lines each. One region covers the text of an image, so centre and
+size errors describe the whole block. This suite needs an OCR mode.
+
 Use `--suite core` to retain the original 48 cases (38 with a known layout).
 Use `--suite screens` for seven monitor-sized pages, including portrait,
 ultrawide and 4K examples. All seven have known layouts.

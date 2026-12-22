@@ -1,0 +1,87 @@
+#version 450
+// Vulkan compute counterpart of normalize() in cuda/ocr_detect_input.cu.
+// Samples an opaque BGRA8 pixel buffer with bilinear filtering, clamping,
+// privacy masking (white 255,255,255), and ImageNet BGR normalization into
+// NCHW float[3 * out_h * out_w].
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer PixelBuffer {
+    uint bgra[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer PrivacyBuffer {
+    ivec4 rects[]; // (x, y, width, height)
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputTensor {
+    float out_data[];
+};
+
+layout(push_constant) uniform Params {
+    int img_w;
+    int img_h;
+    int privacy_count;
+    int roi_x;
+    int roi_y;
+    int roi_w;
+    int roi_h;
+    int scale;
+    int divisor;
+    int out_w;
+    int out_h;
+} p;
+
+vec3 read_pixel(int x, int y) {
+    for (int i = 0; i < p.privacy_count; ++i) {
+        ivec4 m = rects[i];
+        if (x >= m.x && y >= m.y && (x - m.x) < m.z && (y - m.y) < m.w) {
+            return vec3(255.0, 255.0, 255.0);
+        }
+    }
+    uint packed = bgra[y * p.img_w + x];
+    float b = float(packed & 0xffu);
+    float g = float((packed >> 8u) & 0xffu);
+    float r = float((packed >> 16u) & 0xffu);
+    return vec3(b, g, r); // Pinned vendor BGR order.
+}
+
+vec3 sample_bilinear(float x, float y) {
+    x = clamp(x, 0.0, float(p.img_w - 1));
+    y = clamp(y, 0.0, float(p.img_h - 1));
+    int ix = int(x);
+    int iy = int(y);
+    int jx = min(ix + 1, p.img_w - 1);
+    int jy = min(iy + 1, p.img_h - 1);
+    vec3 a = read_pixel(ix, iy);
+    vec3 b = read_pixel(jx, iy);
+    vec3 c = read_pixel(ix, jy);
+    vec3 d = read_pixel(jx, jy);
+    float u = x - float(ix);
+    float v = y - float(iy);
+    return mix(mix(a, b, u), mix(c, d, u), v);
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int plane = p.out_w * p.out_h;
+    if (i >= plane) {
+        return;
+    }
+    int x = i % p.out_w;
+    int y = i / p.out_w;
+    vec3 rgb;
+    if (x >= p.roi_w || y >= p.roi_h) {
+        rgb = vec3(255.0, 255.0, 255.0);
+    } else {
+        float sx = (float(p.roi_x + x) + 0.5) * float(p.divisor) / float(p.scale) - 0.5;
+        float sy = (float(p.roi_y + y) + 0.5) * float(p.divisor) / float(p.scale) - 0.5;
+        rgb = sample_bilinear(sx, sy);
+    }
+    const vec3 means = vec3(0.485, 0.456, 0.406);
+    const vec3 devs  = vec3(0.229, 0.224, 0.225);
+    vec3 norm = (rgb / 255.0 - means) / devs;
+    out_data[0 * plane + i] = norm.x;
+    out_data[1 * plane + i] = norm.y;
+    out_data[2 * plane + i] = norm.z;
+}

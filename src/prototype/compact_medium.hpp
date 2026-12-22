@@ -36,12 +36,12 @@ public:
             throw std::runtime_error("Unexpected compact OCR graph.");
         auto* input=net.getInput(0);
         const auto original_shape=input->getDimensions();
-        if(original_shape.nbDims!=4 || original_shape.d[1]!=3 || original_shape.d[2]!=48 ||
+        if(original_shape.nbDims!=4 || original_shape.d[1]!=input_channels || original_shape.d[2]!=input_height ||
            original_shape.d[0]!=-1 || original_shape.d[3]!=-1)
             throw std::runtime_error("Unexpected compact OCR input.");
         // Resolve the dynamic axes at the only supported profile while
         // validating every gather, then restore the parsed input contract.
-        input->setDimensions(Dims4{batch,3,48,input_width});
+        input->setDimensions(Dims4{batch,input_channels,input_height,input_width});
         std::vector<ILayer*> original;
         for(int i=0;i<net.getNbLayers();++i)original.push_back(net.getLayer(i));
         auto& gate_indices=indices(net,gate_);

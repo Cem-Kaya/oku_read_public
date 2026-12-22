@@ -159,7 +159,7 @@ int wmain(int argc,wchar_t** argv){
             const auto heading=GetDlgItem(body,1204),help=GetDlgItem(body,1205),detail=GetDlgItem(body,1207);
             require(heading && help && detail,"Preparation setup guidance is missing.");
             require(name(element(client.get(),heading).get())==L"One-time setup for this GPU" &&
-                    name(element(client.get(),help).get())==L"This may take a couple of minutes. Works offline.\r\nEsc cancels. Refresh continues later. Completed steps are kept. F6 returns to the controls.",
+                    name(element(client.get(),help).get())==L"This can take several minutes. Works offline.\r\nEsc cancels. Refresh continues later. Completed steps are kept. F6 returns to the controls.",
                     "Preparation setup guidance is not accessible.");
             DWORD affinity{};require(GetWindowDisplayAffinity(popup,&affinity) && affinity==WDA_EXCLUDEFROMCAPTURE,"Preparation is not excluded from capture.");
             const auto progress=element(client.get(),bar);CONTROLTYPEID role{};progress->get_CurrentControlType(&role);
@@ -285,8 +285,8 @@ int wmain(int argc,wchar_t** argv){
         const bool toolbar_scrolls=GetScrollInfo(controls,SB_VERT,&toolbar_scroll) && toolbar_scroll.nMax>0 && static_cast<unsigned>(toolbar_scroll.nMax+1)>toolbar_scroll.nPage;
         const auto reads_before_focus=GetPropW(controls,L"OkuRead.App.ReadStarts");
         require(!GetDlgItem(controls,1006) && !GetDlgItem(controls,1011),"Advanced controls remain on the main strip.");
-        const std::array<std::pair<int,const wchar_t*>,8> labels{{{1013,GetPropW(controls,L"OkuRead.App.Paused")?L"Resume":L"Pause"},{1005,L"Refresh"},{1009,L"Auto refresh"},{1003,L"Click through"},{1010,L"Show text"},{1007,L"Settings"},{1014,L"Minimize controls"},{1002,L"Close overlay"}}};
-        if(!settings_check && !settings_keys && !settings_option && toggle!=1108 && toggle!=1110 && toggle!=1117 && toggle!=1115 && !GetPropW(controls,L"OkuRead.App.ControlsMinimized")){
+        const std::array<std::pair<int,const wchar_t*>,9> labels{{{1013,GetPropW(controls,L"OkuRead.App.Paused")?L"Resume":L"Pause"},{1005,L"Refresh"},{1009,L"Auto refresh"},{1003,L"Click through"},{1010,L"Show text"},{1007,L"Settings"},{1015,L"Report an issue"},{1014,L"Minimize controls"},{1002,L"Close overlay"}}};
+        if(!settings_check && !settings_keys && !settings_option && toggle!=1108 && toggle!=1110 && toggle!=1117 && toggle!=1115 && toggle!=1150 && !GetPropW(controls,L"OkuRead.App.ControlsMinimized")){
         if(!busy){HWND previous{};for(const auto& [id,label]:labels){(void)label;const auto next=GetNextDlgTabItem(controls,previous,FALSE);require(next==GetDlgItem(controls,id),"Keyboard tab order differs from the visual action order.");previous=next;}require(GetNextDlgTabItem(controls,previous,FALSE)==GetDlgItem(controls,1013),"Keyboard tab order does not wrap.");}
         for(const auto& [id,label]:labels){const auto hwnd=GetDlgItem(controls,id);require(hwnd!=nullptr,"Application action missing.");const auto value=element(client.get(),hwnd);require(name(value.get())==label,"Action name differs.");
             if(toolbar_scrolls && IsWindowEnabled(hwnd)){
@@ -330,10 +330,10 @@ int wmain(int argc,wchar_t** argv){
             }
         };
         if(geometry){
-            rects_sound(controls,{1004,1005,1013,1007,1014,1002,1009,1003,1010},true);
+            rects_sound(controls,{1004,1005,1013,1007,1015,1014,1002,1009,1003,1010},true);
             require(GetPropW(controls,L"OkuRead.App.ToolbarFits")!=nullptr,"Toolbar did not fit its work area.");
             require((GetWindowLongPtrW(controls,GWL_STYLE)&WS_CAPTION)==0,"Selected strip still has a second native title bar.");
-            const std::array<std::pair<int,wchar_t>,5> icons{{{1005,L'\xE72C'},{1013,GetPropW(controls,L"OkuRead.App.Paused")?L'\xE768':L'\xE769'},{1007,L'\xE713'},{1014,L'\xE921'},{1002,L'\xE711'}}};
+            const std::array<std::pair<int,wchar_t>,6> icons{{{1005,L'\xE72C'},{1013,GetPropW(controls,L"OkuRead.App.Paused")?L'\xE768':L'\xE769'},{1007,L'\xE713'},{1015,L'\xEBE8'},{1014,L'\xE921'},{1002,L'\xE711'}}};
             for(const auto& [id,glyph]:icons)require(reinterpret_cast<UINT_PTR>(GetPropW(GetDlgItem(controls,id),L"OkuRead.Icon"))==glyph,"Selected strip icon missing.");
             const auto shape=CreateRectRgn(0,0,0,0);require(shape!=nullptr,"Shape probe allocation failed.");
             const auto region=GetWindowRgn(controls,shape);const auto rounded=region!=ERROR && !PtInRegion(shape,0,0);DeleteObject(shape);
@@ -352,12 +352,13 @@ int wmain(int argc,wchar_t** argv){
             // as when Windows refuses a shortcut that another program holds.
             const auto mask=static_cast<unsigned>(reinterpret_cast<UINT_PTR>(GetPropW(controls,L"OkuRead.App.ShortcutHints")));
             constexpr auto none=std::wstring::npos;
-            const auto check=[&](int id,unsigned bit){
-                const auto chord=expected_keys.at(bit).chord();
+            using okuread::prototype::ShortcutAction;using okuread::prototype::shortcut_of;using okuread::prototype::shortcut_registered;
+            const auto check=[&](int id,ShortcutAction action){
+                const auto chord=shortcut_of(expected_keys,action).chord();
                 const auto hwnd=GetDlgItem(controls,id);const auto value=element(client.get(),hwnd);Text accelerator,help;
                 winrt::check_hresult(value->get_CurrentAcceleratorKey(&accelerator.value));
                 winrt::check_hresult(value->get_CurrentHelpText(&help.value));
-                const auto spoken=msaa_description(hwnd);const bool registered=(mask&(1U<<bit))!=0;
+                const auto spoken=msaa_description(hwnd);const bool registered=shortcut_registered(mask,action);
                 // Said once. UI Automation: AcceleratorKey alone. MSAA: the start of the description.
                 require(accelerator.str()==(registered?chord:L""),"UIA AcceleratorKey differs from the registered shortcut.");
                 require(!help.str().empty() && help.str().find(L"Ctrl+")==none,"UIA help repeats a shortcut.");
@@ -365,19 +366,24 @@ int wmain(int argc,wchar_t** argv){
                 else require(spoken.find(L"Ctrl+")==none && spoken.find(L"unavailable")!=none && help.str().find(L"unavailable")!=none,"A refused shortcut is still named.");
                 require(spoken.find(L"napshot")==none && help.str().find(L"napshot")==none && spoken.find(L"OCR")==none,"Help uses internal words.");
             };
-            const std::array<int,6> ids{1013,1005,1009,1003,1010,1007};
-            for(unsigned i=0;i<ids.size();++i)check(ids[i],3+i);
-            check(1002,0);
+            check(1013,ShortcutAction::pause);check(1005,ShortcutAction::refresh);check(1009,ShortcutAction::auto_refresh);
+            check(1003,ShortcutAction::click_through);check(1010,ShortcutAction::show_text);check(1007,ShortcutAction::settings);
+            check(1002,ShortcutAction::toggle_overlay);
+            // Report an issue has no global shortcut: no AcceleratorKey, and its help says it asks first.
+            {const auto report=GetDlgItem(controls,1015);const auto value=element(client.get(),report);Text accelerator,help;
+             winrt::check_hresult(value->get_CurrentAcceleratorKey(&accelerator.value));winrt::check_hresult(value->get_CurrentHelpText(&help.value));
+             require(accelerator.str().empty() && help.str().find(L"Asks first")==0 && help.str().find(L"Ctrl+")==none && msaa_description(report)==help.str(),"Report an issue help differs.");}
             // Minimize promises the configured way back only when registered.
             const auto minimize=GetDlgItem(controls,1014);Text way;
             winrt::check_hresult(element(client.get(),minimize)->get_CurrentHelpText(&way.value));
-            const bool restores=(mask&2U)!=0;
-            require((way.str().find(expected_keys[1].chord())!=none)==restores && (msaa_description(minimize).find(expected_keys[1].chord())!=none)==restores &&
+            const bool restores=shortcut_registered(mask,ShortcutAction::show_controls);
+            const auto controls_chord=shortcut_of(expected_keys,ShortcutAction::show_controls).chord();
+            require((way.str().find(controls_chord)!=none)==restores && (msaa_description(minimize).find(controls_chord)!=none)==restores &&
                     way.str().find(L"restores the controls")!=none,"Minimize names a way back that does not work.");
             // The strip's title is spoken when it takes focus.
             wchar_t title[128]{};GetWindowTextW(controls,title,128);
-            require((std::wstring_view(title).find(expected_keys[0].chord())!=std::wstring_view::npos)==((mask&1U)!=0),"The strip's title names a refused shortcut.");
-            std::puts("{\"event\":\"native_shortcut_accessibility\",\"passed\":true,\"buttons\":9}");return 0;
+            require((std::wstring_view(title).find(shortcut_of(expected_keys,ShortcutAction::toggle_overlay).chord())!=std::wstring_view::npos)==shortcut_registered(mask,ShortcutAction::toggle_overlay),"The strip's title names a refused shortcut.");
+            std::puts("{\"event\":\"native_shortcut_accessibility\",\"passed\":true,\"buttons\":10}");return 0;
         }
         if(strip_keys){
             DWORD_PTR applied{};
@@ -421,7 +427,7 @@ int wmain(int argc,wchar_t** argv){
             std::puts("{\"event\":\"native_toolbar_uia\",\"passed\":true}");return 0;
         }
         if(toggle){
-            const auto parent=(toggle==1108 || toggle==1110 || toggle==1117 || toggle==1115)?root(pid,L"OkuReadSettings-v1"):controls;
+            const auto parent=(toggle==1108 || toggle==1110 || toggle==1117 || toggle==1115 || toggle==1150)?root(pid,L"OkuReadSettings-v1"):controls;
             com_ptr<IUIAutomationTogglePattern> pattern;winrt::check_hresult(element(client.get(),GetDlgItem(parent,static_cast<int>(toggle)))->GetCurrentPatternAs(UIA_TogglePatternId,__uuidof(IUIAutomationTogglePattern),pattern.put_void()));
             require(static_cast<bool>(pattern),"Switch has no Toggle pattern.");winrt::check_hresult(pattern->Toggle());
             std::puts("{\"event\":\"native_toolbar_toggle\",\"passed\":true}");return 0;
@@ -518,7 +524,7 @@ int wmain(int argc,wchar_t** argv){
                 if(i>=1 && i<=keys::shortcut_count){
                     const auto row=static_cast<unsigned>(i-1);
                     require(name(line.get())==keys::shortcut_line(row,mask,expected_keys),"A shortcut line differs.");
-                    require((name(line.get()).find(L", unavailable")!=std::wstring::npos)==!(mask&(1U<<keys::shortcut_rows[row].bit)),"A shortcut line misstates availability.");
+                    require((name(line.get()).find(L", unavailable")!=std::wstring::npos)==!keys::shortcut_registered(mask,keys::shortcut_rows[row].id),"A shortcut line misstates availability.");
                 }
                 // Read document's keys are not registered with Windows: never "unavailable".
                 if(i>keys::shortcut_count+1)
@@ -546,6 +552,11 @@ int wmain(int argc,wchar_t** argv){
                 {1115,1116,L"Cover original letters",cover_help,
                  L"Off. The original letters stay visible under OkuRead's text.",
                  L"On. The original letters are painted over with the colours around them.",false},
+                // Decision 0027: Auto-hide controls, on by default.
+                {1150,1151,L"Auto-hide controls",
+                 L"Hides the controls a few seconds after a read while you are not using them. They stay while they have the keyboard or the pointer, while Settings is open, and while a read, Pause or a problem needs them. Show controls from the tray or its shortcut brings them back with the keyboard. Overlay text and Read document are not affected.",
+                 L"Off. The controls stay visible while the overlay is open.",
+                 L"On. The controls hide after a few seconds without use. Show controls brings them back.",false},
                 {1117,1118,L"Include OkuRead text in screenshots",
                  L"Lets screenshots, recordings and screen sharing show the text OkuRead draws. Turns off when OkuRead quits. OkuRead saves no picture.",
                  L"Off. Screenshots and screen sharing leave out OkuRead's text and controls.",
@@ -682,7 +693,7 @@ int wmain(int argc,wchar_t** argv){
             };
             check_exit_order();
             const auto read=GetDlgItem(popup,1006),advanced=GetDlgItem(popup,1109);
-            const auto document_chord=expected_keys[2].chord();
+            const auto document_chord=okuread::prototype::shortcut_of(expected_keys,okuread::prototype::ShortcutAction::show_document).chord();
             const auto advanced_hint=GetDlgItem(popup,1112);
             require(read && advanced && GetDlgItem(popup,1011),"Advanced actions are missing from Settings.");
             if(!IsWindowVisible(read)){
@@ -694,7 +705,7 @@ int wmain(int argc,wchar_t** argv){
                 require(name(advanced_value.get())==L"Advanced" && advanced_help.str().find(document_chord)!=std::wstring::npos,
                     "Advanced button name or keyboard help differs.");
                 HWND previous{};
-                for(const auto id:{1101,1102,1115,1110,1108,1113,1109,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Collapsed Settings tab order differs.");previous=next;}
+                for(const auto id:{1101,1102,1115,1150,1110,1108,1113,1109,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Collapsed Settings tab order differs.");previous=next;}
                 com_ptr<IUIAutomationInvokePattern> action;
                 winrt::check_hresult(element(client.get(),advanced)->GetCurrentPatternAs(UIA_InvokePatternId,__uuidof(IUIAutomationInvokePattern),action.put_void()));
                 winrt::check_hresult(action->Invoke());
@@ -715,7 +726,7 @@ int wmain(int argc,wchar_t** argv){
             const std::array<std::pair<int,const wchar_t*>,4> combos{{{1101,L"Auto refresh interval"},{1102,L"Appearance"},{1103,L"Keep in GPU"},{1104,L"Keep in system RAM"}}};
             HWND previous{};
             check_exit_order();
-            for(const auto id:{1101,1102,1115,1110,1108,1113,1109,1006,1103,1104,1107,1117,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Settings tab order differs.");previous=next;}
+            for(const auto id:{1101,1102,1115,1150,1110,1108,1113,1109,1006,1103,1104,1107,1117,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Settings tab order differs.");previous=next;}
             require(GetNextDlgTabItem(popup,previous,FALSE)==GetDlgItem(popup,1101),"Settings tab order does not wrap.");
             for(const auto& [id,label]:combos){
                 const auto value=element(client.get(),GetDlgItem(popup,id));CONTROLTYPEID type{};BOOL focusable{};value->get_CurrentControlType(&type);value->get_CurrentIsKeyboardFocusable(&focusable);
@@ -750,7 +761,7 @@ int wmain(int argc,wchar_t** argv){
             const bool polite=live.vt==VT_I4 && live.lVal==1;
             VariantClear(&live);
             require(polite,"Startup feedback is missing its polite live setting.");
-            rects_sound(popup,{1101,1102,1115,1116,1110,1108,1111,1103,1104,1117,1118,1106,1008,1105},true);
+            rects_sound(popup,{1101,1102,1115,1116,1150,1151,1110,1108,1111,1103,1104,1117,1118,1106,1008,1105},true);
             RECT frame{};GetWindowRect(popup,&frame);for(const auto id:{1101,1104,1008,1105}){RECT box{};GetWindowRect(GetDlgItem(popup,id),&box);if(!(GetWindowLongPtrW(popup,GWL_STYLE)&WS_VSCROLL))require(box.top>=frame.top && box.left>=frame.left && box.right<=frame.right,"Settings control is clipped.");}
             std::puts("{\"event\":\"native_settings_uia\",\"passed\":true}");return 0;
         }

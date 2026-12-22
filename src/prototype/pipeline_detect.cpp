@@ -34,7 +34,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
 
     struct Slot { gpu::Region source,core,atlas;int scale{2}; };
     // routed: an original scale-1 lattice tile run for scale-routed groups.
-    struct Work { gpu::DetectorRegion region;int padded_w{},padded_h{},depth{};std::vector<Slot> slots;gpu::Region owner{};bool routed{};int detail{-1}; };
+    struct Work { gpu::DetectorRegion region;int padded_w{},padded_h{},depth{};std::vector<Slot> slots;gpu::Region owner{};bool routed{};int detail{-1};bool recheck{}; };
     std::deque<Work> work;
     for(const auto& tile:tile_screen({image.width,image.height},scale))work.push_back({{{tile.valid.x,tile.valid.y,tile.valid.width,tile.valid.height},static_cast<int>(scale)},tile.scaled.width,tile.scaled.height,0});
     const bool cascade=bool(p.proposal) && scale==2;
@@ -52,7 +52,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
     const auto full_owns=[&](float x,float y){for(size_t i=0;i<original_work.size();++i)if(full_selected[i]){const auto r=original_work[i].region.scaled;
         if(2*x>=r.x && 2*y>=r.y && 2*x<r.x+r.width && 2*y<r.y+r.height)return true;}return false;};
     std::vector<gpu::Region> guarded_components,source_components;
-    auto route=detector_route_policy();route.enabled=route.enabled && region_guard;
+    auto route=ctx.opts.route;route.enabled=route.enabled && region_guard;
     const bool route_components=route.enabled && verified::flag(L"OKUREAD_TEST_ROUTE_COMPONENTS") && on_isolated_test_desktop();
     constexpr int route_infinite=route_no_evidence;
     // Scale-1 lattice for routed groups too large for an atlas slot. Its
@@ -90,7 +90,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
         // and incomplete evidence leave the double-scale fallback intact.
         const bool measure_type=fast_detector_post && !route.enabled && !ahead &&
             !probability_evidence && !serial_tall && tall_capacity==capacity &&
-            original_work.size()>=12 && image.width<=16384 && image.height<=16384;
+            original_work.size()>=4 && image.width<=16384 && image.height<=16384;
         if(route.enabled){const size_t cells=size_t(route_columns)*route_rows;route_heights=p.route_heights.reserve(cells);
             check(cudaMemsetAsync(route_heights,0x7f,cells*sizeof(int),p.stream.get()),"route_heights_reset");}
         for(int level=0;level<(skip_only?3:half_guard?2:1);++level){
@@ -424,15 +424,22 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
     }
         }else if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"cascade_proposals\",\"tiny_calls\":%u,\"tiny_replay_calls\":%u,\"cells\":%d,\"groups\":0,\"slots\":0,\"fraction\":1.0,\"fallback\":true,\"stage_a_ms\":%.6f,\"region_ms\":0.0}\n",tiny_calls,tiny_replay_calls,n,stage_a_ms);
     }
-    // A full fallback still covers every pixel. When Tiny found a dense
-    // field of large type, use native pixels instead of doubling both axes.
+    // A full fallback still covers every pixel. Try native pixels before
+    // doubling both axes. native_trial below watches that pass and returns
+    // the page to double scale if labels found by Tiny go missing.
     // Recompute from the current whole-image proposals on every refresh.
-    const auto native_lattice=cascade_fallback?
-        large_type::native_grid(source_components,{image.width,image.height}):std::nullopt;
+    auto native_lattice=large_type::trial_grid(source_components,{image.width,image.height});
+    std::optional<large_type::NativeTrial> native_trial;
+    // The double-scale patches of a page that is only partly covered.
+    struct Plan { std::deque<Work> work;std::vector<bool> full; };
+    std::optional<Plan> patch_plan;
     large_type::NativeGrid::Detections detail_detected{};
-    if(native_lattice) {
-        const auto xx=large_type::clear_axis(source_components,image.width,true);
-        const auto yy=large_type::clear_axis(source_components,image.height,false);
+    int native_width{},native_height{};
+    const auto lay_native_tiles=[&] {
+        const gpu::DetectorRegion grid{{},native_lattice->scale(),native_lattice->divisor()};
+        const auto boxes=large_type::detector_boxes(source_components,grid);
+        const auto [xx,yy]=large_type::native_tiles(boxes,{grid.extent(image.width),grid.extent(image.height)});
+        native_width=xx.front().padded;native_height=yy.front().padded;
         work.clear();
         // Run the small labels first. The work queue retains this order on
         // cache hits, lookahead and subdivision of an overflowing tile.
@@ -443,14 +450,35 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             work.back().detail=i;
         }
         for(const auto y:yy)for(const auto x:xx)
-            work.push_back({{{x.origin,y.origin,x.valid,y.valid},1},x.padded,y.padded,0});
-    }
+            work.push_back({{{x.origin,y.origin,x.valid,y.valid},grid.scale,grid.divisor},x.padded,y.padded,0});
+    };
+    if(native_lattice && (cascade_fallback || !(route.enabled || skip_only || lattice || self_check))) {
+        const auto tensor_area=[](const std::deque<Work>& tiles) {
+            std::uint64_t area{};
+            for(const auto& tile:tiles)area+=std::uint64_t(tile.padded_w)*tile.padded_h;
+            return area;
+        };
+        if(!cascade_fallback)patch_plan=Plan{work,full_selected};
+        lay_native_tiles();
+        // Patches at double scale can cost more than the whole page at this
+        // one. Leave a margin for labels that need a second look.
+        if(patch_plan && 4*tensor_area(work)>3*tensor_area(patch_plan->work)) {
+            work=std::move(patch_plan->work);
+            patch_plan.reset();
+            native_lattice.reset();
+        } else if(patch_plan) {
+            cascade_fallback=true;
+            std::fill(full_selected.begin(),full_selected.end(),false);
+        }
+    } else native_lattice.reset();
+    if(native_lattice)native_trial.emplace(source_components);
     // A large connected proposal can force the full lattice even when
     // several of its tiles are blank. Tiny evidence only decides whether
     // to pay for the proof. It can never justify skipping a tile.
     const size_t grid_cells=size_t(route_columns)*route_rows;
-    if(!native_lattice && cascade_fallback && fast_detector_post && work.size()>=12 && grid_cells<=32768 &&
-       !skip_only && !lattice && !self_check && !probability_evidence && !ahead) {
+    const auto skip_blank_tiles=[&] {
+        if(native_lattice || !cascade_fallback || !fast_detector_post || work.size()<12 || grid_cells>32768 ||
+           skip_only || lattice || self_check || probability_evidence || ahead)return;
         const auto no_proposal=[&](const Work& item) {
             const auto r=item.region.scaled;
             return std::none_of(rects.begin(),rects.end(),[&](gpu::Region b) {
@@ -484,7 +512,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                        regionalproof::uniform_detector_tile(item.region,image.width,image.height,edges);
             });
         }
-    }
+    };
+    skip_blank_tiles();
     const bool roi_gate=verified::flag(L"OKUREAD_TEST_ROI_GATE");
     const auto roi_replay_before=p.detector.replay_stats();
     if(roi_gate){
@@ -579,9 +608,10 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
     const auto flush_atlas=[&]{
         if(atlas_filtered)return;
         const auto owned=[&](Box b){return full_owns((b.left+b.right)/2,(b.top+b.bottom)/2);};
+        const auto owned_quad=[&](const std::array<float,8>& q){return owned(bounds(q.data()));};
         for(const auto& c:atlas_candidates)if(!owned(bounds(c.quad.xy)))collect(candidates,candidate_index,c,true);
         for(const auto& c:atlas_flat)if(!owned(bounds(c.quad.xy)))collect(flat_fallbacks,fallback_index,c);
-        std::erase_if(unsupported,owned);std::erase_if(retry_sources,owned);atlas_candidates.clear();atlas_flat.clear();atlas_filtered=true;
+        std::erase_if(unsupported,owned_quad);std::erase_if(retry_sources,owned);atlas_candidates.clear();atlas_flat.clear();atlas_filtered=true;
     };
     std::uint64_t medium_area{},original_area{};for(const auto& item:original_work)original_area+=std::uint64_t(item.padded_w)*item.padded_h;
     unsigned atlas_calls{},full_calls{};
@@ -647,7 +677,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             verified::u64(descriptor,r.x);verified::u64(descriptor,r.y);
             verified::u64(descriptor,r.width);verified::u64(descriptor,r.height);
         };
-        add(item.region.scaled);verified::u64(descriptor,item.region.scale);
+        add(item.region.scaled);verified::u64(descriptor,item.region.scale);verified::u64(descriptor,item.region.divisor);
         verified::u64(descriptor,item.slots.size());
         if(item.slots.empty()){
             gpu::Region sampled{};
@@ -656,7 +686,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
         }
         // AtlasSlots clamps *both* bilinear neighbours to each source
         // rectangle. Every slot, including its halo, affects the same map.
-        if(cascade_fallback)return false;
+        if(cascade_fallback && !item.recheck)return false;
         std::array<gpu::Region,gpu::pack_capacity> sources;
         for(size_t i=0;i<item.slots.size();++i){
             const auto& slot=item.slots[i];
@@ -667,7 +697,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
     };
     const auto same_tile=[](const Work& a,const Work& b){
         const auto same_region=[](gpu::Region l,gpu::Region r){return l.x==r.x && l.y==r.y && l.width==r.width && l.height==r.height;};
-        if(!same_region(a.region.scaled,b.region.scaled) || a.region.scale!=b.region.scale || a.padded_w!=b.padded_w || a.padded_h!=b.padded_h ||
+        if(!same_region(a.region.scaled,b.region.scaled) || a.region.scale!=b.region.scale || a.region.divisor!=b.region.divisor || a.padded_w!=b.padded_w || a.padded_h!=b.padded_h ||
            a.depth!=b.depth || !same_region(a.owner,b.owner) || a.routed!=b.routed || a.slots.size()!=b.slots.size())return false;
         for(size_t j=0;j<a.slots.size();++j){const auto& l=a.slots[j];const auto& r=b.slots[j];
             if(!same_region(l.source,r.source) || !same_region(l.core,r.core) || !same_region(l.atlas,r.atlas) || l.scale!=r.scale)return false;}
@@ -690,7 +720,55 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
         queue_detection(item,binding,b,region_guard && !cascade_fallback && !item.slots.empty(),nullptr,nullptr);
         lookahead={item,b,true};++lookahead_tiles;
     };
-    while(!work.empty()) {
+    // The native tile whose detections are all recorded, if not yet judged.
+    std::optional<gpu::Region> native_tile;
+    bool rechecked{};
+    const auto leave_native_scale=[&] {
+        if(!native_trial)return false;
+        const Size size{image.width,image.height};
+        const bool holds=work.empty()?native_trial->holds():
+            !native_tile || native_trial->holds_after(*native_tile,size);
+        native_tile.reset();
+        if(holds) {
+            if(work.empty() && !rechecked) {
+                // Read the few labels without a detection once more, close up.
+                rechecked=true;
+                const auto missing=native_trial->missing();
+                for(const auto& sheet:large_type::recheck_sheets(missing,size,native_width,native_height)) {
+                    Work patches{{{0,0,native_width,native_height},2},native_width,native_height,0};
+                    for(const auto& patch:sheet)patches.slots.push_back({patch.source,patch.core,patch.sheet,2});
+                    patches.recheck=true;work.push_back(std::move(patches));
+                }
+            }
+            return false;
+        }
+        rechecked=false;
+        // Nothing read at this scale survives. The next larger one starts
+        // over, and double scale from its original plan, as on a page that
+        // never tried another.
+        native_lattice=native_lattice->shrunk?
+            large_type::trial_grid(source_components,size,false):std::nullopt;
+        native_trial.reset();
+        if(lookahead.valid){++lookahead_discarded;p.stream.wait();lookahead.valid=false;}
+        candidates.clear();candidate_index=Index{};flat_fallbacks.clear();fallback_index=Index{};
+        unsupported.clear();cut_unsupported.clear();retry_sources.clear();
+        seam_tensor_w=seam_tensor_h=0;
+        detail_detected={};
+        if(native_lattice) {
+            native_trial.emplace(source_components);
+            lay_native_tiles();
+        } else if(patch_plan) {
+            work=std::move(patch_plan->work);
+            full_selected=std::move(patch_plan->full);
+            cascade_fallback=false;
+            patch_plan.reset();
+        } else {
+            work=original_work;
+            skip_blank_tiles();
+        }
+        return true;
+    };
+    while(leave_native_scale() || !work.empty()) {
         if(cancelled())return;
         const auto current=work.front();work.pop_front();const auto roi=current.owner.width?current.owner:current.region.scaled;
         if(region_guard && current.slots.empty())flush_atlas();
@@ -727,7 +805,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             auto descriptor=authority;verified::string(descriptor,"detector-local-status-quads-v1");
             for(auto d:shape)verified::u64(descriptor,d);verified::u64(descriptor,roi.width);verified::u64(descriptor,roi.height);
             auto source_descriptor=descriptor;verified::string(source_descriptor,"source-to-detector-preprocess-v1");
-            verified::u64(source_descriptor,roi.x);verified::u64(source_descriptor,roi.y);verified::u64(source_descriptor,current.region.scale);
+            verified::u64(source_descriptor,roi.x);verified::u64(source_descriptor,roi.y);verified::u64(source_descriptor,current.region.scale);verified::u64(source_descriptor,current.region.divisor);
             gpu::Region source_region{};verified::Digest region_proof{};
             const bool regional=regionalproof::detector(current.region,image.width,image.height,source_region) &&
                 p.cache.regional(source_descriptor,std::span(&source_region,1),region_proof);
@@ -743,7 +821,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             detector_hit=p.cache.detector.get(detector_key,detector_payload);
         }
         if(ahead) {
-            const auto same=[&](const Work& a,const Work& b){return a.region.scaled.x==b.region.scaled.x && a.region.scaled.y==b.region.scaled.y && a.region.scaled.width==b.region.scaled.width && a.region.scaled.height==b.region.scaled.height && a.region.scale==b.region.scale && a.depth==b.depth;};
+            const auto same=[&](const Work& a,const Work& b){return a.region.scaled.x==b.region.scaled.x && a.region.scaled.y==b.region.scaled.y && a.region.scaled.width==b.region.scaled.width && a.region.scaled.height==b.region.scaled.height && a.region.scale==b.region.scale && a.region.divisor==b.region.divisor && a.depth==b.depth;};
             auto found=std::find_if(det_slots.begin(),det_slots.end(),[&](const DetSlot& slot){return slot.ready && same(slot.work,current);});
             if(found==det_slots.end()) {
                 // Pending sibling receipts survive overflow recursion. If all
@@ -794,8 +872,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
         }else if(detector_hit){
             if(detector_payload.size()<sizeof(gpu::DetectionStatus))throw std::runtime_error("Truncated cached detector status.");
             std::memcpy(&host_packet->status,detector_payload.data(),sizeof(gpu::DetectionStatus));
-            const int n=host_packet->status.eligible;
-            if(n<0||n>gpu::detection_capacity||detector_payload.size()!=sizeof(gpu::DetectionStatus)+size_t(n)*sizeof(gpu::Quad)+border_bytes)throw std::runtime_error("Invalid cached detector count.");
+            const int n=std::min(host_packet->status.eligible,gpu::detection_capacity);
+            if(n<0||detector_payload.size()!=sizeof(gpu::DetectionStatus)+size_t(n)*sizeof(gpu::Quad)+border_bytes)throw std::runtime_error("Invalid cached detector count.");
             if(border_bytes)std::memcpy(p.host_slot_touched[packet_buffer].reserve(current.slots.size()),
                 detector_payload.data()+detector_payload.size()-border_bytes,border_bytes);
             std::memcpy(host_packet->quads,detector_payload.data()+sizeof(gpu::DetectionStatus),size_t(n)*sizeof(gpu::Quad));if(!ahead)++p.cache.det_hits;
@@ -866,37 +944,68 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                 continue;
             }
         }
+        const auto keep_packet=[&](int lines) {
+            verified::Bytes payload;verified::append(payload,&status,sizeof(status));verified::append(payload,host_packet->quads,size_t(lines)*sizeof(gpu::Quad));
+            if(border_bytes)verified::append(payload,p.host_slot_touched[packet_buffer].get(),border_bytes);
+            p.cache.detector.put(detector_key,payload);
+        };
         if(eligible>gpu::detection_capacity) {
+            // A later read need not repeat this tile only to split it again.
+            if(regional_tile && !detector_hit)keep_packet(gpu::detection_capacity);
+            if(current.recheck) {
+                // Optional patches: read them in two halves, or keep the native reading.
+                if(current.slots.size()>1)for(int half:{0,1}) {
+                    auto part=current;const auto middle=part.slots.begin()+part.slots.size()/2;
+                    if(half)part.slots.erase(part.slots.begin(),middle);else part.slots.erase(middle,part.slots.end());
+                    work.push_front(std::move(part));
+                }
+                continue;
+            }
             if(!current.slots.empty())throw std::length_error("Private atlas component capacity exceeded.");
             if(current.depth>=6 || (roi.width<=96 && roi.height<=96))throw std::length_error("Text density exceeds the prototype's safe capacity; coverage is incomplete.");
+            if(native_trial && current.detail<0 && fast_detector_post && !ahead) {
+                // The packet still holds the first lines from the top. Judge
+                // the labels above the last of them before reading the tile
+                // again in pieces.
+                auto seen=large_type::source_box(current.region);
+                const float shrink=float(current.region.divisor)/float(current.region.scale);
+                float last{};
+                for(const auto& q:host_packet->quads) {
+                    if(q.score<.4F)continue;
+                    const auto b=bounds(q.xy);
+                    native_trial->detected((b.left+roi.x)*shrink,(b.top+roi.y)*shrink,(b.right+roi.x)*shrink,(b.bottom+roi.y)*shrink);
+                    last=std::max(last,(b.top+roi.y)*shrink);
+                }
+                seen.height=std::min(seen.height,int(last)-seen.y);
+                native_tile=seen;
+            }
             const bool horizontal=roi.width>=roi.height;const int extent=horizontal?roi.width:roi.height;
             const int half=(extent+48+1)/2;
             auto left=roi,right=roi;
             if(horizontal) { left.width=right.width=half;right.x+=extent-half; }
             else { left.height=right.height=half;right.y+=extent-half; }
-            for(const auto part:{left,right}){Work piece{{part,current.region.scale},((part.width+31)/32)*32,((part.height+31)/32)*32,current.depth+1};piece.routed=current.routed;piece.detail=current.detail;work.push_front(piece);}
+            for(const auto part:{left,right}){Work piece{{part,current.region.scale,current.region.divisor},((part.width+31)/32)*32,((part.height+31)/32)*32,current.depth+1};piece.routed=current.routed;piece.detail=current.detail;work.push_front(piece);}
             continue;
         }
         result.eligible_components+=static_cast<unsigned>(eligible);
+        if(native_trial && current.detail<0 && !current.recheck)native_tile=large_type::source_box(current.region);
         auto* host_quads_ptr=host_packet->quads;
         if(!detector_hit && !fast_detector_post && eligible){
             check(cudaMemcpyAsync(host_quads_ptr,(p.detector_packet.get()+packet_buffer)->quads,static_cast<size_t>(eligible)*sizeof(gpu::Quad),cudaMemcpyDeviceToHost,p.stream.get()),"bounded_quad_metadata");p.stream.wait();
         }
         if((p.cache.enabled || regional_tile) && !detector_hit){
             if(cancelled())return;
-            verified::Bytes payload;verified::append(payload,&status,sizeof(status));verified::append(payload,host_quads_ptr,static_cast<size_t>(eligible)*sizeof(gpu::Quad));
-            if(border_bytes)verified::append(payload,p.host_slot_touched[packet_buffer].get(),border_bytes);
-            p.cache.detector.put(detector_key,payload);
+            keep_packet(eligible);
         }
         if(p.cache.enabled)p.cache.remember(detector_proof,detector_key);
         if(detector_audit)for(int i=0;i<eligible;++i){const auto& q=host_quads_ptr[i];
-            if(on_isolated_test_desktop())std::fprintf(diagnostic_output(),"{\"event\":\"detector_quad_audit\",\"call\":%u,\"index\":%d,\"root\":%d,\"scale\":%d,\"score\":%.9g,\"flags\":[%d,%d,%d],\"quad\":[%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g]}\n",logical_detector_calls,i,q.componentRoot,current.region.scale,q.score,q.internalEdges,int(q.ribbon.valid),int(q.ribbon.unsupported),q.xy[0],q.xy[1],q.xy[2],q.xy[3],q.xy[4],q.xy[5],q.xy[6],q.xy[7]);
+            if(on_isolated_test_desktop())std::fprintf(diagnostic_output(),"{\"event\":\"detector_quad_audit\",\"call\":%u,\"index\":%d,\"root\":%d,\"scale\":%d,\"score\":%.9g,\"flags\":[%d,%d,%d],\"quad\":[%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g,%.9g]}\n",logical_detector_calls,i,q.componentRoot,current.region.scale,q.score,gpu::StraightEligible(q)?gpu::detector_straight_eligible:0,int(q.ribbon.valid),int(q.ribbon.unsupported),q.xy[0],q.xy[1],q.xy[2],q.xy[3],q.xy[4],q.xy[5],q.xy[6],q.xy[7]);
         }
         if(!eligible)continue;
         for(int i=0;i<eligible;++i) {
             auto q=host_quads_ptr[i];
             // Detector scale of this observation: its tile's, or its atlas slot's.
-            float qs=static_cast<float>(current.region.scale);
+            float qs=float(current.region.scale)/float(current.region.divisor);
             if(current.owner.width){
                 const float dx=float(current.region.scaled.x-roi.x),dy=float(current.region.scaled.y-roi.y);
                 for(int k=0;k<4;++k){q.xy[k*2]+=dx;q.xy[k*2+1]+=dy;}
@@ -924,8 +1033,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             if(current.slots.empty()) {
                 if(roi.x>0 && box.left<=.5F)cut|=seam_cut_left;
                 if(roi.y>0 && box.top<=.5F)cut|=seam_cut_top;
-                if(roi.x+roi.width<image.width*current.region.scale && box.right>=roi.width-.5F)cut|=seam_cut_right;
-                if(roi.y+roi.height<image.height*current.region.scale && box.bottom>=roi.height-.5F)cut|=seam_cut_bottom;
+                if(roi.x+roi.width<current.region.extent(image.width) && box.right>=roi.width-.5F)cut|=seam_cut_right;
+                if(roi.y+roi.height<current.region.extent(image.height) && box.bottom>=roi.height-.5F)cut|=seam_cut_bottom;
             }
             const bool clipped=cut!=0;
             DetectionTileEnds tile_ends;
@@ -933,12 +1042,15 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                 // Record the same inner-edge reach that can authorize a later
                 // continuation, even if the current piece misses the hard cut.
                 if(roi.x>0 && box.left<8)tile_ends.left=roi.x/qs;
-                if(roi.x+roi.width<image.width*current.region.scale && box.right>roi.width-8)
+                if(roi.x+roi.width<current.region.extent(image.width) && box.right>roi.width-8)
                     tile_ends.right=(roi.x+roi.width)/qs;
             }
+            bool cut_by_display{};
             for(int k=0;k<4;++k) {
-                q.xy[k*2]=std::clamp((q.xy[k*2]+roi.x)/qs,0.0F,static_cast<float>(image.width));
-                q.xy[k*2+1]=std::clamp((q.xy[k*2+1]+roi.y)/qs,0.0F,static_cast<float>(image.height));
+                const float x=(q.xy[k*2]+roi.x)/qs,y=(q.xy[k*2+1]+roi.y)/qs;
+                q.xy[k*2]=std::clamp(x,0.0F,static_cast<float>(image.width));
+                q.xy[k*2+1]=std::clamp(y,0.0F,static_cast<float>(image.height));
+                cut_by_display=cut_by_display || x!=q.xy[k*2] || y!=q.xy[k*2+1];
             }
             if(native_lattice && native_lattice->count) {
                 const auto s=bounds(q.xy);
@@ -953,30 +1065,34 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                 curve.protectLeft=(curve.protectLeft+roi.x)/qs;curve.protectRight=(curve.protectRight+roi.x)/qs;
                 curve.protectTop=(curve.protectTop+roi.y)/qs;curve.protectBottom=(curve.protectBottom+roi.y)/qs;
                 if(curve.valid && !curve.Inside(image.width,image.height)) { curve.valid=false;curve.unsupported=true; }
-                if(curve.unsupported){unsupported.push_back(bounds(q.xy));if(clipped)cut_unsupported.push_back(bounds(q.xy));}
+                if(curve.unsupported){
+                    const auto frame=protected_frame(q,cut_by_display);
+                    unsupported.push_back(frame);if(clipped)cut_unsupported.push_back(frame);
+                }
             }
             if(q.score<.4F)continue; // unqualified curved-only hypothesis
-            if(curved && (q.internalEdges&4)) {
+            if(native_trial){const auto b=bounds(q.xy);native_trial->detected(b.left,b.top,b.right,b.bottom);}
+            if(curved && gpu::StraightEligible(q)) {
                 // Preserve the detector's independently qualified rectangle.
                 // Curve fitting is an optional hypothesis, not permission to
                 // erase readable text when that hypothesis fails recognition.
-                auto flat=q;flat.ribbon={};flat.internalEdges=0;
+                auto flat=q;flat.ribbon={};gpu::ClearStageEncoding(flat);
                 if(width(flat)>=2 && height(flat)>=2)
                 {
                     flat.validWidth=std::max(1,static_cast<int>(std::ceil(48*width(flat)/height(flat))));
                     // Merge across ordinary neighbours exactly as the flat
                     // detector path does, including tile-edge continuations.
                     if(curve.valid || curve.unsupported)retry_sources.push_back(bounds(flat.xy));
-                    observation(atlas_flat,flat_fallbacks,fallback_index,{flat,edge,curve.valid || curve.unsupported,false,false,clipped,cut},!current.slots.empty());
+                    observation(atlas_flat,flat_fallbacks,fallback_index,{flat,edge,curve.valid || curve.unsupported,false,false,clipped,cut},!current.slots.empty() && !current.recheck);
                 }
             }
-            q.internalEdges=0;
+            gpu::ClearStageEncoding(q);
             if(curve.unsupported)continue;
             if(width(q)<2 || height(q)<2)continue;
             q.validWidth=std::max(1,static_cast<int>(std::ceil(48*width(q)/height(q))));
             if(current.detail>=0)detail_detected[current.detail]=true;
             if(detect)detect(q,false,edge);
-            observation(atlas_candidates,candidates,candidate_index,{q,edge,false,false,false,clipped,cut,tile_ends},!current.slots.empty());
+            observation(atlas_candidates,candidates,candidate_index,{q,edge,false,false,false,clipped,cut,tile_ends},!current.slots.empty() && !current.recheck);
         }
     }
     if(cancelled())return;
@@ -1014,7 +1130,10 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                            width(line.quad)>=3*w && seam_window_supports(line.quad,c.quad);
                 });
             }
-            if(along || thickness>=64.F)cuts.push_back({b.left,b.top,b.right,b.bottom,thickness,along});
+            if(along || thickness>=64.F){
+                std::array<float,8> quad_xy{};std::copy(std::begin(c.quad.xy),std::end(c.quad.xy),quad_xy.begin());
+                cuts.push_back({b.left,b.top,b.right,b.bottom,thickness,along,quad_xy});
+            }
         };
         for(const auto& c:candidates)wants(c);
         // A flat copy asks only when its primary was a curve or a refused curve:
@@ -1149,7 +1268,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             }
             std::vector<gpu::Quad> accepted;
             for(auto q:read.quads) {
-                q.ribbon={};q.internalEdges=0;
+                q.ribbon={};gpu::ClearStageEncoding(q);
                 if(q.score<.4F)continue;
                 const auto local=bounds(q.xy);
                 // Cut by the window itself: no better than the tile pieces.
@@ -1165,7 +1284,7 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                 // A whole curve the tile pass fitted here keeps its own handling.
                 if(std::any_of(candidates.begin(),candidates.end(),[&](const Candidate& c){
                     if(!c.quad.ribbon.valid || is_cut(c))return false;
-                    const auto b=bounds(c.quad.xy);return intersection(b,box)>.3F*area(b);}))continue;
+                    return seam_window_overlaps_curve(c.quad,q);}))continue;
                 const auto judgement=seam_window_judge(q,cut_pieces,whole_pieces,divisor);
                 if(judgement.verdict==SeamVerdict::agrees)accepted.push_back(q);
                 else if(diagnostic_trace) {

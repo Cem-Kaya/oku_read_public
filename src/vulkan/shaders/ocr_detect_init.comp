@@ -1,0 +1,109 @@
+#version 450
+// Pass 1 of Vulkan detector post-processing (counterpart of probabilityStatus + init
+// in cuda/ocr_detect_post.cu). Pure shared-memory reduction, subgroup-size agnostic.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct DetectionStatus {
+    int eligible;
+    int invalid_probability;
+    int above_threshold;
+    uint max_bits;
+};
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer ProbMap {
+    float prob[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 2, std430) writeonly buffer Components {
+    Component comps[];
+};
+
+layout(set = 0, binding = 3, std430) buffer StatusBuf {
+    DetectionStatus status;
+};
+
+layout(push_constant) uniform Params {
+    int n;
+} p;
+
+shared int s_above[256];
+shared int s_inv[256];
+shared float s_max[256];
+
+bool is_finite_f(float v) {
+    return !isnan(v) && !isinf(v);
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    int i = int(gl_GlobalInvocationID.x);
+    bool inside = i < p.n;
+    float value = inside ? prob[i] : 0.0;
+    bool finite = is_finite_f(value);
+    bool invalid = inside && (!finite || value < 0.0 || value > 1.0001);
+    bool above = inside && !invalid && value > 0.2;
+
+    if (inside) {
+        bool is_active = finite && value > 0.2;
+        labels[i] = is_active ? i : -1;
+        Component c;
+        c.n = 0;
+        c.score = 0.0;
+        c.x_lo = 0u; c.x_hi = 0u;
+        c.y_lo = 0u; c.y_hi = 0u;
+        c.xx_lo = 0u; c.xx_hi = 0u;
+        c.yy_lo = 0u; c.yy_hi = 0u;
+        c.xy_lo = 0u; c.xy_hi = 0u;
+        c.c = 1.0; c.s = 0.0;
+        c.u0_bits = floatBitsToInt(1e20);
+        c.u1_bits = floatBitsToInt(-1e20);
+        c.v0_bits = floatBitsToInt(1e20);
+        c.v1_bits = floatBitsToInt(-1e20);
+        c.pad0 = 0; c.pad1 = 0;
+        comps[i] = c;
+    }
+
+    s_above[lid] = above ? 1 : 0;
+    s_inv[lid] = invalid ? 1 : 0;
+    s_max[lid] = (inside && !invalid) ? value : 0.0;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (lid < stride) {
+            s_above[lid] += s_above[lid + stride];
+            s_inv[lid] |= s_inv[lid + stride];
+            s_max[lid] = max(s_max[lid], s_max[lid + stride]);
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        if (s_inv[0] != 0) {
+            atomicExchange(status.invalid_probability, 1);
+        }
+        if (s_above[0] != 0) {
+            atomicAdd(status.above_threshold, s_above[0]);
+        }
+        if (s_max[0] > 0.0) {
+            atomicMax(status.max_bits, floatBitsToUint(s_max[0]));
+        }
+    }
+}

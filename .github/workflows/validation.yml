@@ -105,6 +105,64 @@ jobs:
             ${{ runner.temp }}/okuread-work/ci/
             ${{ runner.temp }}/okuread-work/build/ci-${{ env.BUILD_CONFIG }}/Testing/Temporary/
 
+  linux:
+    # Omarchy is Arch Linux (docs/decisions/0028-linux-build.md). A release
+    # passes `ref` and skips this job, so a change in Arch's rolling toolchain
+    # cannot hold back the Windows installer.
+    if: ${{ !inputs.ref }}
+    name: Arch Linux (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [linux-cpu, linux-clang-cpu, linux-vulkan]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install git
+        run: |
+          if [[ ! -s /etc/pacman.d/gnupg/trustdb.gpg ]]; then
+            pacman-key --init
+            pacman-key --populate archlinux
+          fi
+          pacman -Syu --noconfirm --needed git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          if [[ "$PRESET" == "linux-vulkan" ]]; then
+            bash tools/linux/setup_arch.sh --vulkan --no-upgrade
+            pacman -S --noconfirm --needed vulkan-swrast
+          else
+            bash tools/linux/setup_arch.sh --no-upgrade
+          fi
+          pacman -Q gcc clang cmake ninja python openssl vulkan-icd-loader shaderc spirv-tools ncnn vulkan-swrast 2>/dev/null || true
+      - name: Build and run audited window-free tests as an ordinary user
+        env:
+          PRESET: ${{ matrix.preset }}
+        run: |
+          useradd --create-home builder
+          chown -R builder: "$GITHUB_WORKSPACE"
+          if [[ "$PRESET" == "linux-vulkan" ]]; then
+            runuser -u builder -- env OKUREAD_VULKAN_REQUIRE_EXECUTION=1 OKUREAD_CMAKE_EXTRA_ARGS="-DOKUREAD_VULKAN_REQUIRE_NCNN=ON" bash tools/linux/build.sh --preset "$PRESET"
+          else
+            runuser -u builder -- bash tools/linux/build.sh --preset "$PRESET"
+          fi
+      - name: Retain the run record on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-validation-${{ matrix.preset }}
+          retention-days: 14
+          if-no-files-found: warn
+          path: .work/evidence/
+
   installer-preflight-scenarios:
     if: github.event_name == 'workflow_dispatch' && inputs.installer_preflight && inputs.staging_release != ''
     name: Preflight (${{ matrix.scenario }})

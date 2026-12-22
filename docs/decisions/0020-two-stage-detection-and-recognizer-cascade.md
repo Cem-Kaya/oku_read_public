@@ -151,3 +151,19 @@ Largest N1-relative probability difference in the selected twenty is
 FP32 I/O bindings, without internal BF16/FP16 precision; the recipe is BF16.
 No new engine, profile or plan was built. This numeric diagnosis is excluded
 from timings. See the phase-3 report for case tables and the exact local receipts.
+
+## Amendment, 2026-12-22: native scale first, readings per label
+
+- The Medium detector reads a page with enough text at native scale, or at two
+  thirds of it for large type on a large screen, before it uses double scale.
+  Tiny's labels decide whether that reading holds. With more than 9% of them
+  missing, the page is read again at the next larger scale and nothing of the
+  first pass is kept. The rejected coarse gate above is different: it skipped
+  areas, while this pass still covers the whole screen.
+- A character that stands alone and upright is read upright first. The sideways
+  readings are alternatives and need better evidence to win.
+- A refresh no longer has to be byte-identical to a fresh read. An unchanged
+  label keeps its known frame when the detector finds it within half a pixel,
+  and readings are saved per label instead of per recognizer row.
+- One or two recognizer rows run in a batch of two. A saved reading serves both
+  batch sizes.

@@ -1,6 +1,9 @@
 // Adoption target: src/ocr/verified_file.cpp (oku_read_core).
 #include <okuread/ocr/verified_file.hpp>
-#include "bcrypt_sha256.hpp"
+#include "sha256_stream.hpp"
+#ifndef _WIN32
+#include "posix_file.hpp"
+#endif
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -8,6 +11,9 @@
 namespace okuread {
 namespace {
 using StreamHash = detail::Sha256Stream;
+
+#ifdef _WIN32
+using NativeFile = HANDLE;
 
 FileIdentity identity_of(HANDLE file) {
     BY_HANDLE_FILE_INFORMATION info{};
@@ -32,9 +38,47 @@ HANDLE open_asset(const std::filesystem::path& path) {
     return file;
 }
 
+void close_file(HANDLE file) noexcept { CloseHandle(file); }
+
+std::uint32_t read_chunk(HANDLE file, std::byte* destination, std::uint32_t requested) {
+    DWORD count{};
+    if (!ReadFile(file, destination, requested, &count, nullptr))
+        throw std::runtime_error("Local OCR asset read failed.");
+    return count;
+}
+#else
+using NativeFile = int;
+
+FileIdentity identity_of(int file) {
+    FileIdentity identity;
+    if (!detail::ordinary_identity(file, identity))
+        throw std::runtime_error("OCR assets must be ordinary local files.");
+    return identity;
+}
+
+int open_asset(const std::filesystem::path& path) {
+    const auto file = detail::open_read_only(path);
+    if (file < 0) {
+        // O_NOFOLLOW reports a final symbolic link as ELOOP, which Windows
+        // reports as a reparse point: not an ordinary local file.
+        if (errno == ELOOP) throw std::runtime_error("OCR assets must be ordinary local files.");
+        throw std::runtime_error("A required local OCR asset is missing or unavailable.");
+    }
+    return file;
+}
+
+void close_file(int file) noexcept { ::close(file); }
+
+std::uint32_t read_chunk(int file, std::byte* destination, std::uint32_t requested) {
+    const auto count = detail::read_some(file, destination, requested);
+    if (count < 0) throw std::runtime_error("Local OCR asset read failed.");
+    return static_cast<std::uint32_t>(count);
+}
+#endif
+
 struct Close {
-    HANDLE file;
-    ~Close() { CloseHandle(file); }
+    NativeFile file;
+    ~Close() { close_file(file); }
 };
 
 void check_cancel(const VerifyCancel& cancel) {
@@ -44,15 +88,12 @@ void check_cancel(const VerifyCancel& cancel) {
 // After reading exactly identity.size bytes: the file must not have grown,
 // and its identity must be unchanged. A writer that was already open before
 // us (sharing modes cannot revoke it) is caught here or by the digest pin.
-void check_stable(HANDLE file, const FileIdentity& before) {
+void check_stable(NativeFile file, const FileIdentity& before) {
     std::byte extra{};
-    DWORD count{};
-    if (!ReadFile(file, &extra, 1, &count, nullptr))
-        throw std::runtime_error("Local OCR asset read failed.");
-    if (count != 0 || !(identity_of(file) == before))
+    if (read_chunk(file, &extra, 1) != 0 || !(identity_of(file) == before))
         throw std::runtime_error("Local OCR asset changed while it was being verified.");
 }
-VerifiedBytes read_contents(HANDLE file,std::uint64_t size_limit,const VerifyCancel& cancel,bool retain_bytes) {
+VerifiedBytes read_contents(NativeFile file,std::uint64_t size_limit,const VerifyCancel& cancel,bool retain_bytes) {
     const auto before = identity_of(file);
     if (!before.size || before.size > size_limit)
         throw std::runtime_error("OCR asset exceeds its declared size limit.");
@@ -71,10 +112,10 @@ VerifiedBytes read_contents(HANDLE file,std::uint64_t size_limit,const VerifyCan
     std::uint64_t offset = 0;
     while (offset < before.size) {
         check_cancel(cancel);
-        DWORD count{};
         auto* destination = buffer.data() + (retain_bytes ? static_cast<std::size_t>(offset) : 0);
-        const auto requested = static_cast<DWORD>(std::min<std::uint64_t>(chunk,before.size - offset));
-        if (!ReadFile(file, destination, requested, &count, nullptr) || !count)
+        const auto requested = static_cast<std::uint32_t>(std::min<std::uint64_t>(chunk,before.size - offset));
+        const auto count = read_chunk(file, destination, requested);
+        if (!count)
             throw std::runtime_error("Local OCR asset read failed.");
         hash.add(std::span(destination, count));
         offset += count;
@@ -99,6 +140,7 @@ VerifiedBytes read_verified(const std::filesystem::path& path, std::uint64_t siz
     return read_contents(close.file,size_limit,cancel,true);
 }
 
+#ifdef _WIN32
 ResidentVerifiedFile::ResidentVerifiedFile(const AssetRequest& request,const VerifyCancel& cancel) {
     const auto file=open_asset(request.path);
     try{verified_=read_contents(file,request.size_limit,cancel,request.retain_bytes);}
@@ -109,7 +151,19 @@ ResidentVerifiedFile::~ResidentVerifiedFile(){if(handle_)CloseHandle(static_cast
 bool ResidentVerifiedFile::path_still_same(const std::filesystem::path& path) const {
     return handle_ && same_file(path,verified_.identity);
 }
+#else
+ResidentVerifiedFile::ResidentVerifiedFile(const AssetRequest& request,const VerifyCancel& cancel) {
+    detail::Descriptor file(open_asset(request.path));
+    verified_=read_contents(file.value,request.size_limit,cancel,request.retain_bytes);
+    handle_=file.release();
+}
+ResidentVerifiedFile::~ResidentVerifiedFile(){if(handle_>=0)::close(handle_);}
+bool ResidentVerifiedFile::path_still_same(const std::filesystem::path& path) const {
+    return handle_>=0 && same_file(path,verified_.identity);
+}
+#endif
 
+#ifdef _WIN32
 HeldVerifiedFile::HeldVerifiedFile(const std::filesystem::path& path, std::uint64_t size_limit,
                                    const VerifyCancel& cancel) {
     const auto file = open_asset(path);
@@ -131,6 +185,24 @@ void HeldVerifiedFile::close() noexcept {
 bool HeldVerifiedFile::path_still_same(const std::filesystem::path& path) const {
     return handle_ && same_file(path,identity_);
 }
+#else
+HeldVerifiedFile::HeldVerifiedFile(const std::filesystem::path& path, std::uint64_t size_limit,
+                                   const VerifyCancel& cancel) {
+    detail::Descriptor file(open_asset(path));
+    const auto verified = read_contents(file.value,size_limit,cancel,false);
+    identity_ = verified.identity;
+    digest_ = verified.digest;
+    handle_ = file.release(); // keeps the hashed inode until close()/destruction
+}
+HeldVerifiedFile::~HeldVerifiedFile() { close(); }
+void HeldVerifiedFile::close() noexcept {
+    if (handle_ >= 0) ::close(handle_);
+    handle_ = -1;
+}
+bool HeldVerifiedFile::path_still_same(const std::filesystem::path& path) const {
+    return handle_ >= 0 && same_file(path,identity_);
+}
+#endif
 
 std::vector<VerifiedAsset> verify_assets(std::span<const AssetRequest> requests, const VerifyCancel& cancel) {
     std::vector<VerifiedAsset> results(requests.size());

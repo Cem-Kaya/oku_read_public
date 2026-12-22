@@ -1,5 +1,6 @@
 #pragma once
-#include <okuread/prototype/gpu.hpp>
+#include <okuread/prototype/ocr_types.hpp>
+#include <okuread/prototype/orientation.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -41,7 +42,120 @@ inline bool closed_tile_gap(const gpu::Quad& line,const DetectionTileEnds& ends,
     return std::max(a,b)<=48.F && gap>=.5F*std::min(a,b);
 }
 
+using QuadPoints=std::array<std::array<double,2>,4>;
+inline double doubled_area(std::span<const std::array<double,2>> p) noexcept {
+    double sum{};
+    for(size_t k=0;k<p.size();++k){const auto& a=p[k];const auto& b=p[(k+1)%p.size()];sum+=a[0]*b[1]-b[0]*a[1];}
+    return sum;
+}
+// The corners of a text frame, all turned the same way. A finite frame that is
+// not convex counts as its upright box, so that its area and its overlaps
+// agree. A frame with a non-finite corner has no area.
+inline QuadPoints quad_points(const float* q) noexcept {
+    QuadPoints p{};
+    for(unsigned k=0;k<8;++k)if(!std::isfinite(q[k]))return p;
+    for(unsigned k=0;k<4;++k)p[k]={double(q[2*k]),double(q[2*k+1])};
+    unsigned left{},right{};
+    for(unsigned k=0;k<4;++k) {
+        const auto& a=p[k];const auto& b=p[(k+1)%4];const auto& c=p[(k+2)%4];
+        const double cross=(b[0]-a[0])*(c[1]-b[1])-(b[1]-a[1])*(c[0]-b[0]);
+        left+=cross>1e-9;right+=cross<-1e-9;
+    }
+    if(left && !right)return p;
+    if(right && !left){std::swap(p[1],p[3]);return p;}
+    double l=p[0][0],t=p[0][1],r=l,b=t;
+    for(const auto& c:p){l=std::min(l,c[0]);t=std::min(t,c[1]);r=std::max(r,c[0]);b=std::max(b,c[1]);}
+    return {{{l,t},{r,t},{r,b},{l,b}}};
+}
+inline float quad_area(const float* q) noexcept { return static_cast<float>(doubled_area(quad_points(q))*.5); }
+
+// The area two text frames share. For level text this equals the overlap of
+// the upright bounds. The bounds of two tilted words can overlap although
+// their frames never touch.
+inline float quad_intersection(const float* a,const float* b) noexcept {
+    const auto subject=quad_points(a),clip=quad_points(b);
+    for(unsigned k=0;k<2;++k) {
+        const auto range=[&](const QuadPoints& p){return std::minmax({p[0][k],p[1][k],p[2][k],p[3][k]});};
+        const auto x=range(subject),y=range(clip);
+        // A frame without any extent, such as a non-finite one, shares nothing.
+        if(x.second<=x.first || y.second<=y.first || x.second<=y.first || y.second<=x.first)return 0.F;
+    }
+    // Sutherland-Hodgman. A convex quad cut by four half planes has at most
+    // eight corners.
+    std::array<std::array<double,2>,8> from{},to{};
+    std::copy(subject.begin(),subject.end(),from.begin());
+    size_t count=4;
+    for(unsigned e=0;e<4 && count>=3;++e) {
+        const auto& p=clip[e];const auto& q=clip[(e+1)%4];
+        const auto side=[&](const std::array<double,2>& c){return (q[0]-p[0])*(c[1]-p[1])-(q[1]-p[1])*(c[0]-p[0]);};
+        size_t kept{};
+        const auto keep=[&](std::array<double,2> c){if(kept<to.size())to[kept++]=c;};
+        for(size_t i=0;i<count;++i) {
+            const auto& before=from[(i+count-1)%count];const auto& at=from[i];
+            const double u=side(before),v=side(at);
+            if((u<0)!=(v<0)) {
+                const double s=u/(u-v);
+                keep({before[0]+s*(at[0]-before[0]),before[1]+s*(at[1]-before[1])});
+            }
+            if(v>=0)keep(at);
+        }
+        count=kept;from=to;
+    }
+    return count<3?0.F:static_cast<float>(std::abs(doubled_area({from.data(),count}))*.5);
+}
+
+// Whether two frames lie within `reach` of each other across every edge. For
+// level text this equals growing the upright bounds by `reach`.
+inline bool quads_within_reach(const QuadPoints& a,const QuadPoints& b,double reach) noexcept {
+    for(const auto* edges:{&a,&b})for(unsigned e=0;e<4;++e) {
+        const auto& p=(*edges)[e];const auto& q=(*edges)[(e+1)%4];
+        const double x=p[1]-q[1],y=q[0]-p[0],length=std::hypot(x,y);
+        if(!(length>1e-9))continue;
+        const auto range=[&](const QuadPoints& c) {
+            const auto at=[&](unsigned k){return (c[k][0]*x+c[k][1]*y)/length;};
+            return std::minmax({at(0),at(1),at(2),at(3)});
+        };
+        const auto u=range(a),v=range(b);
+        if(u.first-reach>=v.second || v.first-reach>=u.second)return false;
+    }
+    return true;
+}
+
+inline bool seam_window_overlaps_curve(const gpu::Quad& curve,const gpu::Quad& detection) noexcept {
+    const float curve_area=quad_area(curve.xy);
+    return curve_area>0 && quad_intersection(curve.xy,detection.xy)>.3F*curve_area;
+}
+
 inline bool provisional_edge_fragment(const gpu::Quad&,bool,const gpu::Quad&,bool) noexcept;
+// Whether two parallel frames lie on one line of text: across the wider
+// frame's baseline (or their symmetric mean when widths are equal) they share
+// at least half of the thinner one's height.
+// Upright bounds of tilted lines grow with their length, so the bounds of two
+// neighbouring lines on a tilted card can overlap by most of their area while
+// their letters never touch. For level text this holds whenever the bounds
+// overlap by more than half of the smaller one, so it changes nothing there.
+inline bool share_text_band(const gpu::Quad& a,const gpu::Quad& b) noexcept {
+    for(unsigned k=0;k<8;++k)if(!std::isfinite(a.xy[k]) || !std::isfinite(b.xy[k]))return false;
+    const auto width=[](const gpu::Quad& q){return std::hypot(q.xy[2]-q.xy[0],q.xy[3]-q.xy[1]);};
+    const auto height=[](const gpu::Quad& q){return std::hypot(q.xy[6]-q.xy[0],q.xy[7]-q.xy[1]);};
+    const auto aw=width(a),bw=width(b),ah=height(a),bh=height(b);
+    if(!(aw>0 && bw>0 && ah>0 && bh>0))return false;
+    float ux{},uy{};
+    if(aw>bw){ux=(a.xy[2]-a.xy[0])/aw;uy=(a.xy[3]-a.xy[1])/aw;}
+    else if(bw>aw){ux=(b.xy[2]-b.xy[0])/bw;uy=(b.xy[3]-b.xy[1])/bw;}
+    else {
+        const auto ax=(a.xy[2]-a.xy[0])/aw,ay=(a.xy[3]-a.xy[1])/aw;
+        const auto bx=(b.xy[2]-b.xy[0])/bw,by=(b.xy[3]-b.xy[1])/bw;
+        const float sign=ax*bx+ay*by<0?-1.F:1.F;
+        const auto mx=ax+sign*bx,my=ay+sign*by,m=std::hypot(mx,my);
+        if(!(m>0))return false;
+        ux=mx/m;uy=my/m;
+    }
+    float dx{},dy{};
+    for(unsigned k=0;k<4;++k){dx+=(b.xy[2*k]-a.xy[2*k])*.25F;dy+=(b.xy[2*k+1]-a.xy[2*k+1])*.25F;}
+    const auto offset=std::abs(-dx*uy+dy*ux);
+    return (ah+bh)*.5F-offset>=.5F*std::min(ah,bh);
+}
 // Tile-edge fragments have noisy moment angles. Use the WIDER observation's
 // baseline for continuation, just as the union uses its frame. Otherwise a
 // two-letter seam fragment can tilt the distance test enough to reject the
@@ -51,6 +165,7 @@ inline bool provisional_edge_fragment(const gpu::Quad&,bool,const gpu::Quad&,boo
 inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu::Quad& b,bool b_edge,
                                         bool cross_tile_continuation=true,bool opposite_vertical_cuts=false) noexcept {
     if(a.ribbon.valid || b.ribbon.valid || a.ribbon.unsupported || b.ribbon.unsupported)return false;
+    for(unsigned k=0;k<8;++k)if(!std::isfinite(a.xy[k]) || !std::isfinite(b.xy[k]))return false;
     const auto aw=std::hypot(a.xy[2]-a.xy[0],a.xy[3]-a.xy[1]),bw=std::hypot(b.xy[2]-b.xy[0],b.xy[3]-b.xy[1]);
     const auto ah=std::hypot(a.xy[6]-a.xy[0],a.xy[7]-a.xy[1]),bh=std::hypot(b.xy[6]-b.xy[0],b.xy[7]-b.xy[1]);
     if(aw<2 || bw<2 || ah<2 || bh<2 || ah>bh*2 || bh>ah*2)return false;
@@ -60,7 +175,7 @@ inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu
     // label can have opposite principal-axis signs. The union uses the
     // wider baseline and recognition will check both reading directions.
     const bool reversed=cosine<=-.985F && opposite_vertical_cuts && cross_tile_continuation && a_edge && b_edge &&
-        std::abs(ay)>=8*std::abs(ax) && std::abs(by)>=8*std::abs(bx);
+        orientation::near_vertical(ax,ay) && orientation::near_vertical(bx,by);
     if(cosine<.985F && !reversed)return false;
     const auto bounds=[](const gpu::Quad& q){
         std::array<float,4> r{q.xy[0],q.xy[1],q.xy[0],q.xy[1]};
@@ -70,7 +185,11 @@ inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu
     if(reversed && (std::min(aa[3],bb[3])-std::max(aa[1],bb[1])<.5F*std::min(ah,bh) ||
                     std::max(aa[3],bb[3])-std::min(aa[1],bb[1])>19*std::min(ah,bh)))return false;
     const auto overlap=std::max(0.F,std::min(aa[2],bb[2])-std::max(aa[0],bb[0]))*std::max(0.F,std::min(aa[3],bb[3])-std::max(aa[1],bb[1]));
-    if(overlap>.55F*std::min((aa[2]-aa[0])*(aa[3]-aa[1]),(bb[2]-bb[0])*(bb[3]-bb[1])))return true;
+    if(overlap>.55F*std::min((aa[2]-aa[0])*(aa[3]-aa[1]),(bb[2]-bb[0])*(bb[3]-bb[1])) && share_text_band(a,b)) {
+        // Two pieces of one steep line can share a band without touching.
+        const auto smaller=std::min(quad_area(a.xy),quad_area(b.xy));
+        if(smaller>0 && quad_intersection(a.xy,b.xy)>.25F*smaller)return true;
+    }
     if(!cross_tile_continuation || (!a_edge && !b_edge))return false;
     const bool provisional=provisional_edge_fragment(a,a_edge,b,b_edge);
     const auto ux=provisional && bw>aw?bx:ax,uy=provisional && bw>aw?by:ay;
@@ -259,7 +378,9 @@ inline bool seam_cut_needs_window(float width,float height,float thickness,unsig
     return thickness>=(seam_cut_along(width,height,cut)?24.F:64.F);
 }
 // `along`: a seam cut the piece along its length (seam_cut_along).
-struct SeamCut { float left{},top{},right{},bottom{},thickness{};bool along{true}; };
+// `quad`: the piece's frame, when known. Separate tilted lines whose upright
+// bounds overlap keep separate windows.
+struct SeamCut { float left{},top{},right{},bottom{},thickness{};bool along{true};std::array<float,8> quad{}; };
 struct SeamWindow {
     int x{},y{},width{},height{},divisor{1}; // source pixels; x and y are multiples of divisor
     float left{},top{},right{},bottom{};     // the cut pieces it was planned for
@@ -280,21 +401,33 @@ inline constexpr int seam_window_limit=8,seam_window_side=960;
 inline std::vector<SeamWindow> seam_windows(std::span<const SeamCut> cuts,int image_width,int image_height,int columns=seam_window_side,int rows=seam_window_side) {
     std::vector<SeamWindow> result;
     if(image_width<1 || image_height<1 || columns<32 || rows<32)return result;
-    std::vector<SeamCut> groups;
+    std::vector<SeamCut> pieces;
     for(const auto& c:cuts)
         if(std::isfinite(c.left) && std::isfinite(c.top) && std::isfinite(c.right) && std::isfinite(c.bottom) && std::isfinite(c.thickness) &&
-           c.right>c.left && c.bottom>c.top && c.thickness>=2 && c.left<image_width && c.top<image_height && c.right>0 && c.bottom>0)groups.push_back(c);
+           c.right>c.left && c.bottom>c.top && c.thickness>=2 && c.left<image_width && c.top<image_height && c.right>0 && c.bottom>0)pieces.push_back(c);
+    std::vector<QuadPoints> frames;frames.reserve(pieces.size());
+    for(const auto& c:pieces) {
+        const float box[8]{c.left,c.top,c.right,c.top,c.right,c.bottom,c.left,c.bottom};
+        frames.push_back(quad_points(quad_area(c.quad.data())>0?c.quad.data():box));
+    }
     // Pieces of one line overlap (their tiles do) or lie within a quarter of
     // their thickness. Separate lines further apart keep separate windows.
-    for(bool merged=true;merged;) {
-        merged=false;
-        for(size_t i=0;i<groups.size() && !merged;++i)for(size_t j=i+1;j<groups.size();++j) {
-            const auto a=groups[i],b=groups[j];const float reach=.25F*std::min(a.thickness,b.thickness);
-            if(a.left-reach<b.right && b.left-reach<a.right && a.top-reach<b.bottom && b.top-reach<a.bottom) {
-                groups[i]={std::min(a.left,b.left),std::min(a.top,b.top),std::max(a.right,b.right),std::max(a.bottom,b.bottom),std::max(a.thickness,b.thickness),a.along || b.along};
-                groups.erase(groups.begin()+static_cast<std::ptrdiff_t>(j));merged=true;break;
-            }
-        }
+    // Each group is a connected set, rooted at its first piece.
+    std::vector<size_t> root(pieces.size());std::iota(root.begin(),root.end(),size_t{});
+    const auto find=[&](size_t i){while(root[i]!=i)i=root[i]=root[root[i]];return i;};
+    for(size_t i=0;i<pieces.size();++i)for(size_t j=i+1;j<pieces.size();++j) {
+        const auto& a=pieces[i];const auto& b=pieces[j];
+        const float reach=.25F*std::min(a.thickness,b.thickness);
+        if(!(a.left-reach<b.right && b.left-reach<a.right && a.top-reach<b.bottom && b.top-reach<a.bottom))continue;
+        const auto x=find(i),y=find(j);
+        if(x!=y && quads_within_reach(frames[i],frames[j],reach))root[std::max(x,y)]=std::min(x,y);
+    }
+    std::vector<SeamCut> groups;std::vector<size_t> slot(pieces.size());
+    for(size_t i=0;i<pieces.size();++i) {
+        const auto first=find(i);
+        if(first==i){slot[i]=groups.size();groups.push_back(pieces[i]);continue;}
+        auto& a=groups[slot[first]];const auto& b=pieces[i];
+        a={std::min(a.left,b.left),std::min(a.top,b.top),std::max(a.right,b.right),std::max(a.bottom,b.bottom),std::max(a.thickness,b.thickness),a.along || b.along};
     }
     std::stable_sort(groups.begin(),groups.end(),[](const SeamCut& a,const SeamCut& b){return a.thickness>b.thickness;});
     for(const auto& g:groups) {

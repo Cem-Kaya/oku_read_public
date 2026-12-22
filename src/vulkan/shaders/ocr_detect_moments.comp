@@ -1,0 +1,74 @@
+#version 450
+// Pass 3 of Vulkan detector post-processing (counterpart of moments() in
+// cuda/ocr_detect_post.cu). Flattens component roots and accumulates exact
+// signed 64-bit integer moments using paired 32-bit atomicAdd so no
+// VK_KHR_shader_atomic_int64 extension is required.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) coherent buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 1, std430) coherent buffer Components {
+    Component comps[];
+};
+
+layout(push_constant) uniform Params {
+    int w;
+    int h;
+} p;
+
+int find_root(int i) {
+    int next = atomicOr(labels[i], 0);
+    while (next != i) {
+        int anc = atomicOr(labels[next], 0);
+        atomicMin(labels[i], anc);
+        i = next;
+        next = anc;
+    }
+    return i;
+}
+
+#define ADD_S64(LO_FIELD, HI_FIELD, VAL)                                 \
+    {                                                                    \
+        int _v = (VAL);                                                  \
+        uint _lo = uint(_v);                                             \
+        uint _hi = (_v < 0) ? 0xffffffffu : 0u;                          \
+        uint _old = atomicAdd(LO_FIELD, _lo);                            \
+        uint _carry = ((_old + _lo) < _old) ? 1u : 0u;                   \
+        uint _hi_add = _hi + _carry;                                     \
+        if (_hi_add != 0u) {                                             \
+            atomicAdd(HI_FIELD, _hi_add);                                \
+        }                                                                \
+    }
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.w * p.h || labels[i] < 0) {
+        return;
+    }
+    int r = find_root(i);
+    labels[i] = r;
+    int dx = (i % p.w) - (r % p.w);
+    int dy = (i / p.w) - (r / p.w);
+    atomicAdd(comps[r].n, 1);
+    ADD_S64(comps[r].x_lo,  comps[r].x_hi,  dx);
+    ADD_S64(comps[r].y_lo,  comps[r].y_hi,  dy);
+    ADD_S64(comps[r].xx_lo, comps[r].xx_hi, dx * dx);
+    ADD_S64(comps[r].yy_lo, comps[r].yy_hi, dy * dy);
+    ADD_S64(comps[r].xy_lo, comps[r].xy_hi, dx * dy);
+}

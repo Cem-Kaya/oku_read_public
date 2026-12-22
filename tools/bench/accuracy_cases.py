@@ -925,6 +925,12 @@ def suite(name, *, renderer=False):
         yield from typography()
     elif name == 'inverted':
         yield from angle_labels(inverted=True)
+    elif name == 'slanted-lines':
+        from accuracy_hard import slanted_lines
+        yield from slanted_lines()
+    elif name == 'user-hard' and not renderer:
+        from accuracy_hard import user_cases
+        yield from user_cases()
     elif name in STRESS_SUITES:
         yield from stress(name)
     elif name in ('charts', 'challenges', 'challenges-83'):

@@ -1,0 +1,9 @@
+#pragma once
+// Generated from the shipping CUDA preset, independent of the local build GPU.
+namespace okuread::prototype {
+inline constexpr int packaged_sms[]{@_okuread_packaged_sms@};
+inline constexpr bool packaged_gpu(int sm) noexcept {
+    for(int target:packaged_sms)if(target==sm)return true;
+    return false;
+}
+}

@@ -6,11 +6,12 @@
 //     per-unit accept decision with fileToken==false and supplementary letters).
 // Implemented in src/prototype/snapshot_native.cpp against the measured
 // unicode_tables.hpp so only that translation unit parses the tables.
+#include <okuread/prototype/text_unit.hpp>
 #include <string>
 
 namespace okuread::native_decode {
 
-std::wstring decode_utf8_strict(const std::string& text);
-bool high_risk_token(const std::wstring& text);
+text_string decode_utf8_strict(const std::string& text);
+bool high_risk_token(const text_string& text);
 
 } // namespace okuread::native_decode

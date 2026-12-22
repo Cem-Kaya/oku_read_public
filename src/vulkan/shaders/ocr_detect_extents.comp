@@ -1,0 +1,77 @@
+#version 450
+// Pass 5 of Vulkan detector post-processing (counterpart of extents() in
+// cuda/ocr_detect_post.cu). Projects each active component pixel onto the
+// component's PCA axes and updates (u0, u1, v0, v1) via float CAS atomics.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 1, std430) coherent buffer Components {
+    Component comps[];
+};
+
+layout(push_constant) uniform Params {
+    int w;
+    int h;
+} p;
+
+#define ATOMIC_MIN_FLOAT(FIELD, VAL)                                      \
+    {                                                                     \
+        int _old = (FIELD);                                               \
+        int _target = floatBitsToInt(VAL);                                \
+        for (;;) {                                                        \
+            if (intBitsToFloat(_old) <= (VAL)) break;                     \
+            int _prev = atomicCompSwap((FIELD), _old, _target);           \
+            if (_prev == _old) break;                                     \
+            _old = _prev;                                                 \
+        }                                                                 \
+    }
+
+#define ATOMIC_MAX_FLOAT(FIELD, VAL)                                      \
+    {                                                                     \
+        int _old = (FIELD);                                               \
+        int _target = floatBitsToInt(VAL);                                \
+        for (;;) {                                                        \
+            if (intBitsToFloat(_old) >= (VAL)) break;                     \
+            int _prev = atomicCompSwap((FIELD), _old, _target);           \
+            if (_prev == _old) break;                                     \
+            _old = _prev;                                                 \
+        }                                                                 \
+    }
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.w * p.h) {
+        return;
+    }
+    int r = labels[i];
+    if (r < 0 || comps[r].n < 9) {
+        return;
+    }
+    float x = float(i % p.w);
+    float y = float(i / p.w);
+    float c = comps[r].c;
+    float s = comps[r].s;
+    float u = x * c + y * s;
+    float v = -x * s + y * c;
+    ATOMIC_MIN_FLOAT(comps[r].u0_bits, u);
+    ATOMIC_MAX_FLOAT(comps[r].u1_bits, u);
+    ATOMIC_MIN_FLOAT(comps[r].v0_bits, v);
+    ATOMIC_MAX_FLOAT(comps[r].v1_bits, v);
+}

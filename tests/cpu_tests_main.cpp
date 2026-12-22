@@ -5,14 +5,18 @@
 
 int okuread_suite_core_main();
 int okuread_suite_native_workflow_main();
+int okuread_suite_worker_metrics_adapter_main();
 int okuread_suite_verified_file_main();
-#ifdef _WIN32
+int okuread_suite_native_capture_exposure_main();
+int okuread_suite_native_report_issue_main();
 int okuread_suite_native_snapshot_decoder_main();
 int okuread_suite_native_reading_blocks_main();
 int okuread_suite_native_drawing_plan_main();
 int okuread_suite_native_snapshot_wire_main();
-int okuread_suite_native_capture_exposure_main();
+int okuread_suite_native_report_image_main();
 int okuread_suite_native_control_placement_main();
+#ifdef _WIN32
+int okuread_suite_setup_models_main();
 #endif
 
 namespace {
@@ -24,14 +28,18 @@ struct Suite {
 constexpr Suite suites[] = {
     {"core", okuread_suite_core_main},
     {"native_workflow", okuread_suite_native_workflow_main},
+    {"worker_metrics_adapter", okuread_suite_worker_metrics_adapter_main},
     {"verified_file", okuread_suite_verified_file_main},
-#ifdef _WIN32
+    {"native_capture_exposure", okuread_suite_native_capture_exposure_main},
+    {"native_report_issue", okuread_suite_native_report_issue_main},
     {"native_snapshot_decoder", okuread_suite_native_snapshot_decoder_main},
     {"native_reading_blocks", okuread_suite_native_reading_blocks_main},
     {"native_drawing_plan", okuread_suite_native_drawing_plan_main},
     {"native_snapshot_wire", okuread_suite_native_snapshot_wire_main},
-    {"native_capture_exposure", okuread_suite_native_capture_exposure_main},
+    {"native_report_image", okuread_suite_native_report_image_main},
     {"native_control_placement", okuread_suite_native_control_placement_main},
+#ifdef _WIN32
+    {"setup_models", okuread_suite_setup_models_main},
 #endif
 };
 } // namespace

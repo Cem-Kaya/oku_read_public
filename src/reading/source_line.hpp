@@ -1,6 +1,7 @@
 #pragma once
 #include <okuread/prototype/letter_bands.hpp>
 #include <okuread/prototype/ink_cover.hpp>
+#include <okuread/prototype/text_unit.hpp>
 // Test-only, memory-only handoff for one flat OCR line. Coordinates are
 // physical desktop pixels; no aspect ratio, zoom or Magnifier state is used.
 #include <algorithm>
@@ -19,7 +20,7 @@ struct SourceBox {
     std::int64_t bottom() const { return std::int64_t(y)+height; }
 };
 struct SourceWord {
-    SourceBox box;std::wstring text;
+    SourceBox box;text_string text;
     std::uint32_t foreground{},background{0xffffff};bool has_colors{};
     // Decision 0026: the paper around this box was measured flat in `background`.
     // Only the opt-in fill behind drawn text reads it.
@@ -53,12 +54,18 @@ struct SourceWord {
     // and only with the opt-in cover.
     SharedInkCover ink_cover;
 };
-static_assert(sizeof(SourceBox)==16 && sizeof(wchar_t)==2);
+static_assert(sizeof(SourceBox)==16 && sizeof(text_unit)==2);
 // Round 9: the desktop pixels a word's cover paints: where its original
 // letters were measured, which may differ from where it is drawn now.
 inline SourceBox cover_rectangle(const SourceWord& word) {
     if(!word.ink_cover)return {};
-    return {word.box.x+word.ink_cover->dx,word.box.y+word.ink_cover->dy,word.ink_cover->width,word.ink_cover->height};
+    const auto x64=static_cast<std::int64_t>(word.box.x)+word.ink_cover->dx;
+    const auto y64=static_cast<std::int64_t>(word.box.y)+word.ink_cover->dy;
+    const auto r64=x64+word.ink_cover->width;
+    const auto b64=y64+word.ink_cover->height;
+    if(x64<std::numeric_limits<std::int32_t>::min() || y64<std::numeric_limits<std::int32_t>::min() ||
+       r64>std::numeric_limits<std::int32_t>::max() || b64>std::numeric_limits<std::int32_t>::max())return {};
+    return {static_cast<std::int32_t>(x64),static_cast<std::int32_t>(y64),word.ink_cover->width,word.ink_cover->height};
 }
 // A cover belongs to its word's box and the place it was recognized at: within
 // the measured padding plus half the box of either one.
@@ -67,6 +74,7 @@ inline bool cover_near_word(const SourceWord& word) {
     const auto& c=*word.ink_cover;
     if(c.box_width!=word.box.width || c.box_height!=word.box.height)return false;
     const auto r=cover_rectangle(word);
+    if(r.width<=0 || r.height<=0)return false;
     auto anchor=word.box;
     if(word.reading_box.width>0 && word.reading_box.height>0) {
         const auto x=std::min(anchor.x,word.reading_box.x),y=std::min(anchor.y,word.reading_box.y);
@@ -134,7 +142,7 @@ struct SourceLine {
     SourceBox monitor;
     std::vector<SourceWord> words;
     SourceBox bounds() const { return SourceLineView{monitor,words}.bounds(); }
-    std::wstring text() const { std::wstring result;for(const auto& word:words) { if(!result.empty())result+=L'\t';result+=word.text; }return result; }
+    text_string text() const { text_string result;for(const auto& word:words) { if(!result.empty())result+=OKUREAD_TEXT('\t');result+=word.text; }return result; }
     void validate() const { SourceLineView{monitor,words}.validate(); }
 };
 constexpr std::uint32_t source_line_magic=0x31534c4f; // OLS1
@@ -145,7 +153,7 @@ inline void append_valid_source_line(std::vector<std::byte>& bytes,const SourceL
     append(source_line_magic);append(line.monitor);append(static_cast<std::uint32_t>(line.words.size()));
     for(const auto& word:line.words) {
         append(word.box);append(static_cast<std::uint32_t>(word.text.size()));
-        const auto* p=reinterpret_cast<const std::byte*>(word.text.data());bytes.insert(bytes.end(),p,p+word.text.size()*sizeof(wchar_t));
+        const auto* p=reinterpret_cast<const std::byte*>(word.text.data());bytes.insert(bytes.end(),p,p+word.text.size()*sizeof(text_unit));
     }
 }
 } // namespace detail
@@ -162,8 +170,8 @@ inline SourceLine decode_source_line(std::span<const std::byte> bytes) {
     if(!count || count>32)throw std::runtime_error("Invalid native source-line count.");
     for(unsigned i=0;i<count;++i) {
         SourceWord word;word.box=read.operator()<SourceBox>();const auto characters=read.operator()<std::uint32_t>();
-        if(!characters || characters>2048 || bytes.size()<characters*sizeof(wchar_t))throw std::runtime_error("Invalid native source-line text.");
-        word.text.resize(characters);std::memcpy(word.text.data(),bytes.data(),characters*sizeof(wchar_t));bytes=bytes.subspan(characters*sizeof(wchar_t));result.words.push_back(std::move(word));
+        if(!characters || characters>2048 || bytes.size()<characters*sizeof(text_unit))throw std::runtime_error("Invalid native source-line text.");
+        word.text.resize(characters);std::memcpy(word.text.data(),bytes.data(),characters*sizeof(text_unit));bytes=bytes.subspan(characters*sizeof(text_unit));result.words.push_back(std::move(word));
     }
     if(!bytes.empty())throw std::runtime_error("Unexpected native source-line bytes.");result.validate();return result;
 }

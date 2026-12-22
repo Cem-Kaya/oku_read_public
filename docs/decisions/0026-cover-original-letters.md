@@ -1,8 +1,11 @@
-# 0026 — An opt-in setting covers the original letters
+# 0026 — A setting covers the original letters
+
+On 2026-12-19 the owner changed the default to **on**. This supersedes the
+original default and storage rule below. See [decision 0027](0027-controls-and-issue-reports.md).
 
 Status: built in UI council rounds 7, 8 and 9 on the owner's decision of 2026-11-30,
 and rewritten in round 9 as one record of the rule as it stands ("History" at the
-end says what each round did). Off by default. Checked with window-free tests, a
+end says what each round did). Originally off by default. Checked with window-free tests, a
 GPU kernel test on generated boxes, the four owner images through the private file
 diagnostic, and private-desktop Settings tests (also in Windows high contrast and
 at 225% text). No owner hands-on check on a real screen, and no Narrator, NVDA or
@@ -19,9 +22,9 @@ an opt-in setting. The owner's flood-fill idea of round 8 made it work over pict
 
 ## Rule
 
-- Settings, Reading group: the stock checkbox **Cover original letters** (Alt+C). Off
-  by default. Stored as `cover_letters=1` in `settings.txt`; the line is absent when
-  off, so earlier builds still read the file.
+- Settings, Reading group, contains the stock checkbox **Cover original
+  letters** (Alt+C). The current default is on. Older releases omitted the
+  preference when off.
 - When it is on, each drawn word is handled in this order:
   1. **A word with an ink mask**: only the pixels of the mask (the original letter
      ink) are painted, each with the background measured around the original letters

@@ -8,6 +8,16 @@ covers core contracts, workflow policy, asset verification, native snapshot
 decoding, drawing/reading layout, capture exposure, control placement and
 independence guards. Reports are retained on failure.
 
+The same workflow builds Linux in an `archlinux:latest` container with
+`linux-cpu` (GCC), `linux-clang-cpu`, and `linux-vulkan` (GCC, SPIR-V shaders and
+`ncnn` verified on `vulkan-swrast` / Lavapipe). It runs
+`tools/linux/setup_arch.sh` and then `tools/linux/build.sh` as an ordinary
+user, so only the audited window-free tests in `tools/linux/test_catalog.py`
+run. Arch is rolling, so the image is a tag and not a pinned digest, and a
+new compiler can fail this job without a source change. A release passes a
+tag `ref` and skips the Linux job; the Windows installer never waits for it.
+There is no Linux release yet.
+
 The source stays in the checkout; ephemeral build and test storage stays under
 `$RUNNER_TEMP/okuread-work` via `OKUREAD_WORK_DIR` (locally `<repo>/.work/`).
 Action revisions are pinned to complete commit hashes. Test jobs have read-only
@@ -30,6 +40,9 @@ checks do not establish GPU OCR, capture, physical input, visible rendering or
 screen-reader speech. Models and TensorRT engines are never committed or bundled
 in the MSI; setup downloads pinned Medium models and optional Tiny/Small models without requiring a GPU.
 The first requested read prepares missing device engines locally and offline.
+An update keeps the engines already prepared. Raise a version in
+`include/okuread/ocr/plan_version.hpp` only if this release must prepare them
+again ([decision 0030](decisions/0030-prepared-model-versions.md)).
 `OKUREAD_PREPARE_GPU=1` optionally performs preparation during setup.
 Quiet/basic installation has no custom retry/error dialogs; mandatory download failures
 return a real failure and roll back. Optional failures complete with Medium.

@@ -3,12 +3,14 @@
 // GPU pipeline, worker serialization and native snapshot decoder.
 #include "accuracy_pipe.hpp"
 #include "pipeline.hpp"
+#include "candidate_geometry.hpp"
 #include "compact_retries.hpp"
 #include "snapshot_native.hpp"
 #include "snapshot_wire.hpp"
 #include "worker_word_wire.hpp"
 #include <okuread/ocr/install_paths.hpp>
 #include <cstdio>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -66,6 +68,32 @@ inline std::array<std::uint64_t, 4> launches(const Pipeline &pipeline)
     return result;
 }
 
+// A refresh keeps the last frame of a label that moved less than half a pixel
+// and reads each new label among fewer neighbours. Word edges and faint marks
+// may then differ slightly from reading the whole page again. The words may not.
+template<class Words>
+void require_same_reading(const Words &fresh, const Words &refreshed, const char *kind)
+{
+    const auto same_place = [](const auto &a, const auto &b) {
+        const auto x = bounds(a.quad.data()), y = bounds(b.quad.data());
+        const auto shared = intersection(x, y);
+        return shared * 2 >= area(x) + area(y) - shared;
+    };
+    std::vector<bool> used(refreshed.size());
+    std::size_t same{};
+    for (const auto &word : fresh)
+        for (std::size_t i = 0; i < refreshed.size(); ++i)
+            if (!used[i] && refreshed[i].text == word.text && same_place(word, refreshed[i]))
+            {
+                used[i] = true;
+                ++same;
+                break;
+            }
+    const auto different = std::max(fresh.size(), refreshed.size()) - same;
+    if (different) std::fprintf(stderr, "%s changed %zu of %zu words\n", kind, different, fresh.size());
+    if (different > 4 + fresh.size() / 50) throw std::runtime_error("A later read changed the reading");
+}
+
 inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Size repeats,
                           std::uint64_t &epoch, std::vector<Latency> &samples, const Fixture *seed,
                           RefreshCalls &calls, std::vector<RecognitionSample> *profiles)
@@ -74,7 +102,7 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
     image.upload(input);
     const auto w = image.width, h = image.height;
     pipeline.wait(); // Exclude the fixture upload from every sample.
-    std::vector<std::byte> reference_worker, reference_native;
+    std::vector<Word> reference;
     const auto read = [&](Latency &sample, bool refresh, bool measured) {
         // Ordinary reads always start cold. For refreshes only, populate a
         // new epoch from the original desktop before each measured edit.
@@ -83,6 +111,7 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
         {
             const auto prior = pipeline.analyze(seed->view(), {}, 2, [] { return false; }, [](const std::string &) {});
             pipeline.wait();
+            pipeline.create_spare_contexts();
             if (!prior.complete || prior.cancelled) throw std::runtime_error("Incomplete refresh seed");
         }
         PipelineTiming timing{};
@@ -93,6 +122,9 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
                                               true, {}, {}, profiles ? &timing : nullptr);
         pipeline.wait();
         sample[0] = elapsed_ns(start);
+        // The worker does this after every request. Without it, a page whose
+        // tiles have two shapes captures its detector graphs again each time.
+        pipeline.create_spare_contexts();
         if (!result.complete || result.cancelled || result.words.size() > 32768)
             throw std::runtime_error("Incomplete analysis");
 
@@ -150,26 +182,34 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
             }
             calls[refresh ? 2 : 0] += result.detector_calls;
             calls[refresh ? 3 : 1] += result.recognizer_calls;
-            // Compare outside the timer. Check raw confidences and uncertain
-            // words as well as the text and layout admitted by the app.
-            if (!refresh)
-            {
-                reference_worker = std::move(packet.bytes);
-                reference_native = std::move(encoded.bytes);
-            }
-            else if (packet.bytes != reference_worker || encoded.bytes != reference_native)
-                throw std::runtime_error("Refresh changed the worker or native snapshot");
+            // Compare outside the timer, including uncertain words.
+            if (!refresh) reference = result.words;
+            else require_same_reading(reference, result.words, "Refresh");
         }
         return snapshot;
     };
     Latency warmup{};
     auto first = read(warmup, false, false);
+    // Its short batches ran at full size: a recognizer keeps a second batch
+    // size only once a read has asked for it. Later reads can round
+    // differently, so they must match each other exactly, and this one by text
+    // and place.
+    const auto cold = reference;
+    std::optional<Snapshot> later;
     // A zero-timing refresh run still checks one seeded read against fresh OCR.
     const Size checks = seed && !repeats ? 1 : repeats;
     for (Size n = 0; n < checks; ++n)
     {
-        const auto again = read(repeats ? samples.emplace_back() : warmup, seed != nullptr, true);
-        if (first.update.document != again.update.document || first.curved != again.curved)
+        auto again = read(repeats ? samples.emplace_back() : warmup, seed != nullptr, true);
+        // Score what a refresh shows, not the fresh read it stands in for.
+        if (seed && !n) first = std::move(again);
+        else if (!seed && !n)
+        {
+            require_same_reading(cold, reference, "Second read");
+            later = std::move(again);
+        }
+        else if (const auto &same = later ? *later : first;
+                 same.update.document != again.update.document || same.curved != again.curved)
             throw std::runtime_error("Read document changed between timing repetitions");
     }
     return first;

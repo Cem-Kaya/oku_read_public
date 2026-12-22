@@ -11,6 +11,11 @@
       "displayName": "Headless CPU validation",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      },
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
         "OKUREAD_ENABLE_CUDA": "OFF",
@@ -52,6 +57,52 @@
       "cacheVariables": {
         "CMAKE_CUDA_ARCHITECTURES": "native"
       }
+    },
+    {
+      "name": "linux-cpu",
+      "displayName": "Linux headless CPU validation (GCC)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "CMAKE_CXX_COMPILER": "g++",
+        "OKUREAD_ENABLE_CUDA": "OFF",
+        "OKUREAD_ENABLE_WINDOW_TESTS": "OFF",
+        "OKUREAD_ENABLE_ISOLATED_UI_TESTS": "OFF"
+      }
+    },
+    {
+      "name": "linux-clang-cpu",
+      "displayName": "Linux headless CPU validation (Clang)",
+      "inherits": "linux-cpu",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER": "clang++"
+      }
+    },
+    {
+      "name": "linux-cuda",
+      "displayName": "Linux CPU tests plus CUDA kernels (GCC, native GPU)",
+      "inherits": "linux-cpu",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_CUDA": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "native"
+      }
+    },
+    {
+      "name": "linux-vulkan",
+      "displayName": "Linux CPU tests plus Vulkan compute kernels (GCC, vendor-neutral GPU)",
+      "inherits": "linux-cpu",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_VULKAN": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -74,6 +125,22 @@
     {
       "name": "msvc-prototype-dev",
       "configurePreset": "msvc-prototype-dev"
+    },
+    {
+      "name": "linux-cpu",
+      "configurePreset": "linux-cpu"
+    },
+    {
+      "name": "linux-clang-cpu",
+      "configurePreset": "linux-clang-cpu"
+    },
+    {
+      "name": "linux-cuda",
+      "configurePreset": "linux-cuda"
+    },
+    {
+      "name": "linux-vulkan",
+      "configurePreset": "linux-vulkan"
     }
   ],
   "testPresets": [
@@ -151,6 +218,168 @@
       "execution": {
         "jobs": 8
       }
+    },
+    {
+      "name": "linux-cpu",
+      "configurePreset": "linux-cpu",
+      "environment": {
+        "DISPLAY": null,
+        "WAYLAND_DISPLAY": null,
+        "WAYLAND_SOCKET": null,
+        "XDG_RUNTIME_DIR": null
+      },
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "linux-clang-cpu",
+      "configurePreset": "linux-clang-cpu",
+      "environment": {
+        "DISPLAY": null,
+        "WAYLAND_DISPLAY": null,
+        "WAYLAND_SOCKET": null,
+        "XDG_RUNTIME_DIR": null
+      },
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "linux-cuda",
+      "configurePreset": "linux-cuda",
+      "environment": {
+        "DISPLAY": null,
+        "WAYLAND_DISPLAY": null,
+        "WAYLAND_SOCKET": null,
+        "XDG_RUNTIME_DIR": null
+      },
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "linux-vulkan",
+      "configurePreset": "linux-vulkan",
+      "environment": {
+        "DISPLAY": null,
+        "WAYLAND_DISPLAY": null,
+        "WAYLAND_SOCKET": null,
+        "XDG_RUNTIME_DIR": null
+      },
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    }
+  ],
+  "workflowPresets": [
+    {
+      "name": "linux-cpu",
+      "displayName": "Linux headless CPU validation (GCC)",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-cpu"
+        },
+        {
+          "type": "build",
+          "name": "linux-cpu"
+        },
+        {
+          "type": "test",
+          "name": "linux-cpu"
+        }
+      ]
+    },
+    {
+      "name": "linux-clang-cpu",
+      "displayName": "Linux headless CPU validation (Clang)",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-clang-cpu"
+        },
+        {
+          "type": "build",
+          "name": "linux-clang-cpu"
+        },
+        {
+          "type": "test",
+          "name": "linux-clang-cpu"
+        }
+      ]
+    },
+    {
+      "name": "linux-cuda",
+      "displayName": "Linux CPU tests plus CUDA kernels (GCC, native GPU)",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-cuda"
+        },
+        {
+          "type": "build",
+          "name": "linux-cuda"
+        },
+        {
+          "type": "test",
+          "name": "linux-cuda"
+        }
+      ]
+    },
+    {
+      "name": "linux-vulkan",
+      "displayName": "Linux CPU tests plus Vulkan compute kernels (GCC, vendor-neutral GPU)",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-vulkan"
+        },
+        {
+          "type": "build",
+          "name": "linux-vulkan"
+        },
+        {
+          "type": "test",
+          "name": "linux-vulkan"
+        }
+      ]
     }
   ]
 }

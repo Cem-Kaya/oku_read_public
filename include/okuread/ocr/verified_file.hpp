@@ -17,9 +17,16 @@ namespace okuread {
 
 struct FileIdentity {
     std::uint64_t size{};
+#ifdef _WIN32
     std::uint32_t volume_serial{};
     std::uint64_t file_index{};
     std::int64_t write_time{}; // FILETIME ticks
+#else
+    std::uint64_t volume_serial{}; // st_dev
+    std::uint64_t file_index{};    // inode number
+    std::int64_t write_time{};     // st_mtim nanoseconds
+    std::int64_t change_time{};    // st_ctim nanoseconds; no writer can set it
+#endif
     bool operator==(const FileIdentity&) const = default;
 };
 
@@ -41,6 +48,9 @@ struct AssetRequest {
 // reparse points refused, same gates as hash_file). Reads the whole file into
 // owned bytes, hashes those bytes, and verifies size/write-time/index are
 // unchanged afterwards. Cancel is polled between 1 MiB chunks.
+// Linux cannot deny writes: a final symbolic link is refused, and any change
+// to the identity (including the status-change time) during the read fails
+// verification. See src/ocr/posix_file.hpp.
 [[nodiscard]] VerifiedBytes read_verified(const std::filesystem::path& path, std::uint64_t size_limit,
                                           const VerifyCancel& cancel = {});
 
@@ -60,13 +70,20 @@ public:
     [[nodiscard]] const FileIdentity& identity() const noexcept{return verified_.identity;}
     [[nodiscard]] bool path_still_same(const std::filesystem::path& path) const;
 private:
+#ifdef _WIN32
     void* handle_{};
+#else
+    int handle_{-1}; // file descriptor
+#endif
     VerifiedBytes verified_;
 };
 
 // Streaming whole-file hash that keeps the deny-write handle open, for the
 // TensorRT runtime: the caller loads the DLL while the handle is held, so the
 // hashed file cannot be replaced between verification and LoadLibrary.
+// On Linux the held descriptor keeps the hashed inode alive but does not deny
+// writes; a loader must open the library through this descriptor and recheck
+// identity(), not reopen the path.
 class HeldVerifiedFile {
 public:
     HeldVerifiedFile(const std::filesystem::path& path, std::uint64_t size_limit,
@@ -82,7 +99,11 @@ public:
 
 private:
     struct Impl;
+#ifdef _WIN32
     void* handle_{}; // HANDLE, kept opaque to keep windows.h out of this header
+#else
+    int handle_{-1}; // file descriptor
+#endif
     Digest digest_{};
     FileIdentity identity_{};
 };

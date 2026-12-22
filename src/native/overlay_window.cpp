@@ -5,6 +5,12 @@
 
 namespace okuread::native_ui
 {
+namespace
+{
+// One of the strip's fixed timer IDs (1-10; refresh deadlines start at 256).
+constexpr UINT_PTR auto_hide_timer = 8;
+} // namespace
+
 unsigned word_count(const SourceLines &source)
 {
     unsigned count{};
@@ -73,11 +79,17 @@ void Application::close_overlay(bool quit)
         Guard(bool &flag) : value(flag) { value = true; }
         ~Guard() { value = false; }
     } guard{closing_overlay};
+    last_read_request = 0;
+    if (report_dialog)
+        EndDialog(report_dialog, IDCANCEL);
     if (hooks.stop_activation)
         hooks.stop_activation();
     desktop_controls_visible = desktop_manual_refresh = false;
     controls_minimized = false;
     SetPropW(root, L"OkuRead.App.ControlsMinimized", nullptr);
+    controls_auto_hidden = false;
+    SetPropW(root, L"OkuRead.App.ControlsAutoHidden", nullptr);
+    KillTimer(root, auto_hide_timer);
     desktop_changing = false;
     pause_auto(AutoRefreshPolicy::Pause::desktop, false);
     SetPropW(root, L"OkuRead.App.DesktopChanging", nullptr);
@@ -137,6 +149,9 @@ bool Application::leave_virtual_desktop()
         return false;
     desktop_controls_visible = !controls_minimized && (IsWindowVisible(root) || workflow.overlay_open());
     desktop_changing = true;
+    last_read_request = 0;
+    if (report_dialog)
+        EndDialog(report_dialog, IDCANCEL);
     desktop_manual_refresh = false;
     pause_auto(AutoRefreshPolicy::Pause::desktop, true);
     (void)workflow.virtual_desktop_changed();
@@ -190,15 +205,20 @@ void Application::minimize_controls()
 {
     close_settings(false);
     controls_minimized = true;
+    controls_auto_hidden = false;
+    SetPropW(root, L"OkuRead.App.ControlsAutoHidden", nullptr);
+    KillTimer(root, auto_hide_timer);
     exclusions();
     SetPropW(root, L"OkuRead.App.ControlsMinimized", reinterpret_cast<HANDLE>(1));
-    announce(okuread::prototype::minimized_line((shortcut_mask & (1U << 1)) != 0, tray_available, preferences.shortcuts));
+    const bool can_restore = okuread::prototype::shortcut_registered(shortcut_mask, okuread::prototype::ShortcutAction::show_controls);
+    announce(okuread::prototype::minimized_line(can_restore, tray_available, preferences.shortcuts));
     ShowWindow(root, SW_HIDE);
 }
 
 void Application::show_controls(bool focus)
 {
-    const bool was_minimized = controls_minimized;
+    // Auto-hide is undone like Minimize: Show controls says where the person is.
+    const bool was_minimized = controls_minimized || controls_auto_hidden;
     controls_minimized = false;
     SetPropW(root, L"OkuRead.App.ControlsMinimized", nullptr);
     if (preparation.opened())
@@ -219,6 +239,135 @@ void Application::show_controls(bool focus)
     exclusions();
     if (was_minimized)
         announce(description());
+    strip_shown();
+}
+
+okuread::prototype::AutoHideFacts Application::auto_hide_facts() const
+{
+    using okuread::prototype::WorkflowState;
+    okuread::prototype::AutoHideFacts facts;
+    facts.enabled = preferences.auto_hide_controls && auto_hide_limit().count() > 0;
+    facts.overlay_open = workflow.overlay_open();
+    facts.strip_shown = root && IsWindowVisible(root);
+    facts.minimized = controls_minimized;
+    facts.leaving = closing || closing_overlay || desktop_changing;
+    // Hide only over drawn text at rest: a manual read, Pause, an empty or
+    // failed read and text that could not be drawn keep the strip and its line.
+    // Automatic reads leave the strip as it is.
+    const auto *snapshot = workflow.snapshot();
+    const auto state = workflow.state();
+    facts.settled = snapshot && snapshot->visual_available && !publishing && !clearing_view &&
+                    (state == WorkflowState::ready || (state == WorkflowState::busy && busy && auto_request));
+    facts.settings_open = flyout.opened() || reporting; // Report an issue's question counts as a popup.
+    facts.setup_open = preparation.opened();
+    if (private_desktop)
+    {
+        // The private test desktop has no keyboard or pointer. Its tests state use instead.
+        facts.keyboard_inside = GetPropW(root, L"OkuRead.Test.KeyboardInside") != nullptr;
+        facts.pointer_inside = GetPropW(root, L"OkuRead.Test.PointerInside") != nullptr;
+        return facts;
+    }
+    if (const auto front = GetForegroundWindow(); front && root)
+        facts.keyboard_inside = front == root || GetAncestor(front, GA_ROOTOWNER) == root;
+    POINT pointer{};
+    RECT strip{};
+    facts.pointer_inside = root && GetCursorPos(&pointer) && GetWindowRect(root, &strip) && PtInRect(&strip, pointer);
+    return facts;
+}
+
+std::chrono::milliseconds Application::auto_hide_limit() const
+{
+    // Private tests choose their own idle time; without one the strip never
+    // hides there, so generated UI checks keep it in view.
+    if (private_desktop)
+        return std::chrono::milliseconds(std::min<UINT_PTR>(60000, reinterpret_cast<UINT_PTR>(GetPropW(root, L"OkuRead.Test.AutoHideMs"))));
+    return okuread::prototype::auto_hide_idle;
+}
+
+void Application::arm_auto_hide()
+{
+    if (!root || closing)
+        return;
+    const auto limit = auto_hide_limit();
+    if (!preferences.auto_hide_controls || limit.count() <= 0)
+    {
+        KillTimer(root, auto_hide_timer);
+        return;
+    }
+    const auto poll = std::clamp<std::int64_t>(limit.count() / 4, 50, okuread::prototype::auto_hide_poll.count());
+    (void)SetTimer(root, auto_hide_timer, static_cast<UINT>(poll), nullptr);
+}
+
+void Application::auto_hide_tick()
+{
+    using Step = okuread::prototype::AutoHideStep;
+    const auto step = okuread::prototype::auto_hide_step(auto_hide_facts());
+    SetPropW(root, L"OkuRead.App.AutoHideStep", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(step) + 1));
+    if (step == Step::stop)
+    {
+        KillTimer(root, auto_hide_timer);
+        return;
+    }
+    const auto now = steady_now();
+    if (step == Step::wait)
+    {
+        strip_active_since = now;
+        return;
+    }
+    if (!okuread::prototype::auto_hide_due(std::chrono::duration_cast<std::chrono::milliseconds>(now - strip_active_since), auto_hide_limit()))
+        return;
+    KillTimer(root, auto_hide_timer);
+    // As Minimize does: text under the strip is unclipped first, the way back is
+    // said (once per run), then the strip hides. Overlay text, reading hosts,
+    // Read document and Auto refresh are untouched.
+    controls_auto_hidden = true;
+    SetPropW(root, L"OkuRead.App.ControlsAutoHidden", reinterpret_cast<HANDLE>(1));
+    const auto hides = reinterpret_cast<UINT_PTR>(GetPropW(root, L"OkuRead.App.AutoHides"));
+    SetPropW(root, L"OkuRead.App.AutoHides", reinterpret_cast<HANDLE>(hides + 1));
+    exclusions();
+    if (!std::exchange(auto_hide_said, true))
+    {
+        const bool can_show = okuread::prototype::shortcut_registered(shortcut_mask, okuread::prototype::ShortcutAction::show_controls);
+        announce(okuread::prototype::auto_hidden_line(can_show, tray_available, preferences.shortcuts));
+    }
+    ShowWindow(root, SW_HIDE);
+}
+
+// Every path that shows the strip comes here through WM_SHOWWINDOW (sent before
+// it is visible), and Show controls too when the strip was already visible.
+void Application::strip_shown()
+{
+    if (controls_auto_hidden)
+    {
+        controls_auto_hidden = false;
+        SetPropW(root, L"OkuRead.App.ControlsAutoHidden", nullptr);
+        const bool can_show = okuread::prototype::shortcut_registered(shortcut_mask, okuread::prototype::ShortcutAction::show_controls);
+        if (status && control_text(status) == okuread::prototype::auto_hidden_line(can_show, tray_available, preferences.shortcuts))
+            set_status(description(), false);
+    }
+    strip_active_since = steady_now();
+    arm_auto_hide();
+}
+
+void Application::auto_hide_changed()
+{
+    SetPropW(root, L"OkuRead.App.AutoHide", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(preferences.auto_hide_controls)));
+    if (preferences.auto_hide_controls)
+    {
+        strip_active_since = steady_now();
+        arm_auto_hide();
+        return;
+    }
+    KillTimer(root, auto_hide_timer);
+    // Off: a strip that hid itself comes back without taking the keyboard.
+    // Close, Minimize, a desktop change and Pause keep their own rules.
+    if (controls_auto_hidden && workflow.overlay_open() && !desktop_changing && !closing && !closing_overlay)
+    {
+        ShowWindow(root, SW_SHOWNOACTIVATE);
+        exclusions();
+    }
+    controls_auto_hidden = false;
+    SetPropW(root, L"OkuRead.App.ControlsAutoHidden", nullptr);
 }
 
 bool Application::share_screenshots(bool enabled)
@@ -289,6 +438,8 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
         case WM_SHOWWINDOW:
             if (!wp && self->hints)
                 SendMessageW(self->hints, TTM_POP, 0, 0);
+            if (wp && !self->closing)
+                self->strip_shown();
             break;
         case WM_ENTERMENULOOP:
         case WM_EXITMENULOOP:
@@ -319,6 +470,11 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
                 self->auto_tick();
                 return 0;
             }
+            if (wp == auto_hide_timer)
+            {
+                self->auto_hide_tick();
+                return 0;
+            }
             if (wp == 7)
             {
                 KillTimer(window, 7);
@@ -342,6 +498,7 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
             return 0;
         case WM_COMMAND:
             if (LOWORD(wp) == minimize_id) { self->minimize_controls(); return 0; }
+            if (LOWORD(wp) == report_id) { self->report_issue(); return 0; }
             if (LOWORD(wp) == refresh_id) { self->refresh_request(); return 0; }
             if (LOWORD(wp) == pause_id) { self->toggle_pause(); return 0; }
             if (LOWORD(wp) == document_id && self->hooks.document)
@@ -436,7 +593,8 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
             POINT point{static_cast<short>(LOWORD(lp)), static_cast<short>(HIWORD(lp))};
             ScreenToClient(window, &point);
             if (point.y >= 0 && point.y < self->toolbar.brand.bottom() - self->toolbar_scroll &&
-                (self->toolbar.brand_alone || point.x < self->toolbar.minimize.x))
+                (self->toolbar.brand_alone ||
+                 point.x < (self->toolbar.report.width ? self->toolbar.report.x : self->toolbar.minimize.x)))
                 return HTCAPTION;
             break;
         }
@@ -611,7 +769,8 @@ void Application::dispatch_message(MSG &message)
         return;
     }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-        (GetFocus() == more_button || GetFocus() == pause_button || GetFocus() == minimize_button || GetFocus() == close))
+        (GetFocus() == more_button || GetFocus() == pause_button || GetFocus() == report_button ||
+         GetFocus() == minimize_button || GetFocus() == close))
     {
         SendMessageW(GetFocus(), BM_CLICK, 0, 0);
         return;
@@ -699,6 +858,7 @@ int Application::run(bool reserved)
     };
     more_button = button(labels::settings.text, more_id);
     minimize_button = button(labels::minimize.text, minimize_id);
+    report_button = button(labels::report_issue.text, report_id);
     pause_button = button(labels::pause.text, pause_id);
     auto_button = button(labels::auto_refresh.text, auto_refresh_id, BS_AUTOCHECKBOX);
     show_button = button(labels::show_text.text, show_text_id, BS_AUTOCHECKBOX);
@@ -706,18 +866,19 @@ int Application::run(bool reserved)
     testing_label = CreateWindowExW(0, L"STATIC", testing_notice().c_str(), WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 1, 1, root, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(1012)), GetModuleHandleW(nullptr), nullptr);
     ShowWindow(testing_label, testing_notice().empty() ? SW_HIDE : SW_SHOW);
     demand(status && targets && close && (!refreshable || refresh) &&
-               pause_button && more_button && minimize_button && auto_button && show_button && brand_label && testing_label,
+               pause_button && more_button && minimize_button && report_button && auto_button && show_button && brand_label && testing_label,
            "Native application controls failed.");
     SendMessageW(targets, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(show_button, BM_SETCHECK, BST_CHECKED, 0);
     HWND previous = HWND_TOP;
-    for (const auto child : {brand_label, status, pause_button, refresh, auto_button, targets, show_button, more_button, minimize_button, close})
+    // Tab order: the six actions, then the header buttons from left to right.
+    for (const auto child : {brand_label, status, pause_button, refresh, auto_button, targets, show_button, more_button, report_button, minimize_button, close})
     {
         SetWindowPos(child, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         previous = child;
     }
     auto_refresh.interval(std::chrono::milliseconds(test_auto_interval_ms ? test_auto_interval_ms : preferences.interval_ms), steady_now());
-    for (const auto child : {status, targets, close, pause_button, more_button, minimize_button, auto_button, show_button, testing_label})
+    for (const auto child : {status, targets, close, pause_button, more_button, minimize_button, report_button, auto_button, show_button, testing_label})
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     if (refresh)
         SendMessageW(refresh, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -729,6 +890,7 @@ int Application::run(bool reserved)
     set_control_icon(more_button, L'\xE713');
     set_control_icon(close, L'\xE711');
     set_control_icon(minimize_button, L'\xE921');
+    set_control_icon(report_button, L'\xEBE8'); // Segoe MDL2 Assets "Bug".
     compact_label(auto_button, L"&Auto");
     compact_label(more_button, L"");
     paint_as(refresh, ControlKind::compact_primary, style);
@@ -736,10 +898,13 @@ int Application::run(bool reserved)
         paint_as(child, ControlKind::compact, style);
     paint_as(close, ControlKind::icon_button, style);
     paint_as(minimize_button, ControlKind::icon_button, style);
+    paint_as(report_button, ControlKind::icon_button, style);
     for (const auto child : {auto_button, targets, show_button})
         paint_as(child, ControlKind::compact_toggle, style);
     SetPropW(root, L"OkuRead.App.ShowText", reinterpret_cast<HANDLE>(1));
     SetPropW(root, L"OkuRead.App.CoverLetters", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(preferences.cover_letters)));
+    private_desktop = okuread::prototype::on_isolated_test_desktop();
+    SetPropW(root, L"OkuRead.App.AutoHide", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(preferences.auto_hide_controls)));
     auto_properties();
     if (names)
     {

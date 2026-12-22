@@ -10,13 +10,18 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 POLICY_ROOTS = ("src", "include", "cuda", "tools", "cmake", "installer")
-SUFFIXES = {".cpp", ".c", ".h", ".hpp", ".cuh", ".cu", ".ps1", ".cmake", ".manifest"}
+SUFFIXES = {".cpp", ".c", ".h", ".hpp", ".cuh", ".cu", ".comp", ".glsl", ".ps1", ".sh", ".cmake", ".manifest"}
 RULES = [
     ("Magnification API", re.compile(r"\bMag[A-Z][A-Za-z0-9_]*\b")),
     ("Magnification dependency", re.compile(r"magnification[.](?:dll|h|lib)", re.I)),
-    ("Targeted settings/process", re.compile(r"screenmagnifier|magnify[.]exe", re.I)),
+    ("Targeted settings/process", re.compile(r"screen[-_]?magnifier|magnify[.]exe", re.I)),
     ("Targeted window inspection", re.compile(r"magnifier(?:window|class|process|hwnd)|(?:window|process|hwnd)magnifier", re.I)),
     ("Magnifier transform inference", re.compile(r"magnifier(?:zoom|scale|transform|position)|(?:infer|estimate)(?:magnifier|zoom)", re.I)),
+    # Linux desktops: Hyprland's cursor zoom (Omarchy), GNOME's magnifier
+    # settings and D-Bus service, and KWin's zoom effect.
+    ("Compositor zoom setting", re.compile(r"cursor:zoom|zoom[-_]?factor", re.I)),
+    ("Desktop magnifier settings/D-Bus", re.compile(r"a11y[./]magnifier|gnome[./]magnifier", re.I)),
+    ("Compositor zoom effect", re.compile(r"kwin\W{0,3}(?:effect\W{0,3})?zoom", re.I)),
 ]
 SHIPPING_ONLY = re.compile(r"CreateWindowInBand(?:Ex)?|SetWindowBand|GetWindowBand")
 LITERAL_RE = re.compile(r'(?:L|u8|u|U)?"((?:\\.|[^"\\])*)"')
@@ -26,6 +31,7 @@ COMPACT_RE = re.compile(r"[\s_\\]+")
 ASCII_STRIP = str.maketrans("", "", " \t\r\n\v\f_\\")
 TARGETED_API_RE = re.compile(r"FindWindow|EnumWindows|GetWindowText|OpenProcess|Process32|Win32_Process")
 DLL_RE = re.compile(r"\b([A-Za-z0-9_.-]+[.]dll)\b", re.I)
+NEEDED_RE = re.compile(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]")
 # Any match of RULES requires at least one of these normalized substrings in the
 # compacted text (or in folded literals / char-array spellings).
 # Any match of RULES requires at least one of these needles:
@@ -98,14 +104,21 @@ def scan(root: pathlib.Path) -> list[str]:
     return failures
 
 
-def _dump_imports(binary: pathlib.Path, dumpbin: str) -> tuple[pathlib.Path, int, str]:
-    result = subprocess.run([dumpbin, "/nologo", "/imports", str(binary)], capture_output=True, text=True)
+def _dump_imports(binary: pathlib.Path, dumpbin: str, readelf: str | None = None) -> tuple[pathlib.Path, int, str]:
+    # Linux: dynamic symbols plus the dynamic section's NEEDED libraries.
+    command = ([readelf, "-W", "--dyn-syms", "--dynamic", str(binary)] if readelf
+               else [dumpbin, "/nologo", "/imports", str(binary)])
+    # NEEDED_RE matches readelf's English headings; a translated locale would
+    # hide every dependency.
+    result = subprocess.run(command, capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
     return binary, result.returncode, result.stdout
 
 
-def scan_binaries(paths: list[pathlib.Path], dumpbin: str) -> list[str]:
+def scan_binaries(paths: list[pathlib.Path], dumpbin: str, readelf: str | None = None) -> list[str]:
     # Both regular and delay imports appear in /imports. Follow every bundled
-    # dependency reachable from the supplied shipping roots, once each.
+    # dependency reachable from the supplied shipping roots, once each. On
+    # Linux, readelf's NEEDED entries name the libraries to follow.
+    dependency_re = NEEDED_RE if readelf else DLL_RE
     seen: set[pathlib.Path] = set()
     frontier: list[pathlib.Path] = []
     for path in paths:
@@ -116,7 +129,7 @@ def scan_binaries(paths: list[pathlib.Path], dumpbin: str) -> list[str]:
     failures: list[str] = []
     with ThreadPoolExecutor(max_workers=min(8, max(1, len(frontier)))) as pool:
         while frontier:
-            results = list(pool.map(lambda b: _dump_imports(b, dumpbin), frontier))
+            results = list(pool.map(lambda b: _dump_imports(b, dumpbin, readelf), frontier))
             frontier = []
             for binary, rc, stdout in results:
                 if rc:
@@ -124,7 +137,7 @@ def scan_binaries(paths: list[pathlib.Path], dumpbin: str) -> list[str]:
                     continue
                 for reason in violations(stdout):
                     failures.append(f"{binary.name}: {reason}")
-                for name in DLL_RE.findall(stdout):
+                for name in dependency_re.findall(stdout):
                     candidate = binary.parent / name
                     if candidate.is_file():
                         resolved = candidate.resolve()
@@ -134,8 +147,8 @@ def scan_binaries(paths: list[pathlib.Path], dumpbin: str) -> list[str]:
     return failures
 
 
-def scan_binary(path: pathlib.Path, dumpbin: str) -> list[str]:
-    return scan_binaries([path], dumpbin)
+def scan_binary(path: pathlib.Path, dumpbin: str, readelf: str | None = None) -> list[str]:
+    return scan_binaries([path], dumpbin, readelf)
 
 
 def main() -> int:
@@ -143,10 +156,11 @@ def main() -> int:
     parser.add_argument("--root", type=pathlib.Path, default=ROOT)
     parser.add_argument("--binary", action="append", type=pathlib.Path, default=[])
     parser.add_argument("--dumpbin", default="dumpbin")
+    parser.add_argument("--readelf", help="inspect ELF binaries (Linux) with this readelf instead of dumpbin")
     args = parser.parse_args()
     failures = scan(args.root)
     if args.binary:
-        failures.extend(scan_binaries(args.binary, args.dumpbin))
+        failures.extend(scan_binaries(args.binary, args.dumpbin, args.readelf))
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1

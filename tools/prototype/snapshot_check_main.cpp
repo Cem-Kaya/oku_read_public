@@ -6,15 +6,18 @@
 #include "source_lines.hpp"
 #include "minimal_reading/source_export.hpp"
 #include "reading_document.hpp"
-#include "../../src/native/snapshot_wire.hpp"
+#include <okuread/prototype/native_snapshot_wire.hpp>
 #include <windows.h>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace {
 using namespace okuread::prototype;
+static_assert(sizeof(wchar_t)==okuread::native_snapshot_wire::document_character_bytes);
 ipc::Writer generated(float x=10.F,std::string text="Generated",float confidence=.99F) {
     ipc::Writer w;w.token({1,1});w.value(1U);for(const int n:{0,0,640,480})w.value(n);w.value(1U);w.text(text);
     for(const float n:{x,10.F,120.F,10.F,120.F,40.F,10.F,40.F})w.value(n);
@@ -103,7 +106,7 @@ OracleBatchReply run_oracle_batch_item(std::uint32_t mode_id,const std::vector<s
         const auto value=decode_snapshot(reader);size_t words{},characters{};
         for(const auto& page:value.pages)for(const auto& word:page.words){++words;characters+=word.text.size();}
         if(app_stdout) {
-            using namespace okuread::native_app;using namespace okuread::reading_fixture;
+            using namespace okuread::native_snapshot_wire;using namespace okuread::reading_fixture;
             const auto exported=export_source_lines(value,nullptr,QString{},true,true);
             std::vector<std::byte> source;if(!exported.batch.lines.empty())source=encode_source_lines(exported.batch);
             unsigned accepted{},line_count{};
@@ -115,13 +118,13 @@ OracleBatchReply run_oracle_batch_item(std::uint32_t mode_id,const std::vector<s
             }
             const auto document=accepted?block_reading_text(exported.batch,document_pages):std::wstring{};
             if(document.size()>maximum_document_characters){reply.exit_code=2;return reply;}
-            SnapshotHeader header;header.source_bytes=static_cast<unsigned>(source.size());header.document_characters=static_cast<unsigned>(document.size());
+            Header header;header.source_bytes=static_cast<unsigned>(source.size());header.document_characters=static_cast<unsigned>(document.size());
             header.recognized=static_cast<unsigned>(words);header.uncertain=static_cast<unsigned>(words)-accepted;
             header.words=accepted;header.lines=line_count;header.session=value.token.session;header.request=value.token.request;
-            reply.out.resize(sizeof(header)+source.size()+document.size()*2);
+            reply.out.resize(packet_bytes(source.size(),document.size()));
             std::memcpy(reply.out.data(),&header,sizeof(header));
             if(!source.empty())std::memcpy(reply.out.data()+sizeof(header),source.data(),source.size());
-            if(!document.empty())std::memcpy(reply.out.data()+sizeof(header)+source.size(),document.data(),document.size()*2);
+            if(!document.empty())std::memcpy(reply.out.data()+sizeof(header)+source.size(),document.data(),document.size()*document_character_bytes);
             reply.exit_code=0;return reply;
         }
         if(native_source || native_batch) {
@@ -138,7 +141,8 @@ OracleBatchReply run_oracle_batch_item(std::uint32_t mode_id,const std::vector<s
         if(native_stdout) {
             size_t accepted{};for(const auto& page:value.pages)for(const auto& word:page.words)accepted+=word.can_read();if(!accepted){reply.exit_code=2;return reply;}
             const auto document=QStringLiteral("Screen snapshot \u2014 capture and OCR are stopped\n")+reading_text(value,false);
-            const auto count=static_cast<std::uint32_t>(document.size());if(count>524288){reply.exit_code=2;return reply;}
+            if(document.size()<0 || static_cast<std::size_t>(document.size())>okuread::native_snapshot_wire::maximum_document_characters){reply.exit_code=2;return reply;}
+            const auto count=static_cast<std::uint32_t>(document.size());
             reply.out.resize(sizeof(count)+static_cast<std::size_t>(count)*sizeof(char16_t));
             std::memcpy(reply.out.data(),&count,sizeof(count));
             std::memcpy(reply.out.data()+sizeof(count),document.utf16(),static_cast<std::size_t>(count)*sizeof(char16_t));
@@ -208,7 +212,7 @@ int main(int argc,char** argv) {
         const auto value=decode_snapshot(reader);size_t words{},characters{};
         for(const auto& page:value.pages)for(const auto& word:page.words) { ++words;characters+=word.text.size(); }
         if(app_stdout) {
-            using namespace okuread::native_app;using namespace okuread::reading_fixture;
+            using namespace okuread::native_snapshot_wire;using namespace okuread::reading_fixture;
             const auto exported=export_source_lines(value,nullptr,QString{},true,true);
             std::vector<std::byte> source;if(!exported.batch.lines.empty())source=encode_source_lines(exported.batch);
             unsigned accepted{},line_count{};
@@ -224,11 +228,11 @@ int main(int argc,char** argv) {
             }
             const auto document=accepted?block_reading_text(exported.batch,document_pages):std::wstring{};
             if(document.size()>maximum_document_characters)return 2;
-            SnapshotHeader header;header.source_bytes=static_cast<unsigned>(source.size());header.document_characters=static_cast<unsigned>(document.size());
+            Header header;header.source_bytes=static_cast<unsigned>(source.size());header.document_characters=static_cast<unsigned>(document.size());
             header.recognized=static_cast<unsigned>(words);header.uncertain=static_cast<unsigned>(words)-accepted;
             header.words=accepted;header.lines=line_count;header.session=value.token.session;header.request=value.token.request;
             const auto write=[](const void* data,std::size_t size){auto* cursor=static_cast<const std::byte*>(data);while(size){DWORD done{};if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),cursor,static_cast<DWORD>(std::min<std::size_t>(size,65536)),&done,nullptr) || !done)return false;cursor+=done;size-=done;}return true;};
-            return write(&header,sizeof(header)) && write(source.data(),source.size()) && write(document.data(),document.size()*2)?0:1;
+            return write(&header,sizeof(header)) && write(source.data(),source.size()) && write(document.data(),document.size()*document_character_bytes)?0:1;
         }
         if(native_source || native_batch) {
             const auto bytes_out=native_batch?source_lines(value,trace_play,retain_readable):source_line(value);DWORD done{};
@@ -239,7 +243,8 @@ int main(int argc,char** argv) {
             // logs into this stream or persist it in an evidence file.
             size_t accepted{};for(const auto& page:value.pages)for(const auto& word:page.words)accepted+=word.can_read();if(!accepted)return 2;
             const auto document=QStringLiteral("Screen snapshot — capture and OCR are stopped\n")+reading_text(value,false);
-            const auto count=static_cast<std::uint32_t>(document.size());if(count>524288)return 2;
+            if(document.size()<0 || static_cast<std::size_t>(document.size())>okuread::native_snapshot_wire::maximum_document_characters)return 2;
+            const auto count=static_cast<std::uint32_t>(document.size());
             const auto output=GetStdHandle(STD_OUTPUT_HANDLE);
             const auto write=[&](const void* source,DWORD size) { auto cursor=static_cast<const std::byte*>(source);while(size) { DWORD done{};if(!WriteFile(output,cursor,size,&done,nullptr) || !done)return false;cursor+=done;size-=done; }return true; };
             return write(&count,sizeof(count)) && write(document.utf16(),static_cast<DWORD>(count*sizeof(char16_t)))?0:1;

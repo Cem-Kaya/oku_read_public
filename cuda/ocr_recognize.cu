@@ -16,9 +16,7 @@ namespace {
 // use the same masked surface and verified crop footprint as sampling.
 __device__ float3 sampleLabel(Image image,const Quad& q,float sx,float sy,bool normalize_labels) {
     const auto p=sample(image,sx,sy,{0,0,image.width,image.height});
-    if(!normalize_labels || q.ribbon.valid || q.ribbon.unsupported)return p;
-    const float dx=q.xy[6]-q.xy[0],dy=q.xy[7]-q.xy[1];
-    if(dx*dx+dy*dy>22.f*22.f)return p;
+    if(!normalize_labels || !CanNormalizeLabel(q))return p;
     float3 bg=make_float3(0,0,0);
     for(int k=0;k<4;++k) {
         const int x=max(0,min(image.width-1,int(q.xy[2*k])));
@@ -45,7 +43,7 @@ __global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,
     const auto& q=quads[first+blockIdx.y];out+=static_cast<std::size_t>(blockIdx.y)*ow*48*3;
     const int x=i%ow,y=i/ow,valid=min(ow,q.validWidth);
     float u=(x+.5f)/valid,v=(y+.5f)/48;
-    stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
+    stackCoordinates(StackCells(q),u,v);
     float sx,sy;
     if(q.ribbon.valid) { const auto p=q.ribbon.At(u,v);sx=float(p.x)-.5f;sy=float(p.y)-.5f; }
     else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
@@ -68,7 +66,7 @@ __global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,fl
         const auto s=layout.slot[k];if(x<s.offset || x>=s.offset+s.width)continue;
         const auto& q=quads[s.crop];const int valid=s.width;
         float u=(x-s.offset+.5f)/valid,v=(y+.5f)/48;
-        stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
+        stackCoordinates(StackCells(q),u,v);
         float sx,sy;
         if(q.ribbon.valid) { const auto r=q.ribbon.At(u,v);sx=float(r.x)-.5f;sy=float(r.y)-.5f; }
         else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;

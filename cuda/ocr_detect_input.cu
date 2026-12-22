@@ -60,12 +60,16 @@ __global__ void atlasSlots(Image image,const AtlasSlotRequest* slots,int count,f
 } // namespace
 void Normalize(Image image,DetectorRegion region,float* out,int ow,int oh,cudaStream_t s,int divisor) {
     const auto roi=region.scaled;const int scale=region.scale;
+    // Two thirds is the only fractional scale. The other divisors belong to
+    // the proposal model's coarser passes, which address whole source pixels.
+    const bool shrunk=region.divisor==3 && scale==2 && divisor==1;
     if(!image.surface || !out || roi.x<0 || roi.y<0 || roi.width<1 || roi.height<1 ||
-        (scale!=1 && scale!=2) || (divisor!=1 && divisor!=2 && divisor!=4) ||
-        roi.x>(image.width+divisor-1)/divisor*scale-roi.width || roi.y>(image.height+divisor-1)/divisor*scale-roi.height ||
+        (scale!=1 && scale!=2) || (divisor!=1 && divisor!=2 && divisor!=4) || (region.divisor!=1 && !shrunk) ||
+        roi.x>(shrunk?region.extent(image.width):(image.width+divisor-1)/divisor*scale)-roi.width ||
+        roi.y>(shrunk?region.extent(image.height):(image.height+divisor-1)/divisor*scale)-roi.height ||
         ow<32 || oh<32 || ow>960 || oh>960 || ow%32 || oh%32 || roi.width>ow || roi.height>oh)
         throw std::invalid_argument("Unsupported detector surface/shape.");
-    normalize<<<(ow*oh+255)/256,256,0,s>>>(image,region,out,ow,oh,divisor);
+    normalize<<<(ow*oh+255)/256,256,0,s>>>(image,region,out,ow,oh,shrunk?region.divisor:divisor);
 }
 void NormalizeWindows(Image image,const WindowSheet& sheet,float* out,int ow,int oh,cudaStream_t s) {
     bool valid=image.surface && out && sheet.count>=1 && sheet.count<=window_slot_capacity &&

@@ -68,7 +68,7 @@ SourceLines fixture(unsigned count,unsigned seed){
         const SourceBox monitor=seed%3==0 && i%2?SourceBox{1200,2000,4096,4096}:SourceBox{-3000,-1000,4096,4096};
         const auto slot=seed%3==0?i/2:i;
         const int x=monitor.x+10+int(slot%32)*120+int(random()%5),y=monitor.y+10+int(slot/32)*80+int(random()%5);
-        SourceWord word{{x,y,30+int(random()%55),10+int(random()%12)},L"Generated"};
+        SourceWord word{{x,y,30+int(random()%55),10+int(random()%12)},OKUREAD_TEXT("Generated")};
         if(seed%7==0 && i%3==0)word.drawing=SourceWord::Drawing::unfitted_ink;
         source.lines.push_back({monitor,{word}});
     }
@@ -84,7 +84,7 @@ int main(){try{
         check(equal(drawing_blocks(source,paragraphs),exhaustive(source,paragraphs)));++scenarios;
     }
     SourceLines ties;
-    for(const int x:{10,250,130})ties.lines.push_back({{0,0,500,100},{{{x,10,60,16},L"Tie"}}});
+    for(const int x:{10,250,130})ties.lines.push_back({{0,0,500,100},{{{x,10,60,16},OKUREAD_TEXT("Tie")}}});
     ties.validate();const auto paragraphs=individual(ties);
     const auto expected=exhaustive(ties,paragraphs);
     check(equal(drawing_blocks(ties,paragraphs),expected));

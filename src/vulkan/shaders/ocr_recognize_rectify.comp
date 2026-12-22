@@ -1,0 +1,130 @@
+#version 450
+// Vulkan compute counterpart of rectifyBatch() in cuda/ocr_recognize.cu.
+// Rectifies straight text quads from an opaque BGRA8 pixel buffer into
+// [samples, 3, 48, out_w] normalized to [-1, 1] with neutral-grey padding
+// (127.5 -> 0.0) past validWidth, including dark-theme label contrast
+// normalization when enabled for eligible short straight labels.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct RectifyQuad {
+    vec4 xy01;       // xy[0..3]
+    vec4 xy23;       // xy[4..7]
+    int valid_width;
+    int can_normalize;
+    int stack_cells;
+    int reserved;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer PixelBuffer {
+    uint bgra[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer PrivacyBuffer {
+    ivec4 rects[];
+};
+
+layout(set = 0, binding = 2, std430) readonly buffer QuadBuffer {
+    RectifyQuad quads[];
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer OutputTensor {
+    float out_data[];
+};
+
+layout(push_constant) uniform Params {
+    int img_w;
+    int img_h;
+    int privacy_count;
+    int first_quad;
+    int samples;
+    int out_w;
+    int normalize_labels;
+} p;
+
+vec3 read_pixel(int x, int y) {
+    for (int i = 0; i < p.privacy_count; ++i) {
+        ivec4 m = rects[i];
+        if (x >= m.x && y >= m.y && (x - m.x) < m.z && (y - m.y) < m.w) {
+            return vec3(255.0, 255.0, 255.0);
+        }
+    }
+    uint packed = bgra[y * p.img_w + x];
+    float b = float(packed & 0xffu);
+    float g = float((packed >> 8u) & 0xffu);
+    float r = float((packed >> 16u) & 0xffu);
+    return vec3(b, g, r);
+}
+
+vec3 sample_bilinear(float x, float y) {
+    x = clamp(x, 0.0, float(p.img_w - 1));
+    y = clamp(y, 0.0, float(p.img_h - 1));
+    int ix = int(x);
+    int iy = int(y);
+    int jx = min(ix + 1, p.img_w - 1);
+    int jy = min(iy + 1, p.img_h - 1);
+    vec3 a = read_pixel(ix, iy);
+    vec3 b = read_pixel(jx, iy);
+    vec3 c = read_pixel(ix, jy);
+    vec3 d = read_pixel(jx, jy);
+    float u = x - float(ix);
+    float v = y - float(iy);
+    return mix(mix(a, b, u), mix(c, d, u), v);
+}
+
+vec3 sample_label(RectifyQuad q, float sx, float sy) {
+    vec3 px = sample_bilinear(sx, sy);
+    if (p.normalize_labels == 0 || q.can_normalize == 0) {
+        return px;
+    }
+    vec2 corners[4] = vec2[4](q.xy01.xy, q.xy01.zw, q.xy23.xy, q.xy23.zw);
+    vec3 bg = vec3(0.0);
+    for (int k = 0; k < 4; ++k) {
+        int cx = clamp(int(corners[k].x), 0, p.img_w - 1);
+        int cy = clamp(int(corners[k].y), 0, p.img_h - 1);
+        bg += read_pixel(cx, cy) * 0.25;
+    }
+    if (max(max(bg.x, bg.y), bg.z) - min(min(bg.x, bg.y), bg.z) > 40.0) {
+        return px;
+    }
+    float mean = (px.x + px.y + px.z) * (1.0 / 3.0);
+    float luma = 0.114 * bg.x + 0.587 * bg.y + 0.299 * bg.z;
+    float value = (luma < 110.0) ? (255.0 - mean) : mean;
+    return vec3(value);
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int sample_idx = int(gl_WorkGroupID.y);
+    int plane = p.out_w * 48;
+    if (i >= plane || sample_idx >= p.samples) {
+        return;
+    }
+    RectifyQuad q = quads[p.first_quad + sample_idx];
+    int x = i % p.out_w;
+    int y = i / p.out_w;
+    int valid = min(p.out_w, max(1, q.valid_width));
+    vec3 px;
+    if (x >= valid) {
+        px = vec3(127.5);
+    } else {
+        float u = (float(x) + 0.5) / float(valid);
+        float v = (float(y) + 0.5) / 48.0;
+        if (q.stack_cells > 0) {
+            float sc = u * float(q.stack_cells);
+            int cell = int(sc);
+            u = (float(cell) + v) / float(q.stack_cells);
+            v = 0.5 + (0.5 - (sc - float(cell))) * 0.82;
+        }
+        float sx = q.xy01.x * (1.0 - u) * (1.0 - v) + q.xy01.z * u * (1.0 - v) +
+                   q.xy23.x * u * v + q.xy23.z * (1.0 - u) * v - 0.5;
+        float sy = q.xy01.y * (1.0 - u) * (1.0 - v) + q.xy01.w * u * (1.0 - v) +
+                   q.xy23.y * u * v + q.xy23.w * (1.0 - u) * v - 0.5;
+        px = sample_label(q, sx, sy);
+    }
+    vec3 norm = (px / 255.0 - 0.5) * 2.0;
+    uint base = uint(sample_idx) * uint(plane) * 3u;
+    out_data[base + 0u * uint(plane) + uint(i)] = norm.x;
+    out_data[base + 1u * uint(plane) + uint(i)] = norm.y;
+    out_data[base + 2u * uint(plane) + uint(i)] = norm.z;
+}

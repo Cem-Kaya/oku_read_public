@@ -26,7 +26,8 @@ inline constexpr unsigned interval_control_id = 1101, appearance_control_id = 11
                           shortcut_action_id = 1140, shortcut_modifiers_id = 1141, shortcut_key_id = 1142,
                           shortcut_apply_id = 1143, shortcut_reset_id = 1144, shortcut_status_id = 1145,
                           screenshots_control_id = 1117, screenshots_hint_id = 1118,
-                          cover_control_id = 1115, cover_hint_id = 1116;
+                          cover_control_id = 1115, cover_hint_id = 1116,
+                          auto_hide_control_id = 1150, auto_hide_hint_id = 1151;
 
 [[nodiscard]] constexpr const wchar_t *startup_line(bool enabled, bool applied = true) noexcept
 {
@@ -130,6 +131,7 @@ class SettingsFlyout
     HWND popup_{}, heading_{}, help_{}, help_button_{}, notice_{}, quit_{}, close_{}, extra_models_{}, extra_hint_{}, startup_{}, startup_hint_{}, advanced_{}, advanced_hint_{}, document_{}, model_state_{};
     std::array<HWND, 3> groups_{};
     HWND shortcuts_{}, shortcuts_note_{}, document_keys_note_{}, screenshots_{}, screenshots_hint_{}, cover_{}, cover_hint_{};
+    HWND auto_hide_{}, auto_hide_hint_{};
     HWND shortcut_apply_{}, shortcut_reset_{}, shortcut_status_{};
     unsigned shortcut_row_{};
     std::array<HWND, 3> shortcut_labels_{}, shortcut_combos_{};

@@ -2,10 +2,12 @@
 #include "install_paths.hpp"
 #include "setup_manifest.hpp"
 #include "../src/prototype/ui_settings.hpp"
+#include <okuread/ocr/plan_version.hpp>
 #include <bcrypt.h>
 #include <objbase.h>
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <functional>
 #include <span>
 #include <utility>
@@ -33,6 +35,10 @@ public:
     HANDLE get()const{return value_;}
 private:HANDLE value_{};
 };
+inline std::string hex(std::span<const unsigned char> bytes) {
+    std::string result;constexpr char digits[]="0123456789abcdef";
+    for(const auto c:bytes){result+=digits[c>>4];result+=digits[c&15];}return result;
+}
 class Hash {
 public:
     Hash() {
@@ -50,8 +56,7 @@ public:
     }
     std::string finish() {
         std::array<unsigned char,32> bytes{};require(BCryptFinishHash(hash_,bytes.data(),static_cast<ULONG>(bytes.size()),0)>=0,"SHA-256 failed.");
-        std::string result;constexpr char digits[]="0123456789abcdef";
-        for(const auto c:bytes){result+=digits[c>>4];result+=digits[c&15];}return result;
+        return hex(bytes);
     }
 private:BCRYPT_ALG_HANDLE algorithm_{};BCRYPT_HASH_HANDLE hash_{};std::vector<UCHAR> storage_;
 };
@@ -124,6 +129,55 @@ inline void set_active(const fs::path& root,const std::string& id,const std::str
     const auto part=root/(transaction+".active.part");write_new(part,id+"\n");
     require(MoveFileExW(part.c_str(),(root/L"active.txt").c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)!=FALSE,"OkuRead's model configuration could not be published.");
 }
+// "<recipe hash>-<content hash>.plan", as publish_artifact names a plan.
+inline bool plan_name(std::wstring_view name) {
+    const auto hash=[&](size_t at){return name.substr(at,64).find_first_not_of(L"0123456789abcdef")==std::wstring_view::npos;};
+    return name.size()==134 && name.ends_with(L".plan") && name[64]==L'-' && hash(0) && hash(65);
+}
+// Whether this version of OkuRead still builds plans this way, for a model that
+// the new generation has.
+inline bool current_plan(const fs::path& plan,const fs::path& generation) {
+    std::array<unsigned char,plan_model_offset+32> head{};DWORD count{};
+    {
+        const auto file=read_file(plan);
+        require(ReadFile(file.get(),head.data(),static_cast<DWORD>(head.size()),&count,nullptr)!=FALSE,"Cannot read a prepared model.");
+    }
+    if(count!=head.size())return false;
+    const auto model=hex(std::span(head).subspan(plan_model_offset));
+    const auto matches_model=[&](const Asset& asset) {
+        if(asset.sha256!=model || !fs::exists(generation/asset.relative))return false;
+        const auto magic=plan_magic((asset.relative.starts_with(L"models/det/")?detector_plan:recognizer_plan).version);
+        return std::memcmp(head.data(),magic.data(),magic.size())==0;
+    };
+    return std::any_of(assets.begin(),assets.end(),matches_model) || std::any_of(optional_assets.begin(),optional_assets.end(),matches_model);
+}
+// An app update rarely changes how models are prepared, so keep every intact
+// plan that is still current. The app checks GPU, runtime and recipe itself
+// before it uses one. A plan that cannot be kept is prepared again on the next
+// read; it never fails setup.
+inline unsigned keep_prepared_plans(const fs::path& previous,const fs::path& generation,const Cancel& cancel={}) {
+    constexpr std::uint64_t limit=1024ULL*1024*1024;
+    const auto source=previous/L"engines",destination=generation/L"engines";unsigned kept{},entries{};std::uint64_t total{};
+    try {
+        if(!fs::is_directory(source))return 0;
+        ordinary_ancestors(source);
+        for(const auto& entry:fs::directory_iterator(source)) {
+            cancelled(cancel);const auto name=entry.path().filename().wstring();
+            if(++entries>1024)break;
+            if(!plan_name(name))continue;
+            const auto target=destination/name;
+            try {
+                const auto bytes=entry.file_size();
+                if(!bytes || bytes>limit-total || !current_plan(entry.path(),generation))continue;
+                std::string content;for(const auto c:name.substr(65,64))content.push_back(static_cast<char>(c));
+                copy_verified(entry.path(),target,Asset{{},{},content,bytes},cancel);total+=bytes;++kept;
+            } catch(const Cancelled&) { throw; }
+            catch(const std::exception&) { DeleteFileW(target.c_str()); }
+        }
+    } catch(const Cancelled&) { throw; }
+    catch(const std::exception&) { }
+    return kept;
+}
 // The directory is exclusively created by this transaction. Never traverse a
 // reparse point; never delete an unrelated directory selected by a journal.
 inline void remove_generation(const fs::path& root,const std::string& id) {
@@ -142,11 +196,10 @@ inline void remove_generation(const fs::path& root,const std::string& id) {
         for(const auto& asset:optional_assets)owned=owned || relative==asset.relative || relative==std::wstring(asset.relative)+L".part";
         const auto name=entry.path().filename().wstring();
         if(entry.path().parent_path()==directory/L"engines"){
-            const bool plan=name.size()==134 && name.ends_with(L".plan") && name[64]==L'-' && name.substr(0,64).find_first_not_of(L"0123456789abcdef")==std::wstring::npos && name.substr(65,64).find_first_not_of(L"0123456789abcdef")==std::wstring::npos;
             // publish_artifact uses an exclusive, random 256-bit temporary
             // name. A terminated setup helper cannot run its normal cleanup.
             const bool interrupted=name.size()==68 && name.ends_with(L".tmp") && name.substr(0,64).find_first_not_of(L"0123456789abcdef")==std::wstring::npos && entry.file_size()<=1024ULL*1024*1024;
-            owned=owned || plan || interrupted;
+            owned=owned || plan_name(name) || interrupted;
         }
         require(owned,"Unexpected files in a model generation were preserved.");files.push_back(entry.path());
     }

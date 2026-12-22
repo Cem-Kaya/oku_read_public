@@ -38,7 +38,7 @@ inline std::vector<LinePaletteWindow> line_palette_windows(std::span<const Word>
     if(words.size()!=colors.size() || words.size()!=fits.size())throw std::invalid_argument("Mismatched source appearance metadata.");
     std::unordered_map<unsigned,std::vector<std::size_t>> groups;
     const auto eligible=[](const Word& w) {
-        return !w.from_curve && !w.reading_fallback && !w.needs_verification && std::isfinite(w.confidence) && w.confidence>=.8F;
+        return !w.from_curve && !w.reading_fallback && verified_reading(w.confidence,w.needs_verification);
     };
     for(std::size_t i=0;i<words.size();++i)if(eligible(words[i]) && colors[i].valid==1)groups[words[i].line].push_back(i);
     std::vector<LinePaletteWindow> result;

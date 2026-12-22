@@ -1,0 +1,185 @@
+#version 450
+// Vulkan compute counterpart of cuda/verified_ocr_hash.cu.
+// Computes SHA-256("OKULEAF1" || LE64(total) || LE64(leaf) || LE64(valid) || leaf_bytes)
+// for each 4096-byte leaf of the input buffer. Pure Vulkan 1.0 / GLSL 450:
+// requires no 64-bit atomics, no 8-bit storage, and no subgroup assumptions.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer InputBuffer {
+    uint in_words[];
+};
+
+layout(set = 0, binding = 1, std430) writeonly buffer OutputBuffer {
+    uint out_words[];
+};
+
+layout(push_constant) uniform Params {
+    uint total_lo;
+    uint total_hi;
+    uint leaf_count;
+} params;
+
+const uint K[64] = uint[64](
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u,
+    0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u,
+    0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu,
+    0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+    0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u,
+    0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u,
+    0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u,
+    0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u,
+    0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+);
+
+uint rotr(uint a, uint n) {
+    return (a >> n) | (a << (32u - n));
+}
+
+uint bswap32(uint a) {
+    return ((a & 0x000000ffu) << 24u) |
+           ((a & 0x0000ff00u) << 8u)  |
+           ((a & 0x00ff0000u) >> 8u)  |
+           ((a & 0xff000000u) >> 24u);
+}
+
+uint load_input_byte(uint byte_index) {
+    uint word = in_words[byte_index >> 2u];
+    return (word >> ((byte_index & 3u) * 8u)) & 0xffu;
+}
+
+uint byte_at(uint leaf, uint n, uint pos, uint padded) {
+    uint message = 32u + n;
+    if (pos < 8u) {
+        // "OKULEAF1"
+        uint word = (pos < 4u) ? 0x4f4b554cu : 0x45414631u;
+        return (word >> ((3u - (pos & 3u)) * 8u)) & 0xffu;
+    }
+    if (pos < 16u) {
+        uint k = pos - 8u;
+        return ((k < 4u ? params.total_lo : params.total_hi) >> ((k & 3u) * 8u)) & 0xffu;
+    }
+    if (pos < 24u) {
+        uint k = pos - 16u;
+        return (k < 4u) ? ((leaf >> (k * 8u)) & 0xffu) : 0u;
+    }
+    if (pos < 32u) {
+        uint k = pos - 24u;
+        return (k < 4u) ? ((n >> (k * 8u)) & 0xffu) : 0u;
+    }
+    if (pos < message) {
+        return load_input_byte(leaf * 4096u + (pos - 32u));
+    }
+    if (pos == message) {
+        return 0x80u;
+    }
+    if (pos >= padded - 4u) {
+        uint bit_len = message * 8u;
+        uint shift = (padded - 1u - pos) * 8u;
+        return (bit_len >> shift) & 0xffu;
+    }
+    return 0u;
+}
+
+void main() {
+    uint leaf = gl_GlobalInvocationID.x;
+    if (leaf >= params.leaf_count) {
+        return;
+    }
+
+    uint n = 4096u;
+    if (leaf + 1u == params.leaf_count) {
+        uint rem = params.total_lo & 4095u;
+        n = (rem == 0u) ? 4096u : rem;
+    }
+
+    uint message = 32u + n;
+    uint padded = ((message + 9u + 63u) / 64u) * 64u;
+
+    uint h0 = 0x6a09e667u;
+    uint h1 = 0xbb67ae85u;
+    uint h2 = 0x3c6ef372u;
+    uint h3 = 0xa54ff53au;
+    uint h4 = 0x510e527fu;
+    uint h5 = 0x9b05688cu;
+    uint h6 = 0x1f83d9abu;
+    uint h7 = 0x5be0cd19u;
+
+    for (uint off = 0u; off < padded; off += 64u) {
+        uint w[16];
+        if (off >= 32u && off + 64u <= message) {
+            uint base_word = (leaf * 4096u + (off - 32u)) >> 2u;
+            for (uint i = 0u; i < 16u; ++i) {
+                w[i] = bswap32(in_words[base_word + i]);
+            }
+        } else {
+            for (uint i = 0u; i < 16u; ++i) {
+                uint p = off + i * 4u;
+                w[i] = (byte_at(leaf, n, p + 0u, padded) << 24u) |
+                       (byte_at(leaf, n, p + 1u, padded) << 16u) |
+                       (byte_at(leaf, n, p + 2u, padded) << 8u)  |
+                        byte_at(leaf, n, p + 3u, padded);
+            }
+        }
+
+        uint a = h0;
+        uint b = h1;
+        uint c = h2;
+        uint d = h3;
+        uint e = h4;
+        uint f = h5;
+        uint g = h6;
+        uint z = h7;
+
+        for (uint i = 0u; i < 64u; ++i) {
+            if (i >= 16u) {
+                uint p15 = w[(i - 15u) & 15u];
+                uint p2 = w[(i - 2u) & 15u];
+                uint s0 = rotr(p15, 7u) ^ rotr(p15, 18u) ^ (p15 >> 3u);
+                uint s1 = rotr(p2, 17u) ^ rotr(p2, 19u) ^ (p2 >> 10u);
+                w[i & 15u] = w[(i - 16u) & 15u] + s0 + w[(i - 7u) & 15u] + s1;
+            }
+            uint S1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            uint ch = (e & f) ^ ((~e) & g);
+            uint t = z + S1 + ch + K[i] + w[i & 15u];
+            uint S0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            uint maj = (a & b) ^ (a & c) ^ (b & c);
+            uint u = S0 + maj;
+
+            z = g;
+            g = f;
+            f = e;
+            e = d + t;
+            d = c;
+            c = b;
+            b = a;
+            a = t + u;
+        }
+
+        h0 += a;
+        h1 += b;
+        h2 += c;
+        h3 += d;
+        h4 += e;
+        h5 += f;
+        h6 += g;
+        h7 += z;
+    }
+
+    uint out_base = leaf * 8u;
+    out_words[out_base + 0u] = bswap32(h0);
+    out_words[out_base + 1u] = bswap32(h1);
+    out_words[out_base + 2u] = bswap32(h2);
+    out_words[out_base + 3u] = bswap32(h3);
+    out_words[out_base + 4u] = bswap32(h4);
+    out_words[out_base + 5u] = bswap32(h5);
+    out_words[out_base + 6u] = bswap32(h6);
+    out_words[out_base + 7u] = bswap32(h7);
+}

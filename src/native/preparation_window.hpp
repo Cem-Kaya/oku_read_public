@@ -75,7 +75,7 @@ public:
                 // Not shown, and so not in the accessibility tree, until it has text.
                 time_=CreateWindowExW(0,L"STATIC",L"",WS_CHILD|SS_NOPREFIX,0,0,1,1,body_,
                     reinterpret_cast<HMENU>(static_cast<UINT_PTR>(preparation_time_id)),GetModuleHandleW(nullptr),nullptr);
-                const auto guidance=std::wstring(L"This may take a couple of minutes. Works offline.\r\n")+preparation_cancel_help;
+                const auto guidance=std::wstring(L"This can take several minutes. Works offline.\r\n")+preparation_cancel_help;
                 help_=child(body_,L"STATIC",guidance.c_str(),SS_NOPREFIX,preparation_help_id);
                 cancel_=child(window_,L"BUTTON",L"&Cancel",WS_TABSTOP|BS_PUSHBUTTON|BS_MULTILINE,preparation_cancel_id);
                 paint_as(cancel_,ControlKind::compact,style);

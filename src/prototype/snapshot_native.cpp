@@ -2,14 +2,17 @@
 #include "unicode_tables.hpp"
 #include "printed_alternatives.hpp"
 #include "paper_cover.hpp"
+#include "worker_word_flags.hpp"
 #include "source_overlap.hpp"
 #include "best_effort_source.hpp"
 #include "reading_document.hpp"
 #include <okuread/prototype/text_style.hpp>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -17,12 +20,12 @@
 
 namespace okuread::native_decode {
 
-std::wstring decode_utf8_strict(const std::string& text) {
+text_string decode_utf8_strict(const std::string& text) {
     const auto* p = reinterpret_cast<const unsigned char*>(text.data());
     const std::size_t n = text.size();
     if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF)
         throw std::runtime_error("Invalid recognized text encoding.");
-    std::wstring out;
+    text_string out;
     out.reserve(n);
     std::size_t i = 0;
     const auto cont = [&](std::size_t k, unsigned lo, unsigned hi) {
@@ -48,34 +51,34 @@ std::wstring decode_utf8_strict(const std::string& text) {
         if (cp < 32 || cp == 127)
             throw std::runtime_error("Invalid recognized text encoding.");
         if (cp < 0x10000) {
-            out.push_back(static_cast<wchar_t>(cp));
+            out.push_back(static_cast<text_unit>(cp));
         } else {
             cp -= 0x10000;
-            out.push_back(static_cast<wchar_t>(0xD800 + (cp >> 10)));
-            out.push_back(static_cast<wchar_t>(0xDC00 + (cp & 0x3FF)));
+            out.push_back(static_cast<text_unit>(0xD800 + (cp >> 10)));
+            out.push_back(static_cast<text_unit>(0xDC00 + (cp & 0x3FF)));
         }
     }
     if (out.empty()) throw std::runtime_error("Invalid recognized text encoding.");
     return out;
 }
 
-bool high_risk_token(const std::wstring& text) {
+bool high_risk_token(const text_string& text) {
     std::size_t first = 0, last = text.size();
     while (first < last && unit_is_space(static_cast<std::uint16_t>(text[first]))) ++first;
     while (last > first && unit_is_space(static_cast<std::uint16_t>(text[last - 1]))) --last;
     if (first == last) return true;
-    const std::wstring_view token(text.data() + first, last - first);
+    const text_view token(text.data() + first, last - first);
     long long extension_at = -1;
     for (std::size_t k = token.size(); k-- > 0;) {
-        if (token[k] == L'.') { extension_at = static_cast<long long>(k); break; }
+        if (token[k] == OKUREAD_TEXT('.')) { extension_at = static_cast<long long>(k); break; }
     }
     bool file_token = extension_at > 0 &&
                       token.size() - static_cast<std::size_t>(extension_at) >= 2 &&
                       token.size() - static_cast<std::size_t>(extension_at) <= 17;
     for (std::size_t k = static_cast<std::size_t>(extension_at + 1); file_token && k < token.size(); ++k)
-        file_token = (token[k] >= L'a' && token[k] <= L'z') || (token[k] >= L'A' && token[k] <= L'Z');
+        file_token = (token[k] >= OKUREAD_TEXT('a') && token[k] <= OKUREAD_TEXT('z')) || (token[k] >= OKUREAD_TEXT('A') && token[k] <= OKUREAD_TEXT('Z'));
     for (std::size_t i = 0; i < token.size(); ++i) {
-        const wchar_t ch = token[i];
+        const text_unit ch = token[i];
         if (ch >= 0xd800 && ch <= 0xdbff) {
             if (i + 1 >= token.size() || token[i + 1] < 0xdc00 || token[i + 1] > 0xdfff) return true;
             const auto low = token[++i];
@@ -85,8 +88,8 @@ bool high_risk_token(const std::wstring& text) {
             continue;
         }
         if (unit_accepted(static_cast<std::uint16_t>(ch))) continue;
-        if (file_token && ch == L'\\') continue;
-        if (ch == L'|' && prototype::printed_alternation(token.size(), i, [&](auto k) { return token[k]; })) continue;
+        if (file_token && ch == OKUREAD_TEXT('\\')) continue;
+        if (ch == OKUREAD_TEXT('|') && prototype::printed_alternation(token.size(), i, [&](auto k) { return token[k]; })) continue;
         return true;
     }
     return false;
@@ -105,19 +108,30 @@ unsigned snapshot_error_code(std::string_view message) noexcept {
 }
 
 Snapshot decode_snapshot(prototype::ipc::Reader& r) {
+    namespace word_flags = prototype::worker_word_flags;
     Snapshot result;
     result.token = r.token();
     const auto count = r.value<std::uint32_t>();
-    if (!count || count > 32) throw std::runtime_error("Invalid snapshot monitor count.");
+    if (!count || count > snapshot_limits::monitors) throw std::runtime_error("Invalid snapshot monitor count.");
     std::size_t words{};
     for (unsigned i = 0; i < count; ++i) {
         Page page;
         page.desktop = {r.value<int>(), r.value<int>(), r.value<int>(), r.value<int>()};
         // Rect::valid() is width>0 && height>0 (geometry.cpp); keep in step.
-        if (!page.desktop.valid() || page.desktop.width > 30720 || page.desktop.height > 30720)
+        // Guard 64-bit desktop right/bottom sums so adding monitor-local word
+        // offsets never overflows signed 32-bit coordinates downstream.
+        const auto right64 = static_cast<std::int64_t>(page.desktop.x) + static_cast<std::int64_t>(page.desktop.width);
+        const auto bottom64 = static_cast<std::int64_t>(page.desktop.y) + static_cast<std::int64_t>(page.desktop.height);
+        if (!page.desktop.valid() ||
+            page.desktop.width > snapshot_limits::display_extent ||
+            page.desktop.height > snapshot_limits::display_extent ||
+            right64 > std::numeric_limits<int>::max() ||
+            bottom64 > std::numeric_limits<int>::max() ||
+            page.desktop.x < std::numeric_limits<int>::min() + snapshot_limits::display_extent ||
+            page.desktop.y < std::numeric_limits<int>::min() + snapshot_limits::display_extent)
             throw std::runtime_error("Invalid snapshot display bounds.");
         const auto n = r.value<std::uint32_t>();
-        if (n > 32768 || words + n > 65536) throw std::runtime_error("Snapshot text exceeds the result bound.");
+        if (n > snapshot_limits::words_per_display || words + n > maximum_recognized_words) throw std::runtime_error("Snapshot text exceeds the result bound.");
         words += n;
         page.words.reserve(n);
         for (unsigned j = 0; j < n; ++j) {
@@ -135,24 +149,24 @@ Snapshot decode_snapshot(prototype::ipc::Reader& r) {
             const auto foreground = r.value<std::uint32_t>(), background = r.value<std::uint32_t>(),
                        has_colors = r.value<std::uint32_t>();
             word.curve_error = r.value<float>();
-            if (!std::isfinite(word.confidence) || word.confidence < 0 || word.confidence > 1 || ((flags & ~111U) || ((flags & 64U) && !(flags & 32U))) ||
-                word.line > 32768 || word.bounds().empty || foreground > 0xffffff || background > 0xffffff ||
-                !prototype::decode_color_flags(has_colors) || !std::isfinite(word.curve_error) || word.curve_error < -1 || word.curve_error > 30720)
+            if (!std::isfinite(word.confidence) || word.confidence < 0 || word.confidence > 1 || !word_flags::valid(flags) ||
+                word.line > snapshot_limits::words_per_display || word.bounds().empty || foreground > 0xffffff || background > 0xffffff ||
+                !prototype::decode_color_flags(has_colors) || !std::isfinite(word.curve_error) || word.curve_error < -1 || word.curve_error > snapshot_limits::display_extent)
                 throw std::runtime_error("Invalid recognized text metadata.");
-            word.geometry_valid = (flags & 2) == 0;
-            word.from_curve = (flags & 4) != 0;
-            word.ink_fitted = (flags & 8) != 0;
-            word.verification = (flags & 1) != 0 || high_risk_token(word.text);
+            word.geometry_valid = !word_flags::has(flags, word_flags::geometry_invalid);
+            word.from_curve = word_flags::has(flags, word_flags::from_curve);
+            word.ink_fitted = word_flags::has(flags, word_flags::ink_fitted);
+            word.verification = word_flags::has(flags, word_flags::needs_verification) || high_risk_token(word.text);
             word.has_colors = prototype::decode_color_flags(has_colors)->has_colors;
             word.flat_paper = prototype::decode_color_flags(has_colors)->flat_paper;
             word.foreground = foreground;
             word.background = background;
             if (word.from_curve && word.geometry_valid && (word.curve_error < 0 || word.curve_error > 1))
                 throw std::runtime_error("Unqualified curved word geometry.");
-            if (flags & 32U) {
-                if ((flags & 14U) != 8U || !simple_letter_run(word.text))
+            if (word_flags::has(flags, word_flags::letter_bands)) {
+                if (!word_flags::valid_letter_bands_geometry(flags) || !simple_letter_run(word.text))
                     throw std::runtime_error("Invalid recognized text metadata.");
-                word.seeded_bands = (flags & 64U) != 0;
+                word.seeded_bands = word_flags::has(flags, word_flags::seeded_bands);
                 word.letters = read_letter_bands(static_cast<unsigned>(word.text.size()), [&] { return r.value<LetterBand>(); });
             }
             page.words.push_back(std::move(word));
@@ -205,26 +219,27 @@ Snapshot decode_snapshot(prototype::ipc::Reader& r) {
     return result;
 }
 
-std::wstring reading_text(const Snapshot& snapshot, bool uncertain) {
-    std::wstring text;
+text_string reading_text(const Snapshot& snapshot, bool uncertain) {
+    text_string text;
     for (std::size_t i = 0; i < snapshot.pages.size(); ++i) {
         const auto& page = snapshot.pages[i];
-        text += L"Monitor " + std::to_wstring(i + 1) + L"\n";
+        text += OKUREAD_TEXT("Monitor ") + text_number(i + 1) + OKUREAD_TEXT("\n");
         std::optional<unsigned> line;
         for (const auto& word : page.words) {
             if (word.can_read(uncertain)) {
-                if (line && *line != word.line) text += L'\n';
-                else if (line) text += L' ';
+                if (line && *line != word.line) text += OKUREAD_TEXT('\n');
+                else if (line) text += OKUREAD_TEXT(' ');
                 text += word.text;
                 line = word.line;
             }
         }
-        text += L"\n\n";
+        text += OKUREAD_TEXT("\n\n");
     }
     return text;
 }
 
-Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool best_effort) {
+Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
+                           bool best_effort, bool preserve_unfitted_quad) {
     using namespace reading_fixture;
     Export result;
     auto& counts = result.coverage;
@@ -260,7 +275,7 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
                 drawing = SourceWord::Drawing::tilted;
             }
             if (std::any_of(word.text.begin(), word.text.end(),
-                            [](wchar_t c) { return unit_is_space(static_cast<std::uint16_t>(c)); })) {
+                            [](text_unit c) { return unit_is_space(static_cast<std::uint16_t>(c)); })) {
                 ++counts.unsupported_token_words;
                 continue;
             }
@@ -280,13 +295,25 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable, bool 
             }
             native.drawing = drawing;
             native.origin = counts.recognized_words - 1;
-            if (retain_readable && word.geometry_valid && word.ink_fitted) {
+            // Preserve reading-axis orientation when explicitly requested for
+            // reading-only exports (preserve_unfitted_quad=true) so rotated
+            // accessibility text keeps forward word order in reading_blocks,
+            // while can_draw() stays false (drawing == Drawing::unfitted_ink).
+            // Windows oracle modes keep preserve_unfitted_quad=false for exact
+            // byte-for-byte parity.
+            const bool attach_quad = retain_readable &&
+                ((word.geometry_valid && word.ink_fitted) ||
+                 (preserve_unfitted_quad && drawing == SourceWord::Drawing::unfitted_ink));
+            if (attach_quad) {
                 for (unsigned i = 0; i < 4; ++i) {
                     native.quad[2 * i] = word.quad[2 * i] - static_cast<float>(x);
                     native.quad[2 * i + 1] = word.quad[2 * i + 1] - static_cast<float>(y);
                 }
                 native.has_quad = source_projection(native.quad, native.box.width, native.box.height).has_value();
-                if (native.has_quad) { native.letters = word.letters; native.seeded_bands = word.seeded_bands; }
+                if (native.has_quad && word.geometry_valid && word.ink_fitted) {
+                    native.letters = word.letters;
+                    native.seeded_bands = word.seeded_bands;
+                }
                 if (!native.has_quad) {
                     native.quad = {};
                     native.drawing = SourceWord::Drawing::unfitted_ink;
@@ -502,7 +529,7 @@ std::vector<reading_fixture::SourceLine> source_candidates(const Snapshot& snaps
             for (const auto& word : page.words) {
                 if (word.line == id && word.can_draw() && !word.from_curve &&
                     !std::any_of(word.text.begin(), word.text.end(),
-                                 [](wchar_t c) { return unit_is_space(static_cast<std::uint16_t>(c)); })) {
+                                 [](text_unit c) { return unit_is_space(static_cast<std::uint16_t>(c)); })) {
                     const auto b = word.bounds();
                     const auto x = static_cast<int>(std::floor(b.left)), y = static_cast<int>(std::floor(b.top));
                     const auto right = static_cast<int>(std::ceil(b.right)), bottom = static_cast<int>(std::ceil(b.bottom));
@@ -530,10 +557,10 @@ std::vector<std::byte> source_line(const Snapshot& snapshot) {
     return reading_fixture::encode_source_line(selected == candidates.end() ? candidates.front() : *selected);
 }
 
-EncodedAppStdout encode_app_stdout(const Snapshot& value) {
+EncodedAppStdout encode_app_stdout(const Snapshot& value, bool best_effort) {
     std::size_t words{};
     for (const auto& page : value.pages) words += page.words.size();
-    const auto exported = export_source_lines(value, true, true);
+    const auto exported = export_source_lines(value, true, best_effort, !best_effort);
     std::vector<std::byte> source;
     if (!exported.batch.lines.empty()) source = reading_fixture::encode_source_lines(exported.batch);
     unsigned accepted{}, line_count{};
@@ -558,7 +585,7 @@ EncodedAppStdout encode_app_stdout(const Snapshot& value) {
             ++origin;
         }
     }
-    const auto document = accepted ? reading_fixture::block_reading_text(exported.batch, document_pages) : std::wstring{};
+    const auto document = accepted ? reading_fixture::block_reading_text(exported.batch, document_pages) : text_string{};
     if (document.size() > maximum_document_characters) return {2, {}};
     Oan1Header header;
     header.source_bytes = static_cast<unsigned>(source.size());
@@ -570,13 +597,14 @@ EncodedAppStdout encode_app_stdout(const Snapshot& value) {
     header.session = value.token.session;
     header.request = value.token.request;
     EncodedAppStdout out{0, {}};
+    out.bytes.reserve(native_snapshot_wire::packet_bytes(source.size(), document.size()));
     const auto append = [&](const void* data, std::size_t size) {
         const auto* b = static_cast<const std::byte*>(data);
         out.bytes.insert(out.bytes.end(), b, b + size);
     };
     append(&header, sizeof(header));
     append(source.data(), source.size());
-    append(document.data(), document.size() * 2);
+    append(document.data(), document.size() * native_snapshot_wire::document_character_bytes);
     return out;
 }
 

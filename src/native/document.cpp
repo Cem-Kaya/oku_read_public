@@ -29,7 +29,7 @@ Document::~Document(){
     changed_.notify_all();if(thread_.joinable())thread_.join();
 }
 void Document::show(std::wstring text,std::uint64_t generation,bool screenshots,int points,bool activate,bool dark,bool high_contrast,DocumentFacts facts){
-    require(!text.empty() && text.size()<=524288 && generation && points>=document_min_size && points<=document_max_size,"Invalid reading document.");
+    require(!text.empty() && text.size()<=native_snapshot_wire::maximum_document_characters && generation && points>=document_min_size && points<=document_max_size,"Invalid reading document.");
     {std::lock_guard lock(mutex_);
      // Read document on an already-open generation is a focus request. Do
      // not destroy its provider, held ranges, selection or caret to refocus it.

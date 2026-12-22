@@ -29,9 +29,9 @@ def extract(source: str,name: str) -> str:
 def recover_crop_edge_ink(ink: str) -> str:
     """Add the bounded foreground-band retry; ordinary fits keep their path."""
     replacements = (
-        (r'''    const bool strict_foreground=(search[i].internalEdges & strict_foreground_fit)!=0;''', r'''    const bool strict_foreground=(search[i].internalEdges & strict_foreground_fit)!=0;
-    const bool recover_edge_background=strict_foreground && (search[i].internalEdges & foreground_band_fit)!=0;
-    const bool recover_peripheral=recover_edge_background && (search[i].internalEdges & peripheral_scene_fit)!=0;'''),
+        (r'''    const bool strict_foreground=HasSearchFlag(search[i],strict_foreground_fit);''', r'''    const bool strict_foreground=HasSearchFlag(search[i],strict_foreground_fit);
+    const bool recover_edge_background=strict_foreground && HasSearchFlag(search[i],foreground_band_fit);
+    const bool recover_peripheral=recover_edge_background && HasSearchFlag(search[i],peripheral_scene_fit);'''),
         (r'''    __shared__ int rows[4096], changed, total, top, bottom, left, right, threshold, polarity, step, usable, columns, count;''', r'''    __shared__ int rows[4096], changed, total, top, bottom, left, right, threshold, polarity, step, usable, columns, count;
     __shared__ int coreTop,coreBottom,coreLeft,coreRight,coreSupported,coreMargin,inkLeft,inkRight;'''),
         (r'''    if (!t) out[i].reason = OrientedFitReason::UnanchoredInk;''', r'''    // Bounded retry only: derive an independently sampled dominant
@@ -261,9 +261,7 @@ __global__ void atlasSlots(Image image,const AtlasSlotRequest* slots,int count,f
 // use the same masked surface and verified crop footprint as sampling.
 __device__ float3 sampleLabel(Image image,const Quad& q,float sx,float sy,bool normalize_labels) {
     const auto p=sample(image,sx,sy,{0,0,image.width,image.height});
-    if(!normalize_labels || q.ribbon.valid || q.ribbon.unsupported)return p;
-    const float dx=q.xy[6]-q.xy[0],dy=q.xy[7]-q.xy[1];
-    if(dx*dx+dy*dy>22.f*22.f)return p;
+    if(!normalize_labels || !CanNormalizeLabel(q))return p;
     float3 bg=make_float3(0,0,0);
     for(int k=0;k<4;++k) {
         const int x=max(0,min(image.width-1,int(q.xy[2*k])));
@@ -290,7 +288,7 @@ __global__ void rectifyBatch(Image image,const Quad* quads,int first,float* out,
     const auto& q=quads[first+blockIdx.y];out+=static_cast<std::size_t>(blockIdx.y)*ow*48*3;
     const int x=i%ow,y=i/ow,valid=min(ow,q.validWidth);
     float u=(x+.5f)/valid,v=(y+.5f)/48;
-    stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
+    stackCoordinates(StackCells(q),u,v);
     float sx,sy;
     if(q.ribbon.valid) { const auto p=q.ribbon.At(u,v);sx=float(p.x)-.5f;sy=float(p.y)-.5f; }
     else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
@@ -313,7 +311,7 @@ __global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,fl
         const auto s=layout.slot[k];if(x<s.offset || x>=s.offset+s.width)continue;
         const auto& q=quads[s.crop];const int valid=s.width;
         float u=(x-s.offset+.5f)/valid,v=(y+.5f)/48;
-        stackCoordinates(q.internalEdges/Quad::stack_cell_unit,u,v);
+        stackCoordinates(StackCells(q),u,v);
         float sx,sy;
         if(q.ribbon.valid) { const auto r=q.ribbon.At(u,v);sx=float(r.x)-.5f;sy=float(r.y)-.5f; }
         else { sx=q.xy[0]*(1-u)*(1-v)+q.xy[2]*u*(1-v)+q.xy[4]*u*v+q.xy[6]*(1-u)*v-.5f;
@@ -420,12 +418,16 @@ WRAPPERS=r'''
 } // namespace
 void Normalize(Image image,DetectorRegion region,float* out,int ow,int oh,cudaStream_t s,int divisor) {
     const auto roi=region.scaled;const int scale=region.scale;
+    // Two thirds is the only fractional scale. The other divisors belong to
+    // the proposal model's coarser passes, which address whole source pixels.
+    const bool shrunk=region.divisor==3 && scale==2 && divisor==1;
     if(!image.surface || !out || roi.x<0 || roi.y<0 || roi.width<1 || roi.height<1 ||
-        (scale!=1 && scale!=2) || (divisor!=1 && divisor!=2 && divisor!=4) ||
-        roi.x>(image.width+divisor-1)/divisor*scale-roi.width || roi.y>(image.height+divisor-1)/divisor*scale-roi.height ||
+        (scale!=1 && scale!=2) || (divisor!=1 && divisor!=2 && divisor!=4) || (region.divisor!=1 && !shrunk) ||
+        roi.x>(shrunk?region.extent(image.width):(image.width+divisor-1)/divisor*scale)-roi.width ||
+        roi.y>(shrunk?region.extent(image.height):(image.height+divisor-1)/divisor*scale)-roi.height ||
         ow<32 || oh<32 || ow>960 || oh>960 || ow%32 || oh%32 || roi.width>ow || roi.height>oh)
         throw std::invalid_argument("Unsupported detector surface/shape.");
-    normalize<<<(ow*oh+255)/256,256,0,s>>>(image,region,out,ow,oh,divisor);
+    normalize<<<(ow*oh+255)/256,256,0,s>>>(image,region,out,ow,oh,shrunk?region.divisor:divisor);
 }
 void NormalizeWindows(Image image,const WindowSheet& sheet,float* out,int ow,int oh,cudaStream_t s) {
     bool valid=image.surface && out && sheet.count>=1 && sheet.count<=window_slot_capacity &&
@@ -887,11 +889,11 @@ __device__ void measureWordMask(int left,int top,int spanW,int spanH,int columns
     // The row histogram is dead after edge refinement. Reuse its 4096
     // entries to reduce each retained ink column to two row indices.
     __syncthreads();
-    const int expected = (flags >> 8) & 255;
-    const unsigned raisedMark = (static_cast<unsigned>(flags) >> 16) & 31;
-    const bool finalBang = (flags & (1 << 21)) != 0;
+    const int expected = SearchLetterCount(flags);
+    const unsigned raisedMark = SearchRaisedMark(flags);
+    const bool finalBang = SearchFinalBang(flags);
     const bool outlinedCore = c.has_outline && fit.coreRgb;
-    const int minimumHeightPx = (flags & tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
+    const int minimumHeightPx = HasSearchFlag(flags,tracked_letter_fit) ? 10 : (outlinedCore ? 16 : 25);
     if (expected < 2 || expected > LetterBands::capacity || columns > 2048 ||
         fit.v1-fit.v0 < minimumHeightPx || fit.u1-fit.u0 < 18 || fit.v1-fit.v0 > 240) return;
     // A weak antialiased bridge can join adjacent outlined capitals. Try
@@ -1650,7 +1652,7 @@ OUTLINED_SOURCE_PALETTE = r'''
     // 3. Already-light/chromatic foreground over a distinct non-black surface
     //    that also carries a dark rim: record its matched outline without altering
     //    plain white-on-black dark-mode UI.
-    if((words[index].internalEdges & test_skip_outline_palette) || !measured.valid)return;
+    if(HasSearchFlag(words[index],test_skip_outline_palette) || !measured.valid)return;
     __shared__ unsigned outlineWidthSum,outlineWidthCount,rimPixelCount;
     const int ink_luma=(77*measured.foreground[0]+150*measured.foreground[1]+29*measured.foreground[2])/256;
     const int paper_luma=(77*measured.background[0]+150*measured.background[1]+29*measured.background[2])/256;
@@ -1964,9 +1966,9 @@ def fit_source_cores(ink: str) -> str:
     """Source-pixel core fitting; never change a recognized token."""
     replacements = (
         (r'''    auto a=color_frame(search[i]);a.detectedWidth=color_frame(detected[i]).width;''', r'''    auto a=color_frame(search[i]);a.detectedWidth=color_frame(detected[i]).width;
-    a.detached=(search[i].internalEdges & no_detached_ink_fit)==0;'''),
-        (r'''    const bool strict_foreground=(search[i].internalEdges & strict_foreground_fit)!=0;
-    const bool recover_edge_background=strict_foreground && (search[i].internalEdges & foreground_band_fit)!=0;
+    a.detached=!HasSearchFlag(search[i],no_detached_ink_fit);'''),
+        (r'''    const bool strict_foreground=HasSearchFlag(search[i],strict_foreground_fit);
+    const bool recover_edge_background=strict_foreground && HasSearchFlag(search[i],foreground_band_fit);
 ''', r'''    // Bound bright cores by their measured colour, rather than intermediate
     // scene pixels above the luma midpoint.
     const bool bright_core=min(c.foreground[0],min(c.foreground[1],c.foreground[2]))>=224 &&
@@ -1974,9 +1976,9 @@ def fit_source_cores(ink: str) -> str:
     const int fg_chroma=max(c.foreground[0],max(c.foreground[1],c.foreground[2]))-
                         min(c.foreground[0],min(c.foreground[1],c.foreground[2]));
     const bool chromatic_outlined=c.valid && c.has_outline && fg_chroma>=60;
-    const bool strict_requested=(search[i].internalEdges & strict_foreground_fit)!=0;
+    const bool strict_requested=HasSearchFlag(search[i],strict_foreground_fit);
     const bool strict_foreground=strict_requested || bright_core || chromatic_outlined;
-    const bool recover_edge_background=strict_requested && (search[i].internalEdges & foreground_band_fit)!=0;
+    const bool recover_edge_background=strict_requested && HasSearchFlag(search[i],foreground_band_fit);
 '''),
         (r'''    for (int pass = 0; pass < kOrientedInkMaxPropagationPasses; ++pass) {''', r'''    const int propagation_limit=bright_core?min(kOrientedInkMaxPropagationPasses,max(64,count*2)):64;
     for (int pass = 0; pass < propagation_limit; ++pass) {'''),
@@ -2806,9 +2808,9 @@ def refine_fitted_edges(ink: str) -> str:
         __syncthreads();
         const int spanW = right - left + 1, spanH = bottom - top + 1;
         const int ncells = spanW * spanH;
-        const int flags=search[i].internalEdges;
+        const int flags=SearchFlags(search[i]);
         auto& fit=out[i];
-        const int expectedLetters = (flags >> 8) & 255;
+        const int expectedLetters = SearchLetterCount(flags);
         const double fitHeight = fit.v1-fit.v0;
         // At body-text sizes a few shadow pixels destabilize the area/edge
         // weight estimate. Small chromatic cores still distinguish title ink.
@@ -3741,7 +3743,7 @@ def build_outputs() -> dict[str, str]:
             piece += "\n" + COOPERATIVE_BOXES
         if function=="fitRibbons":
             piece=piece.replace("fitRibbons(const int* labels", "fitRibbons(const float* map,const int* labels",1)
-            piece=piece.replace("const int root=quads[index].componentRoot;","auto& q=quads[index];const bool straight_eligible=q.score>=.4f;\n    // Preserve rectangle qualification before ribbon scoring replaces score.\n    // The host consumes this bit before recognition-window edge flags exist.\n    q.internalEdges=straight_eligible?4:0;\n    if(!straight_eligible)q.score=0;\n    const int root=q.componentRoot;",1)
+            piece=piece.replace("const int root=quads[index].componentRoot;","auto& q=quads[index];const bool straight_eligible=q.score>=.4f;\n    // Preserve rectangle qualification before ribbon scoring replaces score.\n    // The host consumes this bit before recognition-window edge flags exist.\n    SetDetectorEligibility(q,straight_eligible);\n    if(!straight_eligible)q.score=0;\n    const int root=q.componentRoot;",1)
             piece=piece.replace("ribbon::Bin mine[ribbon::kBins]{};","ribbon::Bin mine[ribbon::kBins]{};double quality=0;int quality_count=0;",1)
             piece=piece.replace("if(labels[y*w+x]!=root) continue;","if(labels[y*w+x]!=root) continue;\n        quality+=double(map[y*w+x]);++quality_count;",1)
             piece=piece.replace("__shared__ int counts[256];","__shared__ double quality_sums[256];__shared__ int quality_counts[256];\n    quality_sums[threadIdx.x]=quality;quality_counts[threadIdx.x]=quality_count;\n    __shared__ int counts[256];",1)
@@ -3876,7 +3878,7 @@ __global__ void argmaxBatch(const float *probabilities, int steps, int classes, 
     ink="__global__ void orientedInk(Image image,const Quad* search,const Quad* detected,const Colors* cs,OrientedFit* out,unsigned* pool)\n"+ink[ink.index("{"):]
     ink=ink.replace("const auto a = words[i];","auto a=color_frame(search[i]);a.detectedWidth=color_frame(detected[i]).width;")
     ink=ink.replace("const auto c = cs[lines[i]];","const auto c=cs[i];")
-    ink=ink.replace("const auto c=cs[i];","const auto c=cs[i];\n    const bool strict_foreground=(search[i].internalEdges & strict_foreground_fit)!=0;")
+    ink=ink.replace("const auto c=cs[i];","const auto c=cs[i];\n    const bool strict_foreground=HasSearchFlag(search[i],strict_foreground_fit);")
     ink=ink.replace("return (inkBits[k / 32] & bit) && ((labels & 16u) || sides == 0) &&\n               (sides & 3) != 3 && (sides & 12) != 12;", "const bool retained=(inkBits[k / 32] & bit) && ((labels & 16u) || sides == 0) &&\n                            (sides & 3) != 3 && (sides & 12) != 12;\n        if(!retained || !strict_foreground)return retained;\n        // A bright/dark scene patch connected to a glyph can inherit its\n        // component\'s foreground label. A flat recovery uses actual ink-core\n        // pixels for bounds, not every thresholded pixel in that component.\n        const auto px=orientedPixel(image,a,double(iu)*step,double(iv)*step);\n        const color_policy::Rgb foreground{{c.foreground[0],c.foreground[1],c.foreground[2]}};\n        return px && color_policy::Compatible(px,foreground);")
     ink=ink.replace("usable = abs(fg - bg)", "usable = c.valid && (chromatic_outlined || abs(fg - bg)")
     ink=ink.replace("usable = c.valid && (chromatic_outlined || abs(fg - bg) >= 24", "usable = c.valid && (chromatic_outlined || abs(fg - bg) >= 24)")
@@ -3884,9 +3886,9 @@ __global__ void argmaxBatch(const float *probabilities, int steps, int classes, 
     ink=ink.replace("const auto* px = orientedPixel(p, pitch, w, h, a, double(iu) * step, double(iv) * step);","const auto px=orientedPixel(image,a,double(iu)*step,double(iv)*step);")
     ink=optimize_oriented_ink(refine_fitted_edges(retain_detached_marks(fit_source_cores(recover_crop_edge_ink(ink)))))
     ink=ink.replace(
-        "    const bool recover_peripheral=recover_edge_background && (search[i].internalEdges & peripheral_scene_fit)!=0;",
-        "    const bool recover_peripheral=recover_edge_background && (search[i].internalEdges & peripheral_scene_fit)!=0;\n"
-        "    const bool outline_fill=recover_edge_background && (search[i].internalEdges & outline_fill_fit)!=0;", 1)
+        "    const bool recover_peripheral=recover_edge_background && HasSearchFlag(search[i],peripheral_scene_fit);",
+        "    const bool recover_peripheral=recover_edge_background && HasSearchFlag(search[i],peripheral_scene_fit);\n"
+        "    const bool outline_fill=recover_edge_background && HasSearchFlag(search[i],outline_fill_fit);", 1)
     ink=ink.replace("if(foreign_body)atomicExch", "if(foreign_body && !outline_fill)atomicExch", 1)
     ink=ink.replace("if (!exterior && !compatible && (sides != 0 || recover_peripheral)",
                     "if (!outline_fill && !exterior && !compatible && (sides != 0 || recover_peripheral)", 1)

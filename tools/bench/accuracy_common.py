@@ -25,9 +25,10 @@ def digest(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-ORIENTATION_SUITES = ('charts', 'challenges', 'challenges-83', 'typography', 'inverted', *STRESS_SUITES)
+ORIENTATION_SUITES = ('charts', 'challenges', 'challenges-83', 'typography', 'inverted', 'slanted-lines', *STRESS_SUITES)
 SHARED_SUITES = ('tables', 'density', 'long-words', 'separators', *ORIENTATION_SUITES)
-NAMED_SUITES = ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', *SHARED_SUITES)
+OCR_SUITES = ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', 'user-hard')
+NAMED_SUITES = (*OCR_SUITES, *SHARED_SUITES)
 PRECISIONS = ('fp32', 'tf32', 'fp16')
 PRECISION_NAMES = {1: 'fallback_float', 2: 'fp16', 3: 'fp32', 4: 'tf32'}
 DISPLAY = {'fp32': 'FP32', 'tf32': 'TF32 enabled', 'fp16': 'FP16', 'fallback_float': 'FP32 fallback'}
@@ -38,7 +39,7 @@ def options(parser, *, refresh=False):
                         help='Compare runs strict FP32, TF32-enabled FLOAT and the native FP16 graph.')
     suites = ('expanded', 'expanded-220', 'expanded-192', 'core', 'screens', 'desktop', 'small-desktop', *SHARED_SUITES)
     if refresh:
-        suites += ('recognition', 'numeric', 'single-glyphs', 'colour', 'mixed-scale', 'list-order', *REFRESH_SIZES)
+        suites += (*OCR_SUITES, *REFRESH_SIZES)
     parser.add_argument('--suite', choices=suites, default='expanded', help='Choose the generated image set')
     parser.add_argument('--reverse', action='store_true', help='Reverse the order of the precision comparison')
     parser.add_argument('--no-replay', action='store_true', help='Disable CUDA Graph replay in benchmark workers')

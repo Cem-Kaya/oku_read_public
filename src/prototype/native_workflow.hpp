@@ -40,15 +40,6 @@ enum class WorkflowInvalidation
     session_unavailable
 };
 
-// Remapping changes the chord, never the command. In particular the overlay
-// toggle still cancels an open read and Refresh is always a separate command.
-inline constexpr std::array workflow_shortcuts{WorkflowCommand::toggle_overlay, WorkflowCommand::show_controls,
-                                               WorkflowCommand::show_document};
-enum class ToolbarCommand { pause, refresh, auto_refresh, click_through, show_text, settings };
-inline constexpr std::array toolbar_shortcuts{ToolbarCommand::pause, ToolbarCommand::refresh, ToolbarCommand::auto_refresh,
-                                              ToolbarCommand::click_through, ToolbarCommand::show_text, ToolbarCommand::settings};
-static_assert(workflow_shortcuts.size() + toolbar_shortcuts.size() == shortcut_count);
-
 // Stays false until Continuous is implemented. The switch is shown unchecked
 // and disabled, so there is deliberately no command for it.
 inline constexpr bool continuous_available = false;
@@ -95,6 +86,10 @@ inline constexpr WorkflowLabel resume{L"Res&ume", L"Resume",
                                       L"Restores the paused text and resumes Auto refresh if it is on."};
 inline constexpr WorkflowLabel minimize{L"&Minimize controls", L"Minimize controls",
                                         L"Hides only the controls. Overlay text and Auto refresh continue."};
+// Decision 0027: asks before anything is copied or opened, on every use.
+inline constexpr WorkflowLabel report_issue{L"Report an &issue", L"Report an issue",
+                                            L"Asks first, then opens a new GitHub issue in your browser. You can also "
+                                            L"copy pictures of every monitor to paste into it."};
 inline constexpr WorkflowLabel smaller_text{L"&Smaller text", L"Smaller text", L"Makes the text in Read document smaller."};
 inline constexpr WorkflowLabel larger_text{L"&Larger text", L"Larger text", L"Makes the text in Read document larger."};
 // The name of the text itself in Read document.
@@ -125,38 +120,43 @@ enum class HelpFor
         text += L" Its shortcut is unavailable; use this button or the tray menu.";
     return text;
 }
-// Settings lists every shortcut in one place (UI council round 6). Until now
-// they were shown one at a time: in the tray menu, in a hover hint and in each
-// button's accessibility help. The names are the ones the strip and the tray
-// menu use. Round 10: the rows follow the tray menu from top to bottom (the
-// order people already know; native_app_main.cpp, menu()), not the bit order
-// of the registered-shortcut mask. `bit` is a row's place in that mask.
+// Settings and the tray share display order. Only the shortcut ID determines
+// persistence, dispatch and registration, even if the rows move.
 struct ShortcutRow
 {
-    const wchar_t *action;
-    unsigned bit;
+    ShortcutAction id;
+    const wchar_t *name;
+    const wchar_t *menu_text;
+    constexpr unsigned bit() const noexcept { return shortcut_bit(id); }
 };
 inline constexpr std::array<ShortcutRow, shortcut_count> shortcut_rows{{
-    {L"Turn overlay on or off", 0},
-    {workflow_labels::refresh.name, 4},
-    {L"Show controls", 1},
-    {L"Pause or resume", 3},
-    {workflow_labels::auto_refresh.name, 5},
-    {workflow_labels::click_through.name, 6},
-    {workflow_labels::show_text.name, 7},
-    {workflow_labels::settings.name, 8},
-    {workflow_labels::read_document.name, 2},
+    {ShortcutAction::toggle_overlay, L"Turn overlay on or off", L"Turn overlay &on"},
+    {ShortcutAction::refresh, workflow_labels::refresh.name, workflow_labels::refresh.text},
+    {ShortcutAction::show_controls, L"Show controls", L"Show &controls"},
+    {ShortcutAction::pause, L"Pause or resume", workflow_labels::pause.text},
+    {ShortcutAction::auto_refresh, workflow_labels::auto_refresh.name, workflow_labels::auto_refresh.text},
+    {ShortcutAction::click_through, workflow_labels::click_through.name, workflow_labels::click_through.text},
+    {ShortcutAction::show_text, workflow_labels::show_text.name, workflow_labels::show_text.text},
+    {ShortcutAction::settings, workflow_labels::settings.name, workflow_labels::settings.text},
+    {ShortcutAction::show_document, workflow_labels::read_document.name, workflow_labels::read_document.text},
 }};
+// Every action is listed exactly once.
+static_assert([] {
+    unsigned seen{};
+    for (const auto &row : shortcut_rows)
+        seen |= 1U << row.bit();
+    return seen == all_shortcuts_mask;
+}());
 // One line per shortcut: "Refresh: Ctrl+Alt+Shift+R". A shortcut that Windows
 // refused keeps its line and says so, instead of silently having no key. A
 // comma, not brackets: it is heard as a pause, not as "left paren".
 [[nodiscard]] inline std::wstring shortcut_line(unsigned row, unsigned registered, const ShortcutSet &keys = default_shortcuts)
 {
     const auto &item = shortcut_rows.at(row);
-    std::wstring text = item.action;
+    std::wstring text = item.name;
     text += L": ";
-    text += keys.at(item.bit).chord();
-    if (!(registered & (1U << item.bit)))
+    text += shortcut_of(keys, item.id).chord();
+    if (!shortcut_registered(registered, item.id))
         text += L", unavailable";
     return text;
 }
@@ -210,14 +210,14 @@ inline constexpr wchar_t document_keys_note[] = L"These work only inside Read do
 // Minimize hides the strip, so it names only a way back that works now.
 [[nodiscard]] inline std::wstring minimized_line(bool shortcut, bool tray, const ShortcutSet &keys = default_shortcuts)
 {
-    return shortcut ? L"Controls minimized · " + keys[1].chord() + L" to restore"
+    return shortcut ? L"Controls minimized · " + shortcut_of(keys, ShortcutAction::show_controls).chord() + L" to restore"
            : tray   ? L"Controls minimized · OkuRead tray icon to restore"
                     : L"Controls minimized · start OkuRead again to restore";
 }
 [[nodiscard]] inline std::wstring minimize_help(bool shortcut, bool tray, const ShortcutSet &keys = default_shortcuts)
 {
     return std::wstring(workflow_labels::minimize.help) +
-           (shortcut ? L" " + keys[1].chord() + L" restores the controls."
+           (shortcut ? L" " + shortcut_of(keys, ShortcutAction::show_controls).chord() + L" restores the controls."
             : tray   ? L" The OkuRead tray icon restores the controls."
                      : L" Starting OkuRead again restores the controls.");
 }
@@ -280,12 +280,18 @@ struct WorkflowEffects
 class NativeWorkflow
 {
   public:
+    // The host must know whether to prepare the desktop and document focus
+    // before applying a toggle. Resolving it must not start a request.
+    [[nodiscard]] WorkflowCommand toggle_action() const noexcept
+    {
+        return open_ ? WorkflowCommand::close_overlay : WorkflowCommand::refresh;
+    }
     [[nodiscard]] WorkflowEffects dispatch(WorkflowCommand command)
     {
         switch (command)
         {
         case WorkflowCommand::toggle_overlay:
-            return open_ ? close(Closed::user) : refresh();
+            return dispatch(toggle_action());
         case WorkflowCommand::refresh:
             return refresh();
         case WorkflowCommand::show_controls:
@@ -493,31 +499,6 @@ class NativeWorkflow
         return closed_ == Closed::user              ? L"Overlay off · Refresh to read"
                : closed_ == Closed::display_changed ? L"Display changed · Refresh to read"
                                                     : L"Press Refresh to read the screen";
-    }
-    // The notification-area tooltip, which is also the tray icon's accessible
-    // name. State first, then the one way back that works right now. Windows
-    // keeps at most 127 characters.
-    [[nodiscard]] std::wstring tray_tip(bool toggle_shortcut, bool pause_shortcut, bool auto_on,
-                                        const ShortcutSet &keys = default_shortcuts) const
-    {
-        std::wstring tip = L"OkuRead: ";
-        const auto now = state();
-        if (now == WorkflowState::closed)
-        {
-            tip += closed_ == Closed::display_changed ? L"Overlay off, the display changed" : L"Overlay off";
-            tip += toggle_shortcut ? L"\n" + keys[0].chord() + L" reads the screen" : L"\nSelect to show the controls";
-        }
-        else if (now == WorkflowState::paused)
-            tip += pause_shortcut ? L"Paused\n" + keys[3].chord() + L" resumes" : L"Paused\nSelect to show the controls";
-        else
-        {
-            tip += brief();
-            if (auto_on && now != WorkflowState::quitting)
-                tip += L"\nAuto refresh on";
-        }
-        if (tip.size() > 127)
-            tip.resize(127);
-        return tip;
     }
     [[nodiscard]] std::wstring document_title() const
     {

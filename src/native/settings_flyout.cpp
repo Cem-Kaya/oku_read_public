@@ -1,4 +1,5 @@
 #include "settings_flyout.hpp"
+#include "control_auto_hide.hpp"
 #include <UIAutomation.h>
 #include <algorithm>
 #include <stdexcept>
@@ -62,6 +63,13 @@ void SettingsFlyout::open(Input input)
     SendMessageW(cover_, BM_SETCHECK, input_.settings.cover_letters ? BST_CHECKED : BST_UNCHECKED, 0);
     paint_as(cover_, ControlKind::setting, style);
     cover_hint_ = text(cover_line(input_.settings.cover_letters, style.palette.high_contrast), cover_hint_id, SS_NOPREFIX);
+    // Decision 0027: the strip hides while idle unless this is off.
+    auto_hide_ = CreateWindowExW(0, L"BUTTON", prototype::auto_hide_label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                                 0, 0, 1, 1, popup_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(auto_hide_control_id)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(auto_hide_, WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
+    SendMessageW(auto_hide_, BM_SETCHECK, input_.settings.auto_hide_controls ? BST_CHECKED : BST_UNCHECKED, 0);
+    paint_as(auto_hide_, ControlKind::setting, style);
+    auto_hide_hint_ = text(prototype::auto_hide_state_line(input_.settings.auto_hide_controls), auto_hide_hint_id, SS_NOPREFIX);
     extra_models_ = CreateWindowExW(0, L"BUTTON", L"Use &extra models for faster reading (uses more GPU memory)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
                                     0, 0, 1, 1, popup_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(extra_models_control_id)), GetModuleHandleW(nullptr), nullptr);
     SendMessageW(extra_models_, WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
@@ -89,7 +97,7 @@ void SettingsFlyout::open(Input input)
     shortcut_reset_ = button(L"Reset all shor&tcuts", shortcut_reset_id);
     shortcut_status_ = text(L"", shortcut_status_id, SS_NOPREFIX);
     for (const auto &row : prototype::shortcut_rows)
-        SendMessageW(shortcut_combos_[0], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.action));
+        SendMessageW(shortcut_combos_[0], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(row.name));
     for (const auto name : prototype::modifier_names)
         SendMessageW(shortcut_combos_[1], CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.data()));
     for (const auto key : prototype::shortcut_keys)
@@ -97,7 +105,7 @@ void SettingsFlyout::open(Input input)
     // Start on the first unavailable action in the same order as the tray menu.
     unsigned first = 0;
     for (unsigned i = 0; i < prototype::shortcut_count; ++i)
-        if (!(input_.shortcuts & (1U << prototype::shortcut_rows[i].bit)))
+        if (!prototype::shortcut_registered(input_.shortcuts, prototype::shortcut_rows[i].id))
         {
             first = i;
             break;
@@ -161,11 +169,13 @@ void SettingsFlyout::open(Input input)
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
             (void)input_.properties->SetHwndPropStr(cover_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, cover_help);
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
+            (void)input_.properties->SetHwndPropStr(auto_hide_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, prototype::auto_hide_help);
+        for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
             (void)input_.properties->SetHwndPropStr(screenshots_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, screenshots_help);
         VARIANT polite{};
         polite.vt = VT_I4;
         polite.lVal = 1;
-        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_, shortcut_status_})
+        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_, auto_hide_hint_, shortcut_status_})
             (void)input_.properties->SetHwndProp(status, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
                                                  LiveSetting_Property_GUID, polite);
     }
@@ -224,7 +234,7 @@ bool SettingsFlyout::route(MSG &message)
         return true;
     }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == shortcut_apply_ || focus == shortcut_reset_ || focus == screenshots_ || focus == cover_))
+        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == shortcut_apply_ || focus == shortcut_reset_ || focus == screenshots_ || focus == cover_ || focus == auto_hide_))
     {
         SendMessageW(focus, BM_CLICK, 0, 0);
         return true;
@@ -354,8 +364,8 @@ void SettingsFlyout::update_shortcut_text()
 {
     using namespace prototype;
     const auto &keys = input_.settings.shortcuts;
-    const bool available = (input_.shortcuts & (1U << 2)) != 0;
-    const auto chord = keys[2].chord();
+    const bool available = shortcut_registered(input_.shortcuts, ShortcutAction::show_document);
+    const auto chord = shortcut_of(keys, ShortcutAction::show_document).chord();
     const auto hint = available ? L"Read document (" + chord + L"), model memory, screenshots"
                                 : L"Read document, model memory, screenshots";
     SetWindowTextW(advanced_hint_, hint.c_str());
@@ -413,7 +423,7 @@ void SettingsFlyout::shortcut_edited()
     else if (const auto key = selected_chord())
     {
         const auto &keys = input_.settings.shortcuts;
-        shortcut_status(*key == keys[shortcut_rows[row].bit] ? shortcut_line(row, input_.shortcuts, keys)
+        shortcut_status(*key == shortcut_of(keys, shortcut_rows[row].id) ? shortcut_line(row, input_.shortcuts, keys)
                                                             : key->chord() + L". Choose Apply shortcut to save.", false);
     }
 }
@@ -424,7 +434,7 @@ void SettingsFlyout::select_shortcut(bool show_status)
     const auto row = static_cast<unsigned>(SendMessageW(shortcut_combos_[0], CB_GETCURSEL, 0, 0));
     if (row >= shortcut_count) return;
     shortcut_row_ = row;
-    const auto key = input_.settings.shortcuts[shortcut_rows[row].bit];
+    const auto key = shortcut_of(input_.settings.shortcuts, shortcut_rows[row].id);
     const auto index = std::find(shortcut_keys.begin(), shortcut_keys.end(), key.key) - shortcut_keys.begin();
     SendMessageW(shortcut_combos_[1], CB_SETCURSEL, static_cast<unsigned>(key.modifiers), 0);
     SendMessageW(shortcut_combos_[2], CB_SETCURSEL, static_cast<WPARAM>(index), 0);
@@ -438,7 +448,7 @@ void SettingsFlyout::apply_shortcut(bool reset)
     const auto row = shortcut_row_;
     const auto key = selected_chord();
     if (!key || !input_.change_shortcuts) return;
-    const auto bit = shortcut_rows[row].bit;
+    const auto bit = shortcut_rows[row].bit();
     auto next = reset ? default_shortcuts : input_.settings.shortcuts;
     if (!reset) next[bit] = *key;
     const auto result = input_.change_shortcuts(next, reset ? std::nullopt : std::optional{bit});
@@ -457,8 +467,8 @@ void SettingsFlyout::apply_shortcut(bool reset)
         break;
     case ShortcutError::duplicate:
         for (const auto &action : shortcut_rows)
-            if (action.bit == result.bit)
-                message = next[bit].chord() + L" is assigned to " + action.action + L". Choose another key.";
+            if (action.bit() == result.bit)
+                message = next[bit].chord() + L" is assigned to " + action.name + L". Choose another key.";
         break;
     case ShortcutError::unavailable:
         message = L"Windows could not register " + next[result.bit].chord() + L". It may be in use.";
@@ -476,6 +486,7 @@ void SettingsFlyout::selection_changed()
     auto next = input_.settings;
     next.extra_models = SendMessageW(extra_models_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     next.cover_letters = SendMessageW(cover_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    next.auto_hide_controls = SendMessageW(auto_hide_, BM_GETCHECK, 0, 0) == BST_CHECKED;
     next.interval_ms = selected(combos_[0], prototype::interval_choices);
     next.appearance = static_cast<prototype::Appearance>(SendMessageW(combos_[1], CB_GETCURSEL, 0, 0));
     next.gpu_ms = selected(combos_[2], prototype::gpu_choices);
@@ -509,7 +520,7 @@ void SettingsFlyout::arrange()
     int label_width{}, combo_width{};
     for (std::size_t i = 0; i < (advanced_open_ ? labels_.size() : 2); ++i)
         label_width = std::max<int>(label_width, text_extent(dc, control_text(labels_[i])).cx);
-    for (const auto item : {cover_, extra_models_, startup_})
+    for (const auto item : {cover_, auto_hide_, extra_models_, startup_})
         label_width = std::max<int>(label_width, setting_label_width(dc, item));
     const auto widest = [&](auto &&choices) {
         for (const auto &choice : choices)
@@ -590,6 +601,7 @@ void SettingsFlyout::arrange()
                 if (i == 2)
                 {
                     setting(cover_, cover_hint_);
+                    setting(auto_hide_, auto_hide_hint_);
                     setting(extra_models_, extra_hint_);
                     setting(startup_, startup_hint_);
                     shortcut_block();
@@ -617,6 +629,7 @@ void SettingsFlyout::arrange()
         if (!advanced_open_)
         {
             setting(cover_, cover_hint_);
+            setting(auto_hide_, auto_hide_hint_);
             setting(extra_models_, extra_hint_);
             setting(startup_, startup_hint_);
             shortcut_block();
@@ -748,7 +761,7 @@ HWND SettingsFlyout::line_under(HWND item) const noexcept
 {
     if (item == shortcut_apply_ || item == shortcut_reset_)
         return shortcut_status_;
-    return item == cover_ ? cover_hint_ : item == extra_models_ ? extra_hint_ : item == startup_ ? startup_hint_
+    return item == cover_ ? cover_hint_ : item == auto_hide_ ? auto_hide_hint_ : item == extra_models_ ? extra_hint_ : item == startup_ ? startup_hint_
            : item == screenshots_ ? screenshots_hint_ : nullptr;
 }
 
@@ -759,7 +772,7 @@ void SettingsFlyout::destroy() noexcept
     const auto window = popup_;
     popup_ = nullptr;
     native_app::capture_exposure().note(native_app::CaptureExposure::settings_close);
-    heading_ = help_ = help_button_ = notice_ = quit_ = close_ = extra_models_ = extra_hint_ = startup_ = startup_hint_ = advanced_ = advanced_hint_ = document_ = model_state_ = shortcuts_ = shortcuts_note_ = document_keys_note_ = screenshots_ = screenshots_hint_ = cover_ = cover_hint_ = nullptr;
+    heading_ = help_ = help_button_ = notice_ = quit_ = close_ = extra_models_ = extra_hint_ = startup_ = startup_hint_ = advanced_ = advanced_hint_ = document_ = model_state_ = shortcuts_ = shortcuts_note_ = document_keys_note_ = screenshots_ = screenshots_hint_ = cover_ = cover_hint_ = auto_hide_ = auto_hide_hint_ = nullptr;
     groups_.fill(nullptr);
     shortcut_apply_ = shortcut_reset_ = shortcut_status_ = nullptr;
     shortcut_labels_.fill(nullptr);
@@ -836,7 +849,7 @@ LRESULT CALLBACK SettingsFlyout::procedure(HWND window, UINT message, WPARAM wp,
             const auto item = reinterpret_cast<HWND>(lp);
             const bool quiet = item == self->extra_hint_ || item == self->startup_hint_ || item == self->advanced_hint_ ||
                                item == self->model_state_ || item == self->help_ || item == self->shortcuts_note_ || item == self->document_keys_note_ ||
-                               item == self->screenshots_hint_ || item == self->cover_hint_;
+                               item == self->screenshots_hint_ || item == self->cover_hint_ || item == self->auto_hide_hint_;
             SetTextColor(reinterpret_cast<HDC>(wp), colorref(quiet ? style.palette.muted : style.palette.text));
             SetBkColor(reinterpret_cast<HDC>(wp), colorref(style.palette.window));
             return reinterpret_cast<LRESULT>(style.window);
@@ -897,6 +910,15 @@ LRESULT CALLBACK SettingsFlyout::procedure(HWND window, UINT message, WPARAM wp,
                 self->ensure_visible(self->cover_, self->cover_hint_);
                 NotifyWinEvent(EVENT_OBJECT_STATECHANGE, self->cover_, OBJID_CLIENT, CHILDID_SELF);
                 NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, self->cover_hint_, OBJID_CLIENT, CHILDID_SELF);
+            }
+            else if (id == auto_hide_control_id && code == BN_CLICKED)
+            {
+                self->selection_changed();
+                SetWindowTextW(self->auto_hide_hint_, prototype::auto_hide_state_line(self->input_.settings.auto_hide_controls));
+                self->arrange();
+                self->ensure_visible(self->auto_hide_, self->auto_hide_hint_);
+                NotifyWinEvent(EVENT_OBJECT_STATECHANGE, self->auto_hide_, OBJID_CLIENT, CHILDID_SELF);
+                NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, self->auto_hide_hint_, OBJID_CLIENT, CHILDID_SELF);
             }
             else if (id == screenshots_control_id && code == BN_CLICKED)
             {

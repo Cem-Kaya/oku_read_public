@@ -232,7 +232,7 @@ __global__ void colors(Image image,const Quad* words,Colors* out)
     // 3. Already-light/chromatic foreground over a distinct non-black surface
     //    that also carries a dark rim: record its matched outline without altering
     //    plain white-on-black dark-mode UI.
-    if((words[index].internalEdges & test_skip_outline_palette) || !measured.valid)return;
+    if(HasSearchFlag(words[index],test_skip_outline_palette) || !measured.valid)return;
     __shared__ unsigned outlineWidthSum,outlineWidthCount,rimPixelCount;
     const int ink_luma=(77*measured.foreground[0]+150*measured.foreground[1]+29*measured.foreground[2])/256;
     const int paper_luma=(77*measured.background[0]+150*measured.background[1]+29*measured.background[2])/256;

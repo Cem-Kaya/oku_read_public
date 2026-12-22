@@ -1,5 +1,9 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <cstdlib>
+#endif
 #include <cuda.h>
 #include <cuda_runtime_api.h>
 #include <chrono>
@@ -14,7 +18,11 @@ namespace okuread::prototype {
     // Only the isolated worker/qualification process uses this policy. Never
     // unwind GPU allocations with uncertain work; the shell reports the exit.
     std::fprintf(stderr,"{\"event\":\"worker_gpu_fault\",\"error\":%d,\"operation\":\"%s\"}\n",error,operation);
+#ifdef _WIN32
     std::fflush(stderr);ExitProcess(3);
+#else
+    std::fflush(stderr);std::_Exit(3);
+#endif
 }
 // Optional loading has no in-flight inference. Allocation refusal can unwind
 // its new buffers; device/execution failures retain the fatal drain policy.

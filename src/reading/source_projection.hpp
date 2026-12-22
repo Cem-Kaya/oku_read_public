@@ -51,7 +51,7 @@ inline std::optional<SourceProjection> source_projection(const std::array<float,
     if(clipped_left || clipped_right) {
         if(clipped_left && clipped_right)return {};
         if(height<8 || width+1LL<2LL*height)return {};
-        for(const auto edge:{std::pair{0U,1U},std::pair{3U,2U}}) {
+        for(const auto& edge:{std::pair{0U,1U},std::pair{3U,2U}}) {
             const auto dx=p[edge.second].x-p[edge.first].x,dy=p[edge.second].y-p[edge.first].y;
             if(dx<=0 || std::abs(dy)*4>dx)return {};
         }

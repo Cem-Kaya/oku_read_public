@@ -1,4 +1,7 @@
 """Window-free checks for the standalone benchmark. Run directly, outside CTest."""
+import argparse
+import contextlib
+import io
 import json
 from pathlib import Path
 import struct
@@ -10,6 +13,7 @@ from unittest.mock import patch
 from PIL import Image, ImageChops, ImageDraw
 
 from accuracy_cases import suite
+from accuracy_hard import USER_CASES, require_user_cases, user_cases
 from accuracy_common import latency, read_measurement, run_worker, schedule, timing_table, verify_shared_plans
 from ocr_accuracy import BENCHMARK, SCHEMA, WORK, compare, decode, fixtures, markdown, recognition_table
 from ocr_fixtures import Case, font, generated, supplied
@@ -485,6 +489,76 @@ class Protocol(unittest.TestCase):
         for ctrl, turned in zip(controls, inverted[8::9], strict=True):
             self.assertEqual(ctrl.reference, turned.reference)
             self.assertEqual(ctrl.ink_mask.rotate(180), turned.ink_mask)
+
+    def test_tilted_blocks_and_upright_controls(self):
+        cases = list(suite('slanted-lines'))
+        self.assertEqual(len(cases), 50)
+        self.assertEqual(len({c.name for c in cases}), 50)
+        self.assertEqual(fixtures(cases)[1], fixtures(list(suite('slanted-lines', renderer=True)))[1])
+        self.assertEqual(sum(len(c.panels) for c in cases), 161)
+        keyed = {c.name: c for c in cases}
+        for case in cases:
+            upright = case.name.endswith('_0')
+            self.assertEqual(case.panels, () if upright else tuple(case.reference.splitlines()))
+            self.assertEqual(score(case.reference, case.reference, panels=case.panels)['intact_panels'],
+                             len(case.panels))
+            self.assertGreaterEqual(case.ink_mask.getextrema()[1], 128)
+            if case.group.startswith('slanted_note'):
+                # The colours change, never the glyphs or their positions.
+                plain = keyed[case.name.replace('rainbow', 'plain')]
+                self.assertEqual(plain.ink_mask, case.ink_mask)
+                self.assertEqual(plain.reference, case.reference)
+        self.assertNotEqual(keyed['note_serif_plain_8'].image, keyed['note_serif_rainbow_8'].image)
+        interleaved = 'garden Sow your bed, seeds in every'
+        self.assertEqual(score('Sow your seeds in', interleaved, panels=('Sow your seeds in',))['intact_panels'], 0)
+
+    def test_reported_screens(self):
+        WORK.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=WORK) as folder:
+            path = Path(folder)
+            with self.assertRaisesRegex(ValueError, 'private repository'):
+                list(user_cases(path))
+            picture = Image.new('RGBA', (40, 30), (9, 8, 7, 255))
+            picture.putpixel((12, 10), (200, 100, 50, 255))
+            picture.save(path / 'screen.png')
+            entry = dict(name='card', image='screen.png', expected=['One line', 'Two'], phrases=['One line'])
+
+            def load(**changes):
+                (path / 'cases.json').write_text(json.dumps([dict(entry, **changes)]), encoding='utf-8')
+                return list(user_cases(path))
+
+            case, = load()
+            self.assertEqual((case.name, case.group, case.reference, case.panels),
+                             ('card', 'user_hard_cases', 'One line\nTwo', ('One line',)))
+            self.assertEqual(case.image.tobytes(), picture.convert('RGB').tobytes())
+            case, = load(crop=[12, 10, 22, 15])
+            self.assertEqual((case.image.size, case.image.getpixel((0, 0))), ((10, 5), (200, 100, 50)))
+            case, = load(crop=[12, 10, 22, 15], size=[30, 15])
+            self.assertEqual(case.image.size, (30, 15))
+            for changes in (dict(crop=[0, 0, 41, 30]), dict(crop=[5, 5, 5, 9]), dict(crop=[0, 0, 9]),
+                            dict(size=[0, 9]), dict(size=[9.5, 9]), dict(size=[5000, 5000]), dict(image='../screen.png'),
+                            dict(expected='One line'), dict(phrases=[1]), dict(note='unknown key')):
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    load(**changes)
+        with self.assertRaises(ValueError):
+            list(suite('user-hard', renderer=True))
+        with tempfile.TemporaryDirectory(dir=WORK) as empty, contextlib.redirect_stderr(io.StringIO()) as shown:
+            with self.assertRaises(SystemExit):
+                require_user_cases(argparse.ArgumentParser(), 'user-hard', Path(empty))
+            require_user_cases(argparse.ArgumentParser(), 'expanded', Path(empty))
+        self.assertIn('private/user-hard-cases', shown.getvalue())
+
+    @unittest.skipUnless((USER_CASES / 'cases.json').is_file(), 'Reported screens stay in the private repository')
+    def test_reported_screen_corpus(self):
+        cases = list(suite('user-hard'))
+        fixtures(cases)
+        entries = json.loads((USER_CASES / 'cases.json').read_text(encoding='utf-8'))
+        # Every stored picture is measured, and every phrase is part of its page.
+        self.assertEqual({e['image'] for e in entries}, {p.name for p in USER_CASES.glob('*.png')})
+        for case in cases:
+            self.assertEqual(case.group, 'user_hard_cases')
+            self.assertEqual(score(case.reference, case.reference, panels=case.panels)['intact_panels'],
+                             len(case.panels))
 
     def test_challenge_controls_and_label_order(self):
         cases = list(suite('challenges'))

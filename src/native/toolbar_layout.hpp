@@ -39,6 +39,7 @@ struct ToolbarLayout
 {
     std::vector<LayoutRect> commands, switches;
     LayoutRect status, models, brand, pause, minimize;
+    LayoutRect report; // Header button left of Minimize; empty when the strip has none.
     int width{}, height{};
     bool brand_alone{}; // The strip is too narrow for the name beside its header buttons.
 };
@@ -137,9 +138,11 @@ struct StripInput
     int brand_width{}, brand_height{}, close_size{}, status_width{};
     int status_row_height{}; // Zero leaves the beside-brand status height unrestricted.
     int available_width{}, padding{}, gap{};
-    // The smallest header button that is still a fair target. The two header
+    // The smallest header button that is still a fair target. The header
     // buttons give up size down to this before the brand loses a letter.
     int close_floor{};
+    // Report an issue (decision 0027) is a third header button, left of Minimize.
+    bool report{};
 };
 // The compact Opus 1 strip: close lives in the draggable header; all six
 // labelled actions share a row when they fit and reflow in reading order.
@@ -147,23 +150,24 @@ struct StripInput
 {
     if (in.tiles.widths.size() != 6 || in.available_width <= 2 * in.padding)
         throw std::runtime_error("Strip has no usable width.");
+    const int buttons = in.report ? 3 : 2;
     int natural = 5 * in.gap;
     for (const auto width : in.tiles.widths) natural += width;
-    const int content = std::min(std::max(natural, in.brand_width + 2*in.close_size + 2*in.gap),
+    const int content = std::min(std::max(natural, in.brand_width + buttons*in.close_size + buttons*in.gap),
                                  in.available_width - 2 * in.padding);
     ToolbarLayout out;
     out.commands.resize(3);
     out.switches.resize(3);
-    int close = std::min(in.close_size, (content-in.gap)/2);
+    int close = std::min(in.close_size, (content-(buttons-1)*in.gap)/buttons);
     // The brand is never cut ("OkuRea"). First the header buttons shrink, down
     // to their floor; if the name still does not fit beside them it takes the
     // first row alone, and the buttons start the row below it.
     const int floor = std::max(1, std::min(in.close_floor > 0 ? in.close_floor : close, close));
-    if (in.brand_width > content - 2*close - 2*in.gap)
-        close = std::max(floor, (content - in.brand_width - 2*in.gap) / 2);
-    const bool brand_alone = in.brand_width > content - 2*close - 2*in.gap;
-    const int brand = std::max(1, std::min(in.brand_width, brand_alone ? content : content - 2*close - 2*in.gap));
-    const int left = brand_alone ? 0 : content - brand - 2*close - 3 * in.gap;
+    if (in.brand_width > content - buttons*close - buttons*in.gap)
+        close = std::max(floor, (content - in.brand_width - buttons*in.gap) / buttons);
+    const bool brand_alone = in.brand_width > content - buttons*close - buttons*in.gap;
+    const int brand = std::max(1, std::min(in.brand_width, brand_alone ? content : content - buttons*close - buttons*in.gap));
+    const int left = brand_alone ? 0 : content - brand - buttons*close - (buttons + 1) * in.gap;
     const int beside = left >= in.status_width ? in.status_height(left) : 0;
     const int header = brand_alone ? in.brand_height : std::max(in.brand_height, close);
     int y = in.padding;
@@ -174,6 +178,8 @@ struct StripInput
     const int button_y = brand_alone ? y : y + (header - close) / 2;
     out.commands[2] = {in.padding + content - close, button_y, close, close};
     out.minimize = {out.commands[2].x-in.gap-close,button_y,close,close};
+    if (in.report)
+        out.report = {out.minimize.x-in.gap-close,button_y,close,close};
     if (brand_alone)
     {
         y += close + in.gap;

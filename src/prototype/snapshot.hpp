@@ -1,7 +1,9 @@
 #pragma once
 #include "../../include/okuread/prototype/letter_bands.hpp"
 #include "protocol.hpp"
+#include "reading_confidence.hpp"
 #include "paper_cover.hpp"
+#include "worker_word_flags.hpp"
 #include "text_policy.hpp"
 #include "render_colors.hpp"
 #include <okuread/prototype/text_style.hpp>
@@ -39,7 +41,7 @@ struct SnapshotWord {
         for(int i=1;i<4;++i) { x=std::min(x,quad[i*2]);y=std::min(y,quad[i*2+1]);r=std::max(r,quad[i*2]);b=std::max(b,quad[i*2+1]); }
         return {x,y,r-x,b-y};
     }
-    bool can_read(bool include_uncertain=false) const { return include_uncertain || (!verification && confidence>=.8F); }
+    bool can_read(bool include_uncertain=false) const { return include_uncertain || verified_reading(confidence,verification); }
     bool can_draw() const { return can_read() && geometry_valid && ink_fitted; }
 };
 struct SnapshotPage { Rect desktop;std::vector<SnapshotWord> words; };
@@ -55,12 +57,12 @@ struct Snapshot {
 };
 inline Snapshot decode_snapshot(ipc::Reader& r) {
     Snapshot result;result.token=r.token();const auto count=r.value<std::uint32_t>();
-    if(!count || count>32)throw std::runtime_error("Invalid snapshot monitor count.");
+    if(!count || count>snapshot_limits::monitors)throw std::runtime_error("Invalid snapshot monitor count.");
     size_t words{};
     for(unsigned i=0;i<count;++i) {
         SnapshotPage page;page.desktop={r.value<int>(),r.value<int>(),r.value<int>(),r.value<int>()};
-        if(!page.desktop.valid() || page.desktop.width>30720 || page.desktop.height>30720)throw std::runtime_error("Invalid snapshot display bounds.");
-        const auto n=r.value<std::uint32_t>();if(n>32768 || words+n>65536)throw std::runtime_error("Snapshot text exceeds the result bound.");words+=n;
+        if(!page.desktop.valid() || page.desktop.width>snapshot_limits::display_extent || page.desktop.height>snapshot_limits::display_extent)throw std::runtime_error("Invalid snapshot display bounds.");
+        const auto n=r.value<std::uint32_t>();if(n>snapshot_limits::words_per_display || words+n>snapshot_limits::recognized_words)throw std::runtime_error("Snapshot text exceeds the result bound.");words+=n;
         page.words.reserve(n);
         for(unsigned j=0;j<n;++j) {
             SnapshotWord word;const auto utf8=r.text();word.text=QString::fromUtf8(utf8);
@@ -72,17 +74,19 @@ inline Snapshot decode_snapshot(ipc::Reader& r) {
             }
             word.confidence=r.value<float>();const auto flags=r.value<std::uint32_t>();word.line=r.value<unsigned>();
             const auto foreground=r.value<std::uint32_t>(),background=r.value<std::uint32_t>(),has_colors=r.value<std::uint32_t>();word.curve_error=r.value<float>();
-            if(!std::isfinite(word.confidence) || word.confidence<0 || word.confidence>1 || ((flags & ~111U) || ((flags & 64U) && !(flags & 32U))) || word.line>32768 || word.bounds().isEmpty() ||
-                foreground>0xffffff || background>0xffffff || !decode_color_flags(has_colors) || !std::isfinite(word.curve_error) || word.curve_error< -1 || word.curve_error>30720)
+            if(!std::isfinite(word.confidence) || word.confidence<0 || word.confidence>1 || !worker_word_flags::valid(flags) || word.line>snapshot_limits::words_per_display || word.bounds().isEmpty() ||
+                foreground>0xffffff || background>0xffffff || !decode_color_flags(has_colors) || !std::isfinite(word.curve_error) || word.curve_error< -1 || word.curve_error>snapshot_limits::display_extent)
                 throw std::runtime_error("Invalid recognized text metadata.");
-            word.geometry_valid=(flags&2)==0;word.from_curve=(flags&4)!=0;word.ink_fitted=(flags&8)!=0;
-            word.verification=(flags&1)!=0 || high_risk_token(word.text);
+            word.geometry_valid=!worker_word_flags::has(flags,worker_word_flags::geometry_invalid);
+            word.from_curve=worker_word_flags::has(flags,worker_word_flags::from_curve);
+            word.ink_fitted=worker_word_flags::has(flags,worker_word_flags::ink_fitted);
+            word.verification=worker_word_flags::has(flags,worker_word_flags::needs_verification) || high_risk_token(word.text);
             word.has_colors=decode_color_flags(has_colors)->has_colors;word.flat_paper=decode_color_flags(has_colors)->flat_paper;word.colors={QColor::fromRgb(0xff000000|foreground),QColor::fromRgb(0xff000000|background)};
             if(word.from_curve && word.geometry_valid && (word.curve_error<0 || word.curve_error>1))throw std::runtime_error("Unqualified curved word geometry.");
-            if (flags & 32U) {
-                if ((flags & 14U)!=8U || !simple_letter_run(utf8))
+            if (worker_word_flags::has(flags,worker_word_flags::letter_bands)) {
+                if (!worker_word_flags::valid_letter_bands_geometry(flags) || !simple_letter_run(utf8))
                     throw std::runtime_error("Invalid recognized text metadata.");
-                word.seeded_bands=(flags & 64U)!=0;
+                word.seeded_bands=worker_word_flags::has(flags,worker_word_flags::seeded_bands);
                 word.letters=read_letter_bands(static_cast<unsigned>(word.text.size()),[&]{ return r.value<LetterBand>(); });
             }
             page.words.push_back(std::move(word));

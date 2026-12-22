@@ -1,0 +1,151 @@
+#version 450
+// Pass 6 of Vulkan detector post-processing (counterpart of boxes() + emitBoxes()
+// in cuda/ocr_detect_post.cu). Scores each connected component root over its
+// rotated bounding box, applies the 1.4 unclip ratio, and emits up to 128
+// detected quads.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct DetectionStatus {
+    int eligible;
+    int invalid_probability;
+    int above_threshold;
+    uint max_bits;
+};
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+struct EmittedQuad {
+    vec4 xy01;
+    vec4 xy23;
+    float score;
+    int valid_width;
+    int component_root;
+    int reserved;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer ProbMap {
+    float prob[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 2, std430) buffer Components {
+    Component comps[];
+};
+
+layout(set = 0, binding = 3, std430) buffer StatusBuf {
+    DetectionStatus status;
+};
+
+layout(set = 0, binding = 4, std430) writeonly buffer QuadOut {
+    EmittedQuad quads[];
+};
+
+layout(push_constant) uniform Params {
+    int w;
+    int h;
+    int sw;
+    int sh;
+    int max_quads;
+} p;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.w * p.h || labels[i] != i || comps[i].n < 9) {
+        return;
+    }
+    float u0 = intBitsToFloat(comps[i].u0_bits);
+    float u1 = intBitsToFloat(comps[i].u1_bits);
+    float v0 = intBitsToFloat(comps[i].v0_bits);
+    float v1 = intBitsToFloat(comps[i].v1_bits);
+    float cc = comps[i].c;
+    float ss = comps[i].s;
+    float bw = u1 - u0 + 1.0;
+    float bh = v1 - v0 + 1.0;
+    if (bw < 3.0 || bh < 3.0) {
+        return;
+    }
+
+    float minx = 1e20, miny = 1e20, maxx = -1e20, maxy = -1e20;
+    for (int k = 0; k < 4; ++k) {
+        float u = (k == 0 || k == 3) ? u0 : u1;
+        float v = (k < 2) ? v0 : v1;
+        float x = u * cc - v * ss;
+        float y = u * ss + v * cc;
+        minx = min(minx, x);
+        maxx = max(maxx, x);
+        miny = min(miny, y);
+        maxy = max(maxy, y);
+    }
+
+    int x0 = max(0, int(floor(minx)));
+    int x1 = min(p.w - 1, int(ceil(maxx)));
+    int y0 = max(0, int(floor(miny)));
+    int y1 = min(p.h - 1, int(ceil(maxy)));
+
+    double sum = 0.0;
+    int samples = 0;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            float u = float(x) * cc + float(y) * ss;
+            float v = -float(x) * ss + float(y) * cc;
+            if (u >= u0 && u <= u1 && v >= v0 && v <= v1) {
+                sum += double(prob[y * p.w + x]);
+                ++samples;
+            }
+        }
+    }
+    float score = float(sum);
+    if (samples == 0 || isnan(score) || isinf(score) || (score / float(samples) < 0.4)) {
+        return;
+    }
+
+    float d = bw * bh * 1.4 / (2.0 * (bw + bh));
+    vec2 pts[4];
+    for (int k = 0; k < 4; ++k) {
+        float u = (k == 0 || k == 3) ? (u0 - d) : (u1 + d);
+        float v = (k < 2) ? (v0 - d) : (v1 + d);
+        float px = clamp((u * cc - v * ss) * float(p.sw) / float(p.w), 0.0, float(p.sw));
+        float py = clamp((u * ss + v * cc) * float(p.sh) / float(p.h), 0.0, float(p.sh));
+        pts[k] = vec2(px, py);
+    }
+    if (bh > bw * 1.5) {
+        vec2 old[4] = pts;
+        for (int k = 0; k < 4; ++k) {
+            pts[k] = old[(k + 3) % 4];
+        }
+    }
+    float qw = length(pts[1] - pts[0]);
+    float qh = length(pts[3] - pts[0]);
+    if (qw < 2.0 || qh < 2.0) {
+        return;
+    }
+
+    float mean_score = score / float(samples);
+    comps[i].score = mean_score;
+    int slot = atomicAdd(status.eligible, 1);
+    if (slot < p.max_quads) {
+        EmittedQuad q;
+        q.xy01 = vec4(pts[0], pts[1]);
+        q.xy23 = vec4(pts[2], pts[3]);
+        q.score = mean_score;
+        q.valid_width = max(1, int(ceil(48.0 * qw / max(qh, 1.0))));
+        q.component_root = i;
+        q.reserved = 0;
+        quads[slot] = q;
+    }
+}

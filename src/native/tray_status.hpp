@@ -26,11 +26,19 @@ namespace okuread::native_app {
     constexpr std::size_t limit=127;
     std::wstring text=L"OkuRead — "+std::wstring(status);
     std::wstring hint=L"\nSelect to show the controls";
-    if(paused && resume_shortcut)hint=L"\n"+keys[3].chord()+L" resumes";
-    else if(toggle_shortcut)hint=L"\n"+keys[0].chord()+(overlay_open?L" turns the overlay off":L" turns the overlay on");
+    if(paused && resume_shortcut)hint=L"\n"+prototype::shortcut_of(keys,prototype::ShortcutAction::pause).chord()+L" resumes";
+    else if(toggle_shortcut)hint=L"\n"+prototype::shortcut_of(keys,prototype::ShortcutAction::toggle_overlay).chord()+(overlay_open?L" turns the overlay off":L" turns the overlay on");
     if(text.size()+hint.size()<=limit)text+=hint;
     else if(text.size()>limit)text.resize(limit);
     return text;
+}
+// Keep the workflow-to-tooltip mapping shared with the window-free tests.
+[[nodiscard]] inline std::wstring tray_tip(const prototype::NativeWorkflow& flow, bool auto_on, bool preparing,
+                                          unsigned registered, const prototype::ShortcutSet& keys) {
+    using prototype::ShortcutAction;
+    return tray_tip(tray_status(flow,auto_on,preparing),flow.overlay_open(),
+                    prototype::shortcut_registered(registered,ShortcutAction::toggle_overlay),flow.paused(),
+                    prototype::shortcut_registered(registered,ShortcutAction::pause),keys);
 }
 // Menu text: a literal ampersand must not become an access key.
 [[nodiscard]] inline std::wstring tray_menu_status(std::wstring_view status){
