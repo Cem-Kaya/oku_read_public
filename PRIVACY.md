@@ -1,6 +1,6 @@
 # OkuRead privacy policy
 
-Cem Kaya · 15 December 2026
+Cem Kaya · 22 December 2026
 
 OkuRead reads your screen on your PC. The app runs offline and sends no
 screen images, recognized text or usage data to the developer.
@@ -31,6 +31,20 @@ Setup contacts Hugging Face for OCR models and checks their sizes and
 SHA-256 hashes. The download service receives your IP address and the
 requested file names. Setup does not capture your screen. GPU preparation
 runs locally, usually on the first read.
+
+## When you report an issue
+
+**Report an issue** asks first. If you agree, your browser opens a draft on
+GitHub. Opening it sends GitHub your Windows version, GPUs, displays, OkuRead
+settings and the status of the last read. It leaves out recognized text,
+window titles, file paths and account names. Your browser may keep the link
+in its history. OkuRead never submits the draft. If you submit it, the issue
+is public.
+
+You can also choose to copy a picture of all your screens to the clipboard.
+OkuRead does not upload it. If you paste it into the draft, GitHub uploads it
+at once. Anyone with its link can then see it, even if you never submit the
+issue.
 
 [Read the policy online](https://okuread.okuflow.com/privacy/) or email
 [info@okuflow.com](mailto:info@okuflow.com). Keep private screen content
