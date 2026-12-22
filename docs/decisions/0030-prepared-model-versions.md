@@ -108,8 +108,13 @@ read continues from there.
 - Hidden private desktop (`run_native.ps1 -Mode Isolated`): 17 of 17 passed.
 - Linux `linux-vulkan` preset: 22 of 22 passed in WSL.
 
+## Real update
+
+0.2.35 was installed over 0.2.34 on an RTX 4090 and prepared all four models
+once, in 454 seconds with quiet setup. Another 0.2.35 package installed over that
+took 15 seconds and kept all four models byte for byte. The settings and the
+start with Windows entry did not change.
+
 ## Not tested
 
-No real MSI update was installed. The setup code that keeps the plans is covered
-by the `setup_models` test with stand-in files. Only an RTX 4090 was measured;
-preparation takes longer on slower computers.
+Only an RTX 4090 was measured; preparation takes longer on slower computers.
