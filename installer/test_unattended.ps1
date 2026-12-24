@@ -43,7 +43,7 @@ using System;
 using System.Runtime.InteropServices;
 public static class OkuReadLaunchCheck {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
-    public static extern IntPtr FindWindow(string className, string title);
+    public static extern IntPtr FindWindow(string className, IntPtr title);
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)]
@@ -65,12 +65,14 @@ function Test-InstalledLaunch {
    Start-Sleep -Milliseconds 150
    $app.Refresh()
    if($app.HasExited){throw "Installed OkuRead exited during startup with code $($app.ExitCode)."}
-   $window=[OkuReadLaunchCheck]::FindWindow('OkuReadSourceLinesControl-v1',$null)
+   # A string parameter would convert PowerShell $null into an empty
+   # title, which cannot match the application's nonempty title.
+   $window=[OkuReadLaunchCheck]::FindWindow('OkuReadSourceLinesControl-v1',[IntPtr]::Zero)
    [uint32]$ownerId=0
    $null=[OkuReadLaunchCheck]::GetWindowThreadProcessId($window,[ref]$ownerId)
    $ready=$ownerId -eq $app.Id -and [OkuReadLaunchCheck]::GetProp($window,'OkuReadLines.Ready') -ne [IntPtr]::Zero
   } while(!$ready -and [DateTime]::UtcNow -lt $deadline)
-  if(!$ready){throw 'Installed OkuRead did not show its ready controls.'}
+  if(!$ready){throw "Installed OkuRead did not show ready controls. Found class=$($window -ne [IntPtr]::Zero), matching process=$($ownerId -eq $app.Id)."}
   $row.capture_blocked=[OkuReadLaunchCheck]::GetProp($window,'OkuRead.App.CaptureBlocked') -ne [IntPtr]::Zero
   $row.exclusion_error=[OkuReadLaunchCheck]::GetProp($window,'OkuRead.App.ExclusionError').ToInt64()
   Write-Host "Installed startup capture_blocked=$($row.capture_blocked) exclusion_error=$($row.exclusion_error)"
