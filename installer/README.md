@@ -1,30 +1,151 @@
-# OkuRead direct MSI
+# OkuRead Windows packaging
 
 The setup terms and installed `licenses/NOTICE.txt` link to the
 [privacy policy](https://okuread.okuflow.com/privacy/) and
 [license](https://okuread.okuflow.com/license/). Keep both URLs accessible
 without signing in or running JavaScript.
 
-Build `msvc-prototype` in a Release build directory under `.work\build\` (or
+| Package | Release preset | Workers |
+| --- | --- | --- |
+| x64 MSI | `msvc-hybrid` | TensorRT/CUDA, DirectML, Vulkan, CPU |
+| x64 MSI with `--cuda-only` | `msvc-prototype` | TensorRT/CUDA |
+| x64 portable ZIP | `msvc-directml` | DirectML, Vulkan, CPU |
+| ARM64 portable ZIP | `msvc-arm64` | DirectML, CPU |
+
+## MSI
+
+Build `msvc-hybrid`
+in a Release build directory under `.work\build\` (or
 `OKUREAD_WORK_DIR\build\`) with `OKUREAD_INSTALLED_LAYOUT=ON` and
-`OKUREAD_BUILD_INSTALLER=ON`. Build `--target oku_read_shipping` (the five
-shipping executables and `oku_read_setup_actions`), then run `build_msi.py`. Its required arguments
+`OKUREAD_BUILD_INSTALLER=ON`. Build `--target oku_read_shipping` (including the
+installer helpers), then run `build_msi.py`. Its required arguments
 explicitly identify the installed build, global CUDA/TensorRT SDKs, Microsoft
 x64 app-local CRT, dictionary, vendor notices, WiX executable and UI extension,
 and a new output folder under `.work\` (or `OKUREAD_WORK_DIR`). It never
 installs or launches.
 `package-manifest.json` binds every payload byte and records imported DLLs.
 
-The MSI is per-user, needs no runtime model download, and offers an optional launch on successful full-UI Finish. Its default deferred action downloads
-the six immutable Medium files and four optional Tiny/Small files over HTTPS, checks sizes and complete SHA-256,
-copies the bundled verified dictionary and activates the verified assets. No
-NVIDIA GPU is required to install. The first requested read prepares missing
-plans offline, with an accessible progress card and Cancel. Opting in with
-`OKUREAD_PREPARE_GPU=1` also probes GPUs, builds local plans and validates
-them in a fresh process during setup. The ordinary model admission and memory
-checks still apply. No screen capture is part of setup.
+A CUDA-only package requires `OKUREAD_ENABLE_DIRECTML=OFF` and
+`OKUREAD_ENABLE_VULKAN=OFF` at configure time and `--cuda-only` at packaging.
+Use the same shipping CUDA targets for both MSIs. The packaging command
+below uses PowerShell variables for the local input paths. Use a fresh
+output directory below work storage for every invocation.
 
-`OKUREAD_EXTRA_MODELS=0` skips both optional pairs and saves Extra models Off
+```powershell
+python -B installer/build_msi.py --version $version --build $installedHybrid `
+  --sdk $env:TENSORRT_ROOT --cuda $env:CUDA_PATH --crt $crtX64 `
+  --dictionary $dictionary --trt-license $trtLicense --crt-license $crtLicense `
+  --model-license $modelLicense --wix $wix --ui-extension $uiExtension --output $msiOut
+& installer/verify_msi.ps1 -Msi "$msiOut/OkuRead-$version-x64.msi" -Version $version `
+  -Report "$msiOut/msi-structure.json" -ExpectedDirectML $true
+```
+
+Use the installed CUDA-only build directory and `-ExpectedDirectML $false`
+when testing the explicit opt-out. The read-only check verifies every
+file's destination and unconditional x64 feature membership, pinned sizes,
+program versions, shortcuts and transaction structure. Release qualification
+also checks the manifest, imports and installed file hashes.
+
+## Shared offline payload
+
+Use the pinned x64 ONNX Runtime and DirectML packages under
+`<work>/deps/directml` and the Medium model sources and verified dictionary
+under `<work>/models`. The offline developer script
+`python -B tools/directml/prepare.py --sdk <work>/deps/directml --models <work>/models`
+checks the two local NuGet archives, extracts the release DLLs and notices,
+and converts the two Medium ONNX graphs to mixed precision. It needs Python
+with ONNX and ONNX Runtime. See the script for archive names and hashes.
+
+The shipping target stages the verified files beside the workers. Check them with
+`python -B tools/directml/stage_models.py --verify-only --output <build>`.
+For ARM64, use `--arch arm64`, the `deps/directml-arm64` SDK and the ARM64
+runtime pins in `tools/directml/arm64.json`. Packaging verifies the shared
+assets against `tools/directml/payload.json` and checks each worker for its own model
+digests. The CPU worker uses the original FP32 models in models/det/medium
+and models/rec/medium. The DirectML worker uses both mixed precision graphs
+in models/directml. They share the Medium dictionary, ONNX Runtime and
+its dependencies, the additional Microsoft CRT file msvcp140_1.dll and
+both vendors' licenses and third-party notices
+under `licenses/`.
+
+On x64, `oku_read_vulkan_worker.exe` links ncnn statically. Stage the
+original `models/ncnn/manifest.json` and both `model.ncnn.param` and
+`model.ncnn.bin` under each of `models/ncnn/det/medium` and
+`models/ncnn/rec/medium`. Packaging checks the manifest against
+`installer/ncnn-manifest.json`, its hash in the worker and the four model
+sizes and hashes. The manifest also describes Tiny/Small conversions, which
+are excluded from this payload. Vulkan shares the Medium dictionary and
+uses the system `vulkan-1.dll`. The package includes `licenses/ncnn-LICENSE.txt`
+and `vcomp140.dll` from the `Microsoft.VC*.OpenMP` directory beside the x64
+`Microsoft.VC*.CRT` directory. Pass `--openmp <directory>` to override that
+location. A CUDA-only MSI omits this entire offline payload. No package
+includes device plans.
+
+## Portable ZIP
+
+Configure a separate installed-layout Release directory for each architecture
+with `OKUREAD_INSTALLED_LAYOUT=ON`, `OKUREAD_BUILD_INSTALLER=OFF` and
+`OKUREAD_ENABLE_CUDA=OFF`. Build `oku_read_shipping`. For ARM64 use a native
+ARM64 target toolchain, for example MSVC `vcvarsall.bat x64_arm64` when
+cross-compiling. Use the matching Visual C++ redistributable directory
+for `--crt`, its license RTF, and the Medium model `MODEL_LICENSES.txt`.
+
+```powershell
+python -B installer/build_portable.py --build $installedDirectML --arch x64 `
+  --crt $crtX64 --crt-license $crtLicense --model-license $modelLicense `
+  --version $version --output $zipOutX64
+python -B installer/build_portable.py --build $installedArm64 --arch arm64 `
+  --crt $crtArm64 --crt-license $crtLicense --model-license $modelLicense `
+  --version $version --output $zipOutArm64
+```
+
+The packager checks PE architecture, ordinary and delayed imports, app-local
+runtime dependencies and model hashes. It writes a fixed-order, fixed-time
+`OkuRead-<version>-<arch>-portable.zip` using only the listed payload, then
+reads back each entry and verifies its name, size and SHA-256. Each output
+folder has its own `portable-manifest.json` and `SHA256SUMS`. The ZIP contains
+no installer, shortcuts, CUDA runtime or model downloader.
+
+Before deploying, compare `Get-FileHash -Algorithm SHA256 <zip>` to the
+trusted checksum. Extract the whole `OkuRead` folder to a new location.
+Quit any running copy via the notification area and open `oku_read.exe`.
+Keep the models, DLLs and licenses together. A compatible Vulkan driver
+provides the system loader on x64. The ARM64 package omits Vulkan and
+OpenMP. Settings remain in the Windows user profile and can be shared with
+an installed copy. Disable Start with Windows if enabled and quit before
+moving or deleting the folder. Extract updates into a clean folder.
+
+Run `python -B installer/test_directml_payload.py` and
+`pwsh -NoProfile -File installer/test_msi_payload.ps1` for window-free checks
+of layouts, imports, model hashes, ZIP readback and release manifest validation
+using generated inputs.
+
+## Setup and offline reads
+
+The per-user MSI offers an optional launch on successful full-UI Finish.
+A hybrid installation skips CUDA downloads when the NVIDIA driver is absent.
+When the driver is present, a supervised helper enumerates CUDA devices and
+checks each architecture against the shipping targets until it finds a match.
+This check needs no enabled display and does no capture or engine preparation.
+If CUDA is unsupported, setup uses the bundled offline models and preserves
+the previous CUDA generation and any explicit Extra models choice. Run Repair
+after adding compatible NVIDIA hardware or a supported driver.
+
+For CUDA, the deferred action downloads the six pinned Medium files and four
+optional Tiny/Small files over HTTPS, verifies sizes and full SHA-256 hashes,
+copies the verified dictionary and activates the generation. Fresh downloads
+require connectivity. CUDA-only setup retains the download path even without
+an NVIDIA GPU. The first requested CUDA read prepares missing plans offline,
+with an accessible progress card and Cancel. DirectML, Vulkan and CPU need no TensorRT plans.
+
+Opting in with `OKUREAD_PREPARE_GPU=1` also checks display routing and kernel
+support, builds local plans and validates them in a fresh process. The usual
+model admission and memory checks apply. On a hybrid build an explicit CUDA
+decline during this initial probe also skips downloads. Cancellation, failed
+verification and failed engine preparation still roll back. Setup never
+captures the screen. OkuRead downloads no models at runtime.
+
+`OKUREAD_EXTRA_MODELS=0` skips both optional CUDA downloads and saves Extra models Off
 while preserving other settings. Absent preserves the saved choice; new users and upgrades without a saved
 value default On. Saved Off skips both optional downloads. Explicit
 `OKUREAD_EXTRA_MODELS=1` saves On and attempts both pairs. Each pair needs full size/SHA-256
@@ -89,8 +210,9 @@ only after validation and a ready marker. Failed installs restore the previous
 generation. Cleanup never follows reparse points or deletes unrecognized
 files. Major-upgrade removal must not delete the replacement's models.
 
-The runtime uses `%LOCALAPPDATA%\OkuRead\assets\active.txt`, not developer
-drive letters. The UI stores the refresh interval, appearance, GPU and RAM
+The CUDA worker finds its active generation through
+`%LOCALAPPDATA%\OkuRead\assets\active.txt`. The other workers load models from
+the installation folder. The UI stores the refresh interval, appearance, GPU and RAM
 retention, Extra models, Cover original letters, Auto-hide and customized
 global shortcuts in `settings.txt`. The app saves no screenshots or recognized
 text. Report an issue can open a GitHub draft in the default browser after
@@ -117,7 +239,7 @@ removed, including generated Medium OCR and positioned reading. A separate real
 worker test proves GPU release, retained verified assets in RAM, and worker
 unload without inference or capture. These checks do not establish real speech,
 physical input, every display topology, or qualification on other GPU variants.
-Owner keyboard/speech acceptance remains outstanding.
+Keyboard and speech acceptance remains outstanding.
 
 The MSI is unsigned until a real owner signing certificate is supplied through
 the build/signing environment; no generated or fake publisher identity is used.

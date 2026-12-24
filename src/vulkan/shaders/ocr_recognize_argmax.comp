@@ -1,10 +1,10 @@
 #version 450
 // Vulkan compute counterpart of argmaxBatch() in cuda/ocr_recognize.cu.
-// One 256-thread workgroup per (timestep, sample). Uses pure shared-memory
+// One 128-thread workgroup per (timestep, sample). Uses pure shared-memory
 // tree reduction so results are identical across every subgroup size
 // (NVIDIA 32, AMD RDNA 2 32/64, Intel 8/16/32, Lavapipe 8).
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) readonly buffer ProbBuffer {
     float probs[];
@@ -18,24 +18,31 @@ layout(set = 0, binding = 2, std430) writeonly buffer ScoreBuffer {
     float scores[];
 };
 
+// Posterior of the final (space) class, read back for space recovery so the
+// full probability tensor stays on the GPU.
+layout(set = 0, binding = 3, std430) writeonly buffer SpaceBuffer {
+    float space_scores[];
+};
+
 layout(push_constant) uniform Params {
     int steps;
     int classes;
+    int sample_stride; // floats between consecutive samples
 } p;
 
-shared uint s_bits[256];
-shared uint s_idx[256];
+shared uint s_bits[128];
+shared uint s_idx[128];
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
     uint step = gl_WorkGroupID.x;
     uint sample_idx = gl_WorkGroupID.y;
     uint t = sample_idx * uint(p.steps) + step;
-    uint base = t * uint(p.classes);
+    uint base = sample_idx * uint(p.sample_stride) + step * uint(p.classes);
 
     uint best_bits = 0u;
     uint best_idx = 0xffffffffu;
-    for (uint c = lid; c < uint(p.classes); c += 256u) {
+    for (uint c = lid; c < uint(p.classes); c += gl_WorkGroupSize.x) {
         float value = probs[base + c];
         uint key = (value == 0.0) ? 0u : floatBitsToUint(value);
         if (key > best_bits || (key == best_bits && c < best_idx)) {
@@ -48,7 +55,7 @@ void main() {
     s_idx[lid] = best_idx;
     barrier();
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = gl_WorkGroupSize.x / 2u; stride > 0u; stride >>= 1u) {
         if (lid < stride) {
             uint ob = s_bits[lid + stride];
             uint oi = s_idx[lid + stride];
@@ -64,6 +71,7 @@ void main() {
         uint winner = (s_idx[0] == 0xffffffffu) ? 0u : s_idx[0];
         uint max_ok = floatBitsToUint(1.0001);
         ids[t] = int(winner);
+        space_scores[t] = probs[base + uint(p.classes) - 1u];
         if (s_bits[0] > max_ok) {
             scores[t] = uintBitsToFloat(0x7fc00000u); // quiet NaN
         } else {

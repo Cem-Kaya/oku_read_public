@@ -1,5 +1,6 @@
 # Release-gate install/uninstall test on disposable GitHub runners, never the
-# owner's installation. No app launch, screen capture, input or GPU operation.
+# owner's installation. Setup may enumerate CUDA devices, but does no capture,
+# input, engine preparation, inference or application launch.
 param(
     [Parameter(Mandatory)][string]$Msi,
     [Parameter(Mandatory)][string]$PackageManifest,
@@ -20,6 +21,8 @@ $shell=New-Object -ComObject WScript.Shell
 $expectedIcon=(Get-FileHash -LiteralPath (Join-Path $PSScriptRoot '..\src\native\resources\okuread.ico') -Algorithm SHA256).Hash
 New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $package=Get-Content -LiteralPath $PackageManifest -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'directml_payload.ps1')
+Assert-DirectMLPayload $package
 $source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setup_manifest.hpp') -Raw
 $modelEntries=[regex]::Matches($source,'Asset(?: dictionary)?\{L"([^"]+)",L"[^"]*","([0-9a-f]{64})",(\d+)\}')
 if($modelEntries.Count -ne 11){throw 'Unexpected pinned model manifest.'}
@@ -40,7 +43,8 @@ try {
   $rows+=,$row
   $installArguments=@('/i',$Msi,$switch)
   if($mode -ne 'quiet'){$installArguments+=('OKUREAD_EXTRA_MODELS='+$(if($mode -eq 'skip'){'0'}else{'1'}))}
-  $row.install_exit=Run-Msi $installArguments (Join-Path $ReportDirectory ($mode+'-install.log'))
+  $installLog=Join-Path $ReportDirectory ($mode+'-install.log')
+  $row.install_exit=Run-Msi $installArguments $installLog
   if($row.install_exit -ne 0){throw 'Unattended installation failed.'}
   foreach($entry in $package.payload){if((Get-FileHash -LiteralPath (Join-Path $application $entry.path) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256){throw 'Installed payload differs.'}}
   $row.payload_files=@($package.payload).Count
@@ -54,23 +58,33 @@ try {
   }
   $row.start_menu_shortcut_verified=$true
   $row.desktop_shortcut_verified=$true
-  $id=(Get-Content -LiteralPath (Join-Path $assets 'active.txt') -Raw).Trim()
-  if($id -notmatch '^[0-9a-f]{32}$'){throw 'Invalid active model generation.'}
-  $data=Join-Path (Join-Path $assets 'generations') $id
-  foreach($entry in $modelEntries){
-   if($mode -eq 'skip' -and $entry.Groups[1].Value -match '/(tiny|small)/'){if(Test-Path -LiteralPath (Join-Path $data $entry.Groups[1].Value)){throw 'Skipped optional asset was installed.'};continue}
-   $file=Get-Item -LiteralPath (Join-Path $data $entry.Groups[1].Value);if($file.Length -ne [long]$entry.Groups[3].Value -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Groups[2].Value){throw 'Installed model asset differs.'}}
-  $row.model_assets=if($mode -eq 'skip'){7}else{11}
-  $expectedOptional=if($mode -eq 'skip'){"tiny=0`nsmall=0`n"}else{"tiny=1`nsmall=1`n"}
-  if((Get-Content -LiteralPath (Join-Path $data 'optional-models.txt') -Raw) -cne $expectedOptional){throw 'Optional availability differs.'}
+  $driver=Test-Path -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'nvcuda.dll')
+  $declined=Select-String -LiteralPath $installLog -SimpleMatch 'OkuRead setup: CUDA preflight declined before download.' -Quiet
+  if($declined -and (!$package.directml -or !$driver)){throw 'Unexpected CUDA preflight decline.'}
+  $row.cuda_preflight_declined=[bool]$declined
+  if($package.directml -and (!$driver -or $declined)){
+    if(Test-Path -LiteralPath (Join-Path $assets 'active.txt')){throw 'Unexpected CUDA asset generation.'}
+    $row.model_assets=0
+  } else {
+    $id=(Get-Content -LiteralPath (Join-Path $assets 'active.txt') -Raw).Trim()
+    if($id -notmatch '^[0-9a-f]{32}$'){throw 'Invalid active model generation.'}
+    $data=Join-Path (Join-Path $assets 'generations') $id
+    foreach($entry in $modelEntries){
+     if($mode -eq 'skip' -and $entry.Groups[1].Value -match '/(tiny|small)/'){if(Test-Path -LiteralPath (Join-Path $data $entry.Groups[1].Value)){throw 'Skipped optional asset was installed.'};continue}
+     $file=Get-Item -LiteralPath (Join-Path $data $entry.Groups[1].Value);if($file.Length -ne [long]$entry.Groups[3].Value -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Groups[2].Value){throw 'Installed model asset differs.'}}
+    $row.model_assets=if($mode -eq 'skip'){7}else{11}
+    $expectedOptional=if($mode -eq 'skip'){"tiny=0`nsmall=0`n"}else{"tiny=1`nsmall=1`n"}
+    if((Get-Content -LiteralPath (Join-Path $data 'optional-models.txt') -Raw) -cne $expectedOptional){throw 'Optional availability differs.'}
+    if(@(Get-ChildItem -LiteralPath (Join-Path $data 'engines') -Filter '*.plan' -ErrorAction SilentlyContinue).Count){throw 'Default installation prepared GPU engines.'}
+  }
   if($mode -eq 'skip' -and (Get-Content -LiteralPath (Join-Path (Split-Path $assets) 'settings.txt') -Raw) -notmatch 'extra_models=0'){throw 'Skip preference missing.'}
-  if(@(Get-ChildItem -LiteralPath (Join-Path $data 'engines') -Filter '*.plan' -ErrorAction SilentlyContinue).Count){throw 'Default installation prepared GPU engines.'}
-  if(@(Get-Process -Name 'oku_read','oku_read_worker','oku_read_setup_gpu' -ErrorAction SilentlyContinue).Count){throw 'Installer launched runtime or GPU preparation.'}
+  if(@(Get-Process -Name 'oku_read','oku_read_worker','oku_read_directml_worker','oku_read_cpu_worker','oku_read_vulkan_worker','oku_read_setup_gpu' -ErrorAction SilentlyContinue).Count){throw 'Installer left a runtime or setup helper running.'}
   $startupKey=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
   try {if($startupKey -and $null -ne $startupKey.GetValue('OkuRead',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)){throw 'Installer enabled startup.'}}
   finally {if($startupKey){$startupKey.Dispose()}}
   $row.uninstall_exit=Run-Msi @('/x',$Msi,$switch) (Join-Path $ReportDirectory ($mode+'-uninstall.log'))
   if($row.uninstall_exit -ne 0 -or (Test-Path -LiteralPath (Join-Path $application 'oku_read.exe')) -or (Test-Path -LiteralPath (Join-Path $assets 'active.txt'))){throw 'Unattended uninstall failed.'}
+  foreach($entry in $package.payload){if(Test-Path -LiteralPath (Join-Path $application $entry.path)){throw "Uninstall left a payload file behind: $($entry.path)"}}
   foreach($shortcutPath in $shortcuts){if(Test-Path -LiteralPath $shortcutPath){throw 'Uninstall left an OkuRead shortcut behind.'}}
   $row.shortcuts_removed=$true
   $row.passed=$true

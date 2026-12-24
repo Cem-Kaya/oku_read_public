@@ -1,0 +1,50 @@
+{
+  "DirectML.dll": [
+    18527776,
+    "9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1"
+  ],
+  "licenses/DirectML-LICENSE.txt": [
+    10439,
+    "a05138e3a085ff60a44881eedfa58dccb03ecc1d7b1f6ae888418e8c2fec4b8d"
+  ],
+  "licenses/DirectML-ThirdPartyNotices.txt": [
+    4577,
+    "2c95795c13ff48a58b6ed916f37901c23d964b5d9d601af422f17ad2172e7950"
+  ],
+  "licenses/onnxruntime-LICENSE.txt": [
+    1094,
+    "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674"
+  ],
+  "licenses/onnxruntime-ThirdPartyNotices.txt": [
+    331175,
+    "fb0af774b4d7cffc5b9d046f2aaeade2f37df2f80abf8033c95dfffcc77a8866"
+  ],
+  "models/det/medium/inference.onnx": [
+    62032837,
+    "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1"
+  ],
+  "models/directml/det.onnx": [
+    31059833,
+    "852baa565385223f761907cd59494b6d5c428d85e017533b47f14cba01e96beb"
+  ],
+  "models/directml/rec.onnx": [
+    38324823,
+    "66aa6f02dadd99f703823e4ffc5550c61279e3de7a1bfa0e2f930993a30a7d0d"
+  ],
+  "models/rec/medium/dictionary.bin": [
+    131092,
+    "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
+  ],
+  "models/rec/medium/inference.onnx": [
+    76554979,
+    "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba"
+  ],
+  "onnxruntime.dll": [
+    17328152,
+    "e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40"
+  ],
+  "onnxruntime_providers_shared.dll": [
+    22040,
+    "265c8daf29637cb259cac8be9f08f2cd45f3883f0f0e4949cbfddd5b4cbec3b6"
+  ]
+}

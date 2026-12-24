@@ -1,5 +1,6 @@
 # Read-only MSI database validation. Never installs or executes a custom action.
-param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$Report,[Parameter(Mandatory)][string]$Version)
+param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$Report,[Parameter(Mandatory)][string]$Version,
+      [Nullable[bool]]$ExpectedDirectML)
 $ErrorActionPreference='Stop'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 $database=$installer.OpenDatabase([IO.Path]::GetFullPath($Msi),0)
@@ -34,7 +35,7 @@ Check ($sequence.RemoveModels[1].Contains('REMOVE ~= "ALL"')) 'Model removal is 
 $admin=@(Read-Rows 'SELECT `Action` FROM `AdminExecuteSequence`' 1)
 Check (-not @($admin | Where-Object {$_[0] -in 'InstallModels','RemoveModels','ScheduleModels'}).Count) 'Administrative extraction runs model actions'
 $files=@(Read-Rows 'SELECT `FileName`,`FileSize` FROM `File`' 2)
-Check (-not @($files | Where-Object {$_[0] -match '\.(onnx|plan|png|bmp|jpg)$'}).Count) 'MSI bundles weights, plans or images'
+Check (-not @($files | Where-Object {$_[0] -match '\.(plan|png|bmp|jpg)$'}).Count) 'MSI bundles plans or images'
 Check (@($files | Where-Object {$_[0] -match 'oku_read_setup_gpu\.exe$'}).Count -eq 1) 'GPU preparation helper missing'
 # Inspect the final database independently of staging. A builder must be
 # installed under runtime by the default feature even on a different GPU.
@@ -55,11 +56,38 @@ foreach($target in 'ptx','sm75','sm86','sm89','sm120'){
     $builder="nvinfer_builder_resource_${target}_11.dll"
     Check (@($runtimeFiles | Where-Object { $_ -eq $builder }).Count -eq 1) ("Missing or duplicate TensorRT builder in runtime: "+$builder)
 }
-Check (@($files | Where-Object {$_[0] -match 'dictionary\.bin$'}).Count -eq 1) 'Pinned dictionary missing'
+# Verify target directories, sizes and unconditional default-feature membership.
+$hybrid = @($files | Where-Object {$_[0] -match '(^|\|)oku_read_directml_worker\.exe$'}).Count -gt 0
+if ($null -ne $ExpectedDirectML) { Check ($hybrid -eq $ExpectedDirectML) 'DirectML worker differs from the qualified package' }
+. (Join-Path $PSScriptRoot 'directml_payload.ps1')
+$assets = Get-MsiAssets $hybrid
+Add-NvrtcAssets $assets @($runtimeFiles | ForEach-Object { 'runtime/' + $_ })
+$directories=@{}
+foreach ($row in (Read-Rows 'SELECT `Directory`,`Directory_Parent`,`DefaultDir` FROM `Directory`' 3)) { $directories[$row[0]]=$row }
+$componentFolders=@{}
+foreach ($row in (Read-Rows 'SELECT `Component`,`Directory_`,`Condition`,`Attributes` FROM `Component`' 4)) {
+    if ($row[0] -in $payloadComponents -and !$row[2] -and ([int]$row[3] -band 256)) { $componentFolders[$row[0]]=$row[1] }
+}
+foreach ($row in (Read-Rows 'SELECT `FileName`,`FileSize`,`Component_` FROM `File`' 3)) {
+    $path = ($row[0] -split '\|')[-1]
+    $folder=$componentFolders[$row[2]]
+    for ($depth=0; $folder -ne 'INSTALLFOLDER'; $depth++) {
+        Check ($depth -lt 8 -and $folder -and $directories.ContainsKey($folder)) ('Wrong asset directory or feature for '+$path)
+        $dir=$directories[$folder]
+        $path=(($dir[2] -split '\|')[-1])+'/'+$path
+        $folder=$dir[1]
+    }
+    Check ($assets.ContainsKey($path) -and [long]$row[1] -gt 0) ('Unexpected or duplicate asset '+$path)
+    if ($assets[$path].bytes) { Check ([long]$row[1] -eq $assets[$path].bytes) ('Wrong size for '+$path) }
+    $assets.Remove($path)
+}
+Check ($assets.Count -eq 0) ('Missing assets '+($assets.Keys -join ', '))
 # Windows Installer keeps an installed file whose version is equal or newer, so
 # a stale numeric VERSIONINFO silently leaves old binaries after an upgrade.
 $fileVersions=@(Read-Rows 'SELECT `FileName`,`Version` FROM `File`' 2)
-foreach($name in 'oku_read.exe','oku_read_worker.exe','oku_read_document.exe','oku_read_snapshot_decoder.exe','oku_read_setup_gpu.exe'){
+$programs=@('oku_read.exe','oku_read_worker.exe','oku_read_document.exe','oku_read_snapshot_decoder.exe','oku_read_setup_gpu.exe')
+if ($hybrid) { $programs+='oku_read_directml_worker.exe','oku_read_cpu_worker.exe','oku_read_vulkan_worker.exe' }
+foreach($name in $programs){
     $match=@($fileVersions | Where-Object {$_[0] -match ('(^|\|)'+[regex]::Escape($name)+'$')})
     Check ($match.Count -eq 1 -and $match[0][1] -eq ($Version+'.0')) ('Binary version differs from the release, so upgrades would keep the old file: '+$name)
 }
@@ -101,7 +129,11 @@ Check ($startup.Count -eq 0) 'Installer enables Windows startup without the user
 Check ([int]$sequence.RemoveExistingProducts[2] -gt [int]$sequence.InstallExecute[2] -and [int]$sequence.RemoveExistingProducts[2] -lt [int]$sequence.InstallFinalize[2]) 'Upgrade removal must remain inside the completed replacement transaction'
 $components=@(Read-Rows 'SELECT `Attributes`,`KeyPath` FROM `Component`' 2)
 foreach($row in $components){Check (([int]$row[0] -band 4) -ne 0) 'Per-user component needs an HKCU key path'}
-$result=[ordered]@{event='msi_structure';passed=$true;checks=$script:checks;msi=[IO.Path]::GetFullPath($Msi);sha256=(Get-FileHash -LiteralPath $Msi).Hash.ToLowerInvariant();file_count=$files.Count;start_menu_shortcut=$true;desktop_shortcut=$true;model_actions_executed=$false;msi_installed=$false;windows_created=$false}
+# Buffer the large embedded cabinets even on high-latency work drives.
+$stream=[IO.BufferedStream]::new([IO.File]::OpenRead([IO.Path]::GetFullPath($Msi)),4MB)
+try { $digest=(Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant() }
+finally { $stream.Dispose() }
+$result=[ordered]@{event='msi_structure';passed=$true;checks=$script:checks;msi=[IO.Path]::GetFullPath($Msi);sha256=$digest;file_count=$files.Count;start_menu_shortcut=$true;desktop_shortcut=$true;model_actions_executed=$false;msi_installed=$false;windows_created=$false}
 
 Check ([int]$sequence.CostFinalize[2] -lt [int]$sequence.CloseOkuRead[2] -and [int]$sequence.CloseOkuRead[2] -lt [int]$sequence.InstallValidate[2]) 'Close must precede validation and payload mutation after folder costing'
 Check ($sequence.CloseOkuRead[1] -eq 'NOT UPGRADINGPRODUCTCODE') 'Close runs once in the new transaction, including maintenance'
@@ -132,6 +164,9 @@ $otherCheckboxes=@(Read-Rows 'SELECT `Dialog_` FROM `Control` WHERE `Control` = 
 Check ($otherCheckboxes.Count -eq 1 -and $otherCheckboxes[0][0] -eq 'ExitDialog') 'Failure/cancellation pages cannot offer launch'
 Check ($uiOrder.SetWIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT -gt $uiOrder.ExecuteAction) 'Hide launch on uninstall after maintenance selection and execution'
 $result.checks=$script:checks
+$result.directml=$hybrid
+$result.cpu=$hybrid
+$result.vulkan=$hybrid
 $result | ConvertTo-Json | Set-Content -LiteralPath $Report -Encoding utf8
 
 $result | ConvertTo-Json -Compress

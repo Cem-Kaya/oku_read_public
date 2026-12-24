@@ -162,7 +162,7 @@ def main() -> int:
     parser.add_argument("--fixtures-dir", type=pathlib.Path,
                         help="Load pre-exported BGRA8 fixtures + index.json from DIR (no Pillow required)")
     parser.add_argument("--scale", type=int, choices=(1, 2), default=2)
-    parser.add_argument("--backend", choices=("vulkan-gpu", "vulkan-cpu", "cpu"), default="vulkan-gpu")
+    parser.add_argument("--backend", choices=("vulkan-gpu", "vulkan-cpu", "cpu", "directml"), default="vulkan-gpu")
     parser.add_argument("--fp32", action="store_true")
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--require-multitile", action="store_true",
@@ -186,7 +186,9 @@ def main() -> int:
         print(f"Exported {len(index)} fixtures to {args.export_fixtures}")
         return 0
 
-    if not args.cli or not args.manifest or not args.dict:
+    if args.backend == "directml" and (args.fp32 or args.worker or args.manifest or args.dict):
+        raise SystemExit("DirectML uses its bundled models and CLI only.")
+    if not args.cli or (args.backend != "directml" and (not args.manifest or not args.dict)):
         raise SystemExit("--cli, --manifest, and --dict are required unless --export-fixtures is set.")
 
     with tempfile.TemporaryDirectory(prefix="okuread_vk_bench_") as tmp:
@@ -240,11 +242,13 @@ def main() -> int:
             "--backend", args.backend,
             "--emit-decoded",
         ]
+        if args.backend == "directml":
+            cmd = [str(args.cli), "--batch", str(batch_path), "--scale", str(args.scale), "--emit-decoded"]
         if args.manifest_sha256:
             cmd.extend(["--manifest-sha256", args.manifest_sha256])
         if args.fp32:
             cmd.append("--fp32")
-        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, check=False, timeout=600)
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", check=False, timeout=600)
         if proc.returncode != 0:
             sys.stderr.write(proc.stderr)
             return proc.returncode
@@ -308,6 +312,8 @@ def main() -> int:
                 "tiles": item["tiles"],
                 "det_calls": item["det_calls"],
                 "rec_calls": item["rec_calls"],
+                "det_batches": item.get("det_batches"),
+                "rec_batches": item.get("rec_batches"),
                 "words": item["words"],
                 "verified_words": item["verified_words"],
                 "uncertain_words": item["uncertain_words"],

@@ -560,7 +560,7 @@ int wmain(int argc,wchar_t** argv){
                 {1117,1118,L"Include OkuRead text in screenshots",
                  L"Lets screenshots, recordings and screen sharing show the text OkuRead draws. Turns off when OkuRead quits. OkuRead saves no picture.",
                  L"Off. Screenshots and screen sharing leave out OkuRead's text and controls.",
-                 L"On until OkuRead quits. Screenshots and screen sharing show OkuRead's text and controls.",true}};
+                 L"On until OkuRead quits. Screenshots and screen sharing show OkuRead's text and controls.",false}};
             const Option* wanted{};for(const auto& option:options)if(option.id==settings_option)wanted=&option;
             require(wanted!=nullptr,"Unknown Settings option.");
             if(forced_contrast && wanted->id==contrast_cover.id)wanted=&contrast_cover;
@@ -697,24 +697,25 @@ int wmain(int argc,wchar_t** argv){
             const auto advanced_hint=GetDlgItem(popup,1112);
             require(read && advanced && GetDlgItem(popup,1011),"Advanced actions are missing from Settings.");
             if(!IsWindowVisible(read)){
+                require(IsWindowVisible(GetDlgItem(popup,1117)) && IsWindowVisible(GetDlgItem(popup,1118)),"Screenshots option must be visible in top-level Settings.");
+                require(!IsWindowVisible(GetDlgItem(popup,1152)) && !IsWindowVisible(GetDlgItem(popup,1157)),"OCR engine option must be hidden while Advanced is collapsed.");
                 require(advanced_hint && IsWindowVisible(advanced_hint),"Collapsed Advanced hint is missing.");
                 const auto hint=element(client.get(),advanced_hint);
-                require(name(hint.get())==L"Read document ("+document_chord+L"), model memory, screenshots","Advanced hint differs.");
+                require(name(hint.get())==L"Read document ("+document_chord+L"), OCR engine, model memory","Advanced hint differs.");
                 const auto advanced_value=element(client.get(),advanced);
                 Text advanced_help;winrt::check_hresult(advanced_value->get_CurrentHelpText(&advanced_help.value));
                 require(name(advanced_value.get())==L"Advanced" && advanced_help.str().find(document_chord)!=std::wstring::npos,
                     "Advanced button name or keyboard help differs.");
                 HWND previous{};
-                for(const auto id:{1101,1102,1115,1150,1110,1108,1113,1109,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Collapsed Settings tab order differs.");previous=next;}
+                for(const auto id:{1101,1102,1115,1150,1117,1110,1108,1113,1109,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Collapsed Settings tab order differs.");previous=next;}
                 com_ptr<IUIAutomationInvokePattern> action;
                 winrt::check_hresult(element(client.get(),advanced)->GetCurrentPatternAs(UIA_InvokePatternId,__uuidof(IUIAutomationInvokePattern),action.put_void()));
                 winrt::check_hresult(action->Invoke());
             }
-            // Round 10: Advanced hides its hint, lays out and then shows its contents, the
-            // screenshot option's line (1118) last, in another process. Wait for all of it.
-            const auto advanced_shown=[&]{return IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1118)) && !IsWindowVisible(advanced_hint);};
+            // Advanced hides its hint, lays out and then shows its contents in another process. Wait for all of it.
+            const auto advanced_shown=[&]{return IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1157)) && IsWindowVisible(GetDlgItem(popup,1107)) && !IsWindowVisible(advanced_hint);};
             for(unsigned attempt=0;attempt<400 && !advanced_shown();++attempt)Sleep(5);
-            require(IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)),"Advanced did not reveal Read and model state.");
+            require(IsWindowVisible(read) && IsWindowVisible(GetDlgItem(popup,1011)) && IsWindowVisible(GetDlgItem(popup,1152)) && IsWindowVisible(GetDlgItem(popup,1157)),"Advanced did not reveal Read, model state and OCR engine.");
             require(!IsWindowVisible(advanced_hint),"Collapsed hint is still visible after expanding.");
             const auto read_value=element(client.get(),read);Text accelerator,help;
             winrt::check_hresult(read_value->get_CurrentAcceleratorKey(&accelerator.value));
@@ -726,7 +727,7 @@ int wmain(int argc,wchar_t** argv){
             const std::array<std::pair<int,const wchar_t*>,4> combos{{{1101,L"Auto refresh interval"},{1102,L"Appearance"},{1103,L"Keep in GPU"},{1104,L"Keep in system RAM"}}};
             HWND previous{};
             check_exit_order();
-            for(const auto id:{1101,1102,1115,1150,1110,1108,1113,1109,1006,1103,1104,1107,1117,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Settings tab order differs.");previous=next;}
+            for(const auto id:{1101,1102,1115,1150,1117,1110,1108,1113,1109,1006,1152,1103,1104,1107,1105,1008}){const auto next=GetNextDlgTabItem(popup,previous,FALSE);require(next==GetDlgItem(popup,id),"Settings tab order differs.");previous=next;}
             require(GetNextDlgTabItem(popup,previous,FALSE)==GetDlgItem(popup,1101),"Settings tab order does not wrap.");
             for(const auto& [id,label]:combos){
                 const auto value=element(client.get(),GetDlgItem(popup,id));CONTROLTYPEID type{};BOOL focusable{};value->get_CurrentControlType(&type);value->get_CurrentIsKeyboardFocusable(&focusable);
@@ -761,7 +762,27 @@ int wmain(int argc,wchar_t** argv){
             const bool polite=live.vt==VT_I4 && live.lVal==1;
             VariantClear(&live);
             require(polite,"Startup feedback is missing its polite live setting.");
-            rects_sound(popup,{1101,1102,1115,1116,1150,1151,1110,1108,1111,1103,1104,1117,1118,1106,1008,1105},true);
+            const auto engine_hwnd=GetDlgItem(popup,1152),engine_hint_hwnd=GetDlgItem(popup,1157);
+            const auto engine=element(client.get(),engine_hwnd);
+            for (int i=0;i<5;++i) {
+                const auto radio=GetDlgItem(popup,1152+i);
+                auto option=element(client.get(),radio);
+                CONTROLTYPEID type{};BOOL enabled{};
+                winrt::check_hresult(option->get_CurrentControlType(&type));
+                winrt::check_hresult(option->get_CurrentIsEnabled(&enabled));
+                require(type==UIA_RadioButtonControlTypeId && !name(option.get()).empty() &&
+                        !!enabled==!!IsWindowEnabled(radio),"OCR radio button accessibility differs.");
+            }
+            Text engine_help;winrt::check_hresult(engine->get_CurrentHelpText(&engine_help.value));
+            require(engine_help.str().find(L"RAM")!=std::wstring::npos && engine_help.str().find(L"disk")!=std::wstring::npos &&
+                    engine_help.str().find(L"next read")!=std::wstring::npos && msaa_description(engine_hwnd)==engine_help.str(),
+                    "OCR engine option help differs.");
+            const auto engine_hint=element(client.get(),engine_hint_hwnd);
+            VARIANT engine_live{};winrt::check_hresult(engine_hint->GetCurrentPropertyValue(UIA_LiveSettingPropertyId,&engine_live));
+            const bool engine_polite=engine_live.vt==VT_I4 && engine_live.lVal==1;
+            VariantClear(&engine_live);
+            require(engine_polite && !name(engine_hint.get()).empty(),"OCR engine status is missing its polite live setting.");
+            rects_sound(popup,{1101,1102,1115,1116,1150,1151,1117,1118,1110,1108,1111,1152,1153,1154,1155,1156,1157,1103,1104,1106,1008,1105},true);
             RECT frame{};GetWindowRect(popup,&frame);for(const auto id:{1101,1104,1008,1105}){RECT box{};GetWindowRect(GetDlgItem(popup,id),&box);if(!(GetWindowLongPtrW(popup,GWL_STYLE)&WS_VSCROLL))require(box.top>=frame.top && box.left>=frame.left && box.right<=frame.right,"Settings control is clipped.");}
             std::puts("{\"event\":\"native_settings_uia\",\"passed\":true}");return 0;
         }

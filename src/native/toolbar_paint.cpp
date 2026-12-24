@@ -322,6 +322,11 @@ void paint_face(HWND control, HDC dc, const RECT &area, ControlKind kind, const 
         if (!p.high_contrast && (compact || kind == ControlKind::quiet))
             border = p.border;
     }
+    if (kind == ControlKind::radio && !enabled)
+    {
+        fill = p.window;
+        border = p.high_contrast ? p.disabled : p.window;
+    }
     if (kind == ControlKind::primary_tile && enabled)
         text = p.high_contrast ? p.control_text : p.accent;
     FillRect(dc, &area, style.window);
@@ -386,6 +391,25 @@ void paint_face(HWND control, HDC dc, const RECT &area, ControlKind kind, const 
                          on ? track.right - inset : track.left + inset + knob, track.bottom - inset};
         const auto color = on ? p.on_accent : p.muted;
         round_box(dc, thumb, color, color, 1, knob);
+    }
+    else if (kind == ControlKind::radio)
+    {
+        const auto size = static_cast<int>(text_extent(dc, L"M").cy);
+        const auto left = area.left + style.scale(12);
+        const auto top = (area.top + area.bottom - size) / 2;
+        const auto mark = enabled ? (on ? p.focus : p.control_text) : p.disabled;
+        round_box(dc, {left, top, left + size, top + size}, fill, mark, std::max(1, style.scale(2)), size);
+        if (on)
+        {
+            const auto inset = size / 4;
+            round_box(dc, {left + inset, top + inset, left + size - inset, top + size - inset},
+                      mark, mark, 1, size);
+        }
+        RECT label{left + size + style.scale(8), area.top, area.right - style.scale(12), area.bottom};
+        const auto value = control_text(control);
+        const auto height = text_extent(dc, value, std::max<LONG>(1, label.right - label.left)).cy;
+        label.top += std::max<LONG>(0, (label.bottom - label.top - height) / 2);
+        DrawTextW(dc, value.c_str(), -1, &label, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
     }
     else if (kind == ControlKind::combo)
     {

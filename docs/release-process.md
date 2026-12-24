@@ -8,15 +8,14 @@ covers core contracts, workflow policy, asset verification, native snapshot
 decoding, drawing/reading layout, capture exposure, control placement and
 independence guards. Reports are retained on failure.
 
-The same workflow builds Linux in an `archlinux:latest` container with
-`linux-cpu` (GCC), `linux-clang-cpu`, and `linux-vulkan` (GCC, SPIR-V shaders and
-`ncnn` verified on `vulkan-swrast` / Lavapipe). It runs
+The same workflow builds Linux (decision 0028) in an `archlinux:latest`
+container with `linux-cpu` (GCC), `linux-clang-cpu`, and `linux-vulkan` (GCC,
+SPIR-V shaders and `ncnn` verified on `vulkan-swrast` / Lavapipe). It runs
 `tools/linux/setup_arch.sh` and then `tools/linux/build.sh` as an ordinary
 user, so only the audited window-free tests in `tools/linux/test_catalog.py`
 run. Arch is rolling, so the image is a tag and not a pinned digest, and a
 new compiler can fail this job without a source change. A release passes a
 tag `ref` and skips the Linux job; the Windows installer never waits for it.
-There is no Linux release yet.
 
 The source stays in the checkout; ephemeral build and test storage stays under
 `$RUNNER_TEMP/okuread-work` via `OKUREAD_WORK_DIR` (locally `<repo>/.work/`).
@@ -25,21 +24,27 @@ repository permission.
 
 `Publish qualified installer` accepts an existing version tag and draft release.
 It runs Release CPU validation at that tag in parallel with verifying the
-draft's MSI, SHA256SUMS, package-manifest.json and release-manifest.json, then
+draft's hybrid MSI, x64 and ARM64 ZIPs, checksums and manifests, then
 runs parallel unattended MSI (`quiet` and `skip`, `/qn`) and running-upgrade
 (`fresh-launch`, `quiet-upgrade`, `cancel-upgrade`) shards. Publication requires
 complete passing local application qualification with zero skipped tests, clean
 private-desktop teardown, installed-layout checks, exact source-file identity
 (canonical line endings), matching package hashes, the expected MSI transaction
-structure, and unchanged draft asset identity right before publication. Only the
-publication job receives write permission. Release candidates remain marked as
+structure, and unchanged draft asset identity right before publication. The verification job needs write access to read draft assets. Only the
+publication job changes the release. Release candidates remain marked as
 prereleases unless explicitly chosen otherwise at dispatch.
 
 The release manifest describes actual local GPU evidence. GitHub-hosted CPU
 checks do not establish GPU OCR, capture, physical input, visible rendering or
-screen-reader speech. Models and TensorRT engines are never committed or bundled
-in the MSI; setup downloads pinned Medium models and optional Tiny/Small models without requiring a GPU.
-The first requested read prepares missing device engines locally and offline.
+screen-reader speech. Never commit model weights or device engines. The hybrid
+MSI ships all four x64 workers. CPU and DirectML share the pinned ONNX
+Runtime. CPU uses FP32 graphs and DirectML uses mixed precision. Vulkan uses static ncnn with pinned Medium
+models, app-local OpenMP and the system Vulkan loader. All three share
+the same dictionary. Setup can skip CUDA
+downloads when the CUDA probe declines. The CUDA-only package downloads the
+pinned Medium and optional Tiny/Small models even without an attached GPU.
+No MSI contains TensorRT plans. The first requested CUDA read prepares missing
+engines locally and offline. See [decision 0031](decisions/0031-portable-gpu-worker.md).
 An update keeps the engines already prepared. Raise a version in
 `include/okuread/ocr/plan_version.hpp` only if this release must prepare them
 again ([decision 0030](decisions/0030-prepared-model-versions.md)).
@@ -57,7 +62,7 @@ to fetch the optional models.
 To prepare a release, finish local application and installed-layout qualification,
 build the installed-layout MSI, and bind its hashes and qualified source files
 in the release manifest. Commit that exact source, push its version tag, and
-upload the four assets to a draft release. Dispatch `Publish qualified installer`
+upload the eight assets to a draft release. Dispatch `Publish qualified installer`
 with the tag. The release workflow also performs real unattended (`/qn`) quiet
 and skip-extra-models installation/uninstallation across parallel shards on
 disposable Windows runners, verifies all payload/model hashes and retains the
@@ -74,6 +79,32 @@ by the main window, reading document, notification area and MSI shortcut/Apps
 entry. Resource checks compare every embedded frame to the ICO without running
 the inspected executables. Qualification binds PNG/ICO source assets as binary
 bytes; line-ending normalization applies only to text sources.
+
+## Portable Windows releases
+
+Use separate installed-layout builds and output directories following the
+[Windows packaging commands](../installer/README.md#portable-zip).
+The x64 ZIP includes CPU, DirectML and Vulkan. The native ARM64 ZIP
+includes CPU and DirectML. Both include app-local Visual C++ runtimes,
+offline models and notices. Neither contains CUDA, setup actions or shortcuts.
+
+Keep the original build outputs. In a separate draft directory, copy each ZIP
+with its corresponding manifest renamed to `portable-x64-manifest.json` or
+`portable-arm64-manifest.json`. Append the two ZIP digests and two renamed
+manifest digests to the MSI release `SHA256SUMS` using two spaces between
+each lowercase hash and filename. The combined list has seven entries.
+The release gate independently reopens the archives, checks the payloads
+and verifies their machine types and imports before publication. The
+running-upgrade test uses the previous 0.2.35 installer.
+The packager checks architecture and imports and verifies each archived
+entry against the staged file hashes. Compare the ZIP digest against a
+trusted release record before extraction. Check a clean extraction with
+developer SDK directories removed from PATH. Record actual target hardware,
+driver, worker selection, offline OCR, accessibility and cleanup evidence
+separately for each architecture. A cross-build alone establishes no device
+coverage. The publication workflow checks the MSI and both portable ZIPs together.
+
+## MSI maintenance and launch
 
 
 Setup closes OkuRead from this installation folder before validating, replacing

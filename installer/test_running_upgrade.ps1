@@ -17,6 +17,8 @@ New-Item -ItemType Directory -Path $ReportDirectory -ErrorAction Stop | Out-Null
 & $LaunchProbe | Tee-Object -FilePath (Join-Path $ReportDirectory 'token-session.log')
 if($LASTEXITCODE){throw 'Token diagnostics failed.'}
 $package=Get-Content $PackageManifest -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'directml_payload.ps1')
+Assert-DirectMLPayload $package
 $installer=New-Object -ComObject WindowsInstaller.Installer
 function Product-Code($path){$db=$installer.OpenDatabase([IO.Path]::GetFullPath($path),0);$v=$db.OpenView('SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode''');[void]$v.Execute();$r=$v.Fetch();$r.StringData(1)}
 $oldCode=Product-Code $PreviousMsi;$newCode=Product-Code $Msi
@@ -88,7 +90,9 @@ function Cancel-Upgrade([string]$action,[bool]$installPrevious=$true,[bool]$remo
  if($installPrevious){Transaction ($name+'-previous') @('/i',$PreviousMsi,'/qn')}
  $before=@{}; Get-ChildItem -LiteralPath $app -File -Recurse | ForEach-Object {$before[$_.FullName]=(Get-FileHash -LiteralPath $_.FullName).Hash}
  $assets=Join-Path $env:LOCALAPPDATA 'OkuRead\assets\active.txt'
- $generation=Get-Content -LiteralPath $assets -Raw
+ # A previous hybrid install can have no active CUDA generation at all.
+ $hadGeneration=Test-Path -LiteralPath $assets
+ if($hadGeneration){$generation=Get-Content -LiteralPath $assets -Raw}
  Start-App
  $code=[OkuReadCancelTransaction]::Run([IO.Path]::GetFullPath($Msi),$action,(Join-Path $ReportDirectory ($name+'.log')))
  [ordered]@{action=$action;exit_code=$code;triggered=[OkuReadCancelTransaction]::Triggered;actions=[OkuReadCancelTransaction]::Actions} | ConvertTo-Json -Depth 4 | Set-Content (Join-Path $ReportDirectory ($name+'.json')) -Encoding utf8
@@ -96,7 +100,8 @@ function Cancel-Upgrade([string]$action,[bool]$installPrevious=$true,[bool]$remo
  Assert-Count 0
  if($installer.ProductState($oldCode) -ne 5 -or $installer.ProductState($newCode) -ne -1){throw 'Cancelled upgrade changed product registration.'}
  foreach($file in $before.Keys){if((Get-FileHash -LiteralPath $file).Hash -ne $before[$file]){throw 'Cancelled upgrade did not restore previous payload.'}}
- if((Get-Content -LiteralPath $assets -Raw) -cne $generation){throw 'Cancelled upgrade changed the active model generation.'}
+ if((Test-Path -LiteralPath $assets) -ne $hadGeneration -or
+    ($hadGeneration -and (Get-Content -LiteralPath $assets -Raw) -cne $generation)){throw 'Cancelled upgrade changed the active model generation.'}
  if($removePrevious){Transaction ($name+'-remove') @('/x',$PreviousMsi,'/qn')}
 }
 $expectedCases=switch($Scenario){

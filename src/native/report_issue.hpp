@@ -13,7 +13,7 @@
 // account names or hardware identifiers. Adapter LUIDs match displays and
 // worker selections to GPU models locally. The person fills in zoom by hand.
 #include "native_workflow.hpp"
-#include "read_failure.hpp"
+#include "accelerator.hpp"
 #include "ui_settings.hpp"
 #include <algorithm>
 #include <array>
@@ -80,6 +80,7 @@ struct Diagnostics
 {
     std::wstring app_version;
     bool installed_build{};
+    prototype::accelerator::Backend backend{};
     unsigned windows_major{}, windows_minor{}, windows_build{}, windows_revision{};
     std::wstring windows_release; // For example 24H2.
     std::wstring architecture;
@@ -449,7 +450,9 @@ template <std::size_t N>
         const auto width = static_cast<unsigned>(right - left), height = static_cast<unsigned>(bottom - top);
         text += L"Desktop span: " + number(width) + L"x" + number(height) + L", " + aspect_ratio(width, height) + L"\n";
     }
-    text += L"OCR path: Windows Graphics Capture, D3D11, CUDA, TensorRT\n";
+    const auto backend = prototype::accelerator::diagnostic(d.backend);
+    if (backend.empty()) text += L"OCR path: no backend selected\n";
+    else text += L"OCR path: Windows Graphics Capture, D3D11, " + std::wstring(backend) + L"\n";
     text += L"OCR GPU selection: " + reader_gpus(d);
     return text;
 }

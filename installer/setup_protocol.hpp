@@ -1,5 +1,8 @@
 #pragma once
 #include <cstdint>
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+#include "../src/prototype/accelerator.hpp"
+#endif
 namespace okuread::setup {
 enum class Stage:std::uint32_t { inventory=1,detector=2,recognizer=3,smoke_detector=4,smoke_recognizer=5,ready=6,error=7,optional_models=8 };
 struct Message {

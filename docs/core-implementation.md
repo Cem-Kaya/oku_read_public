@@ -133,7 +133,8 @@ Tray idle (optional resident models; no capture/inference)
   what users can expect.
 - Hybrid-graphics laptops where the display hangs off another GPU (best
   effort via WGC).
-- Non-NVIDIA GPUs (Windows OCR fallback only), handwriting, translation.
+- Handwriting and translation. [Decision 0031](decisions/0031-portable-gpu-worker.md)
+  describes current GPU and CPU support and its hardware limits.
 
 ### Users and scenarios
 

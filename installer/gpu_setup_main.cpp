@@ -8,11 +8,28 @@
 #include <atomic>
 #include <set>
 #include <cmath>
+#include <optional>
 
 using namespace okuread;
 using namespace okuread::setup;
 using namespace okuread::prototype;
 namespace {
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+int compatible_device(const setup::Cancel& cancel) {
+    cancelled(cancel);
+    int count{};
+    const auto result=cudaGetDeviceCount(&count);
+    cancelled(cancel);
+    // Compatibility is queried before any model or device work. A driver
+    // that cannot initialize is a normal decline on a DirectML installation.
+    if(result!=cudaSuccess)return -1;
+    return first_compatible_device(count,[](int device) {
+        cudaDeviceProp properties{};
+        if(cudaGetDeviceProperties(&properties,device)!=cudaSuccess)return false;
+        return packaged_gpu(properties.major*10+properties.minor);
+    },cancel);
+}
+#endif
 void send(HANDLE pipe,Stage stage,unsigned device,unsigned devices) {
     Message message;message.stage=stage;message.device=device;message.devices=devices;
     int driver{};check(cudaDriverGetVersion(&driver),"setup_driver_version");message.driver=static_cast<unsigned>(driver);
@@ -43,7 +60,7 @@ int wmain(int argc,wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX);
     try {
         require(argc==6,"Invalid setup helper request.");
-        const std::wstring mode=argv[1];require(mode==L"probe" || mode==L"prepare" || mode==L"inspect","Invalid setup helper mode.");
+        const std::wstring mode=argv[1];
         const fs::path data=argv[2];const std::wstring channel=argv[3],event=argv[4],expected_id=argv[5];
         require(channel.starts_with(L"\\\\.\\pipe\\OkuReadSetup-") && event.starts_with(L"Global\\OkuReadSetup-"),"Invalid setup channel.");
         require(expected_id.size()==32 && expected_id.find_first_not_of(L"0123456789abcdef")==std::wstring::npos && data.filename()==expected_id,"Invalid staged generation.");
@@ -51,8 +68,34 @@ int wmain(int argc,wchar_t** argv) {
         Handle cancel_event(OpenEventW(SYNCHRONIZE,FALSE,event.c_str()));require(cancel_event.valid(),"The setup cancellation channel is unavailable.");
         Handle pipe(CreateFileW(channel.c_str(),GENERIC_WRITE,0,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr));require(pipe.valid(),"The setup progress channel is unavailable.");
         const setup::Cancel cancel=[&]{return WaitForSingleObject(cancel_event.get(),0)==WAIT_OBJECT_0;};
-        winrt::init_apartment(winrt::apartment_type::multi_threaded);Capture inventory;
-        const auto monitors=inventory.inventory();require(!monitors.empty(),"No enabled monitor is available for GPU configuration.");
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+        // Ordinary setup must work without a desktop or an enabled display.
+        if(mode==L"compatibility") {
+            const auto device=compatible_device(cancel);
+            if(device<0)return static_cast<int>(accelerator::unavailable);
+            send(pipe.get(),Stage::ready,static_cast<unsigned>(device),1);
+            return 0;
+        }
+#endif
+        require(mode==L"probe" || mode==L"prepare" || mode==L"inspect","Invalid setup helper mode.");
+        winrt::init_apartment(winrt::apartment_type::multi_threaded);
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+        // A missing CUDA driver or display route is normal on DirectML systems.
+        // Only the initial inventory can decline preparation. Preserve errors
+        // during engine building, inspection and cancellation.
+        std::optional<Capture> inventory;
+        std::vector<Monitor> monitors;
+        try { monitors=inventory.emplace().inventory(); }
+        catch(const std::exception& failure) {
+            if(mode!=L"probe" || !accelerator::unsupported_cuda(failure.what()))throw;
+            cancelled(cancel);
+            return static_cast<int>(accelerator::unavailable);
+        }
+#else
+        Capture inventory;
+        const auto monitors=inventory.inventory();
+#endif
+        require(!monitors.empty(),"No enabled monitor is available for GPU configuration.");
         std::set<int> devices;for(const auto& monitor:monitors)devices.insert(monitor.route.cuda_device);
         for(const auto device:devices){
             cancelled(cancel);select_device(device);cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"setup_device");

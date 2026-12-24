@@ -39,14 +39,29 @@ jobs:
         with:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
-      - name: Download the draft release and verify structure
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+      - name: Download the draft release and verify both portable ZIPs and the MSI
         run: |
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$') { throw 'Use a version tag such as v0.2.2.' }
           $draft = gh release view $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --json isDraft,assets | ConvertFrom-Json
           if ($LASTEXITCODE -or -not $draft.isDraft) { throw 'Only an existing draft can be published.' }
+          $version = $env:RELEASE_TAG.Substring(1)
+          $required = @("OkuRead-$version-x64.msi", 'package-manifest.json', 'release-manifest.json', 'SHA256SUMS'
+            foreach ($arch in 'x64','arm64') {
+              "OkuRead-$version-$arch-portable.zip"
+              "portable-$arch-manifest.json"
+            }
+          )
+          $names = @($draft.assets | ForEach-Object { $_.name })
+          if ($names.Count -ne $required.Count -or @(Compare-Object $names $required -CaseSensitive).Count) {
+            throw 'Only the eight verified release assets may be published.'
+          }
           $releaseDir = "$env:RUNNER_TEMP\okuread-work\release"
           New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
-          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $releaseDir --pattern '*.msi' --pattern 'SHA256SUMS' --pattern 'package-manifest.json' --pattern 'release-manifest.json'
+          gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $releaseDir --pattern '*.msi' --pattern 'SHA256SUMS' --pattern 'package-manifest.json' --pattern 'release-manifest.json' --pattern '*-portable.zip' --pattern 'portable-*-manifest.json'
           if ($LASTEXITCODE) { throw 'Draft assets are incomplete.' }
           $commit = (git rev-parse HEAD).Trim()
           if ($LASTEXITCODE) { throw 'Cannot identify the release source.' }
@@ -142,15 +157,10 @@ jobs:
           New-Item -ItemType Directory -Path "$root\previous", "$root\build\launch-probe" -Force | Out-Null
           cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"$rootCmake/build/launch-probe/" /Fe"$rootCmake/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
           if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
-          $prevTag = 'v0.2.12'
-          $prevMsiName = 'OkuRead-0.2.12-x64.msi'
-          gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName 2>$null
-          if ($LASTEXITCODE) {
-            $prevTag = 'v0.2.15'
-            $prevMsiName = 'OkuRead-0.2.15-x64.msi'
-            gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName
-            if ($LASTEXITCODE) { throw 'Previous published installer (v0.2.12 or v0.2.15) is required.' }
-          }
+          $prevTag = 'v0.2.35'
+          $prevMsiName = 'OkuRead-0.2.35-x64.msi'
+          gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName
+          if ($LASTEXITCODE) { throw 'The previous published installer (v0.2.35) is required.' }
           $version = $env:RELEASE_TAG.Substring(1)
           & installer/test_running_upgrade.ps1 -Msi "$root\release\OkuRead-$version-x64.msi" -PreviousMsi "$root\previous\$prevMsiName" -PackageManifest "$root\release\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\running-upgrade\${{ matrix.scenario }}" -LaunchProbe "$rootCmake/build/launch-probe/probe.exe" -Scenario '${{ matrix.scenario }}'
       - name: Retain upgrade shard results
@@ -210,7 +220,7 @@ jobs:
           if ($LASTEXITCODE -or -not $current.isDraft) { throw 'Draft release is no longer in draft state.' }
           $currentAssets = @($current.assets | Sort-Object name | ForEach-Object { "$($_.name)|$($_.size)|$($_.updatedAt)|$($_.digest)" })
           $expectedAssets = @($expected.assets | Sort-Object name | ForEach-Object { "$($_.name)|$($_.size)|$($_.updatedAt)|$($_.digest)" })
-          if ($currentAssets.Count -ne $expectedAssets.Count -or @(Compare-Object $expectedAssets $currentAssets).Count -gt 0) { throw 'Draft release assets changed after verify-release.' }
+          if ($currentAssets.Count -ne $expectedAssets.Count -or @(Compare-Object $expectedAssets $currentAssets -CaseSensitive).Count -gt 0) { throw 'Draft release assets changed after verify-release.' }
           $checkDir = "$env:RUNNER_TEMP\prepublish-check"
           New-Item -ItemType Directory -Path $checkDir -Force | Out-Null
           gh release download $env:RELEASE_TAG --repo $env:GITHUB_REPOSITORY --dir $checkDir --pattern 'SHA256SUMS'
@@ -220,6 +230,21 @@ jobs:
           Write-Output 'Draft release asset identity unchanged since verify-release.'
       - name: Publish after all validation, structure, unattended, and upgrade checks pass
         run: |
+          # Resolve lightweight tags and annotated tag objects to the commit
+          # again immediately before publishing the verified draft.
+          if ($env:RELEASE_TAG -cnotmatch '^v\d+\.\d+\.\d+$') { throw 'Invalid release tag.' }
+          $expected = Get-Content -LiteralPath "$env:RUNNER_TEMP/verified-assets/verified-draft-assets.json" -Raw | ConvertFrom-Json
+          $ref = gh api "repos/$env:GITHUB_REPOSITORY/git/ref/tags/$env:RELEASE_TAG" | ConvertFrom-Json
+          if ($LASTEXITCODE -or $ref.ref -cne "refs/tags/$env:RELEASE_TAG") { throw 'Release tag is unavailable.' }
+          $target = $ref.object
+          while ($target.type -ceq 'tag') {
+            $tag = gh api "repos/$env:GITHUB_REPOSITORY/git/tags/$($target.sha)" | ConvertFrom-Json
+            if ($LASTEXITCODE) { throw 'Cannot resolve annotated release tag.' }
+            $target = $tag.object
+          }
+          if ($target.type -cne 'commit' -or $target.sha -cne $expected.commit -or $expected.tag -cne $env:RELEASE_TAG) {
+            throw 'The release tag no longer identifies the verified commit.'
+          }
           $arguments = @('release','edit',$env:RELEASE_TAG,'--repo',$env:GITHUB_REPOSITORY,'--draft=false')
           $arguments += '--prerelease='+$env:RELEASE_PRERELEASE
           & gh @arguments

@@ -50,6 +50,26 @@ inline constexpr std::array<UiChoice, 7> memory_choices{{{60000, L"1 minute"},
                                                          {14400000, L"4 hours"},
                                                          {86400000, L"24 hours"}}};
 inline constexpr std::array<const wchar_t *, 3> appearance_labels{L"System", L"Light", L"Dark"};
+// IDs match Broker::prefer_backend and Broker::available_backends bit positions (1u << id).
+enum class OcrEngine : unsigned
+{
+    automatic = 0,
+    cuda = 1,
+    directml = 2,
+    vulkan = 3,
+    cpu = 4
+};
+inline constexpr unsigned ocr_engine_count = 5;
+inline constexpr unsigned default_ocr_engines_mask = 1U << static_cast<unsigned>(OcrEngine::automatic);
+inline constexpr unsigned all_ocr_engines_mask = (1U << ocr_engine_count) - 1U;
+// A zero probe result is pending. A finished probe always includes Automatic.
+constexpr unsigned engine_availability(unsigned mask) noexcept {
+    return mask ? (mask & all_ocr_engines_mask) | default_ocr_engines_mask : 0U;
+}
+inline constexpr std::array<const wchar_t *, ocr_engine_count> ocr_engine_labels{
+    L"Automatic", L"CUDA/TensorRT", L"DirectML", L"Vulkan", L"CPU"};
+inline constexpr std::array<std::string_view, ocr_engine_count> ocr_engine_names{
+    "automatic", "cuda", "directml", "vulkan", "cpu"};
 struct UiSettings
 {
     std::int64_t interval_ms{3000}, gpu_ms{60000}, memory_ms{900000};
@@ -60,6 +80,7 @@ struct UiSettings
     bool cover_letters{true};
     // Decision 0027: the control strip hides itself while idle. Off keeps it visible.
     bool auto_hide_controls{true};
+    OcrEngine ocr_engine{OcrEngine::automatic};
     ShortcutSet shortcuts{default_shortcuts};
     bool operator==(const UiSettings &) const = default;
     [[nodiscard]] ModelRetention retention() const
@@ -79,6 +100,8 @@ struct NormalizedSettings
 // RAM never drops below GPU: the first choice at or above GPU is taken.
 [[nodiscard]] inline NormalizedSettings normalize(UiSettings value)
 {
+    if (static_cast<unsigned>(value.ocr_engine) >= ocr_engine_count)
+        value.ocr_engine = OcrEngine::automatic;
     if (value.memory_ms >= value.gpu_ms)
         return {value, false};
     for (const auto &choice : memory_choices)
@@ -94,6 +117,9 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
 [[nodiscard]] inline std::string serialize(const UiSettings &value)
 {
     constexpr std::array<std::string_view, 3> names{"system", "light", "dark"};
+    const auto engine_index = static_cast<unsigned>(value.ocr_engine) < ocr_engine_count
+                                  ? static_cast<unsigned>(value.ocr_engine)
+                                  : 0U;
     return std::string(settings_header) + "\ninterval_ms=" + std::to_string(value.interval_ms) +
            "\nappearance=" + std::string(names[static_cast<unsigned>(value.appearance)]) +
            "\ngpu_ms=" + std::to_string(value.gpu_ms) + "\nmemory_ms=" + std::to_string(value.memory_ms) + "\nextra_models=" + (value.extra_models?"1\n":"0\n") +
@@ -101,6 +127,7 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
            // off, so only an explicit line records a choice. A missing line means the default.
            (value.cover_letters ? "cover_letters=1\n" : "cover_letters=0\n") +
            (value.auto_hide_controls ? "auto_hide=1\n" : "auto_hide=0\n") +
+           "ocr_engine=" + std::string(ocr_engine_names[engine_index]) + "\n" +
            (value.shortcuts == default_shortcuts ? "" : "shortcuts=" + serialize_shortcuts(value.shortcuts) + "\n");
 }
 // All or nothing: one damaged, repeated, unknown or missing entry returns nullopt.
@@ -142,6 +169,18 @@ inline constexpr std::size_t maximum_settings_bytes = 512;
         if (!hide || *hide > 1 || *hide < 0)
             return {};
         result.auto_hide_controls = *hide != 0;
+    }
+    if (text.starts_with("ocr_engine="))
+    {
+        constexpr std::string_view prefix = "ocr_engine=";
+        const auto entry = line();
+        if (!entry || !entry->starts_with(prefix))
+            return {};
+        const auto name = entry->substr(prefix.size());
+        const auto match = std::find(ocr_engine_names.begin(), ocr_engine_names.end(), name);
+        if (match == ocr_engine_names.end())
+            return {};
+        result.ocr_engine = static_cast<OcrEngine>(match - ocr_engine_names.begin());
     }
     if (!text.empty())
     {

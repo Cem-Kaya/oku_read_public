@@ -18,7 +18,7 @@ enum class WorkflowFailure : std::uint8_t
     capture_exclusion,
     incomplete_capture,
     nvidia_gpu,      // No NVIDIA GPU, or its driver is missing or too old.
-    monitor_gpu,     // No compatible NVIDIA D3D11/CUDA capture device was available.
+    monitor_gpu,     // No compatible graphics or capture device was available.
     gpu_memory,      // Not enough free GPU memory for the models or a monitor's image.
     display_changed, // The monitors changed while the screen was read.
     timed_out,       // The read passed its time limit and was stopped.
@@ -36,6 +36,7 @@ inline constexpr unsigned workflow_failure_count = 15;
 namespace worker_message
 {
 inline constexpr char no_nvidia_gpu[] = "A CUDA-capable NVIDIA GPU is required by this prototype.";
+inline constexpr char gpu_unavailable[] = "No compatible graphics device is available.";
 inline constexpr char monitor_interop[] =
     "No compatible NVIDIA device could open a GPU capture surface.";
 inline constexpr char hybrid_capture[] = "Windows could not capture this display across graphics devices.";
@@ -71,7 +72,7 @@ inline constexpr char preparation_unavailable[] = "Local TensorRT model-preparat
         return WorkflowFailure::hybrid_capture;
     if (text == capture_unavailable)
         return WorkflowFailure::incomplete_capture;
-    if (text == monitor_interop)
+    if (text == monitor_interop || text == gpu_unavailable)
         return WorkflowFailure::monitor_gpu;
     if (text == gpu_memory_low || text == gpu_headroom_low || text == monitor_memory)
         return WorkflowFailure::gpu_memory;
@@ -115,7 +116,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::nvidia_gpu:
         return L"Not read: no working NVIDIA GPU";
     case WorkflowFailure::monitor_gpu:
-        return L"Not read: NVIDIA display capture unavailable";
+        return L"Not read: graphics device unavailable";
     case WorkflowFailure::hybrid_capture:
         return L"Not read: capture between GPUs failed";
     case WorkflowFailure::gpu_memory:
@@ -131,7 +132,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::files:
         return L"Not read: OkuRead files are missing or damaged";
     case WorkflowFailure::gpu_fault:
-        return L"Not read: the NVIDIA GPU reported a problem";
+        return L"Not read: the GPU reported a problem";
     case WorkflowFailure::reader_lost:
         return L"OkuRead can no longer read";
     default:
@@ -207,7 +208,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::nvidia_gpu:
         return L"No working NVIDIA GPU was found. The NVIDIA driver may be missing or too old.";
     case WorkflowFailure::monitor_gpu:
-        return L"OkuRead could not open a display capture device on the NVIDIA GPU.";
+        return L"OkuRead could not open a compatible graphics device for screen capture.";
     case WorkflowFailure::hybrid_capture:
         return L"Windows could not send this display to the NVIDIA GPU.";
     case WorkflowFailure::gpu_memory:
@@ -223,7 +224,7 @@ inline constexpr std::uint32_t worker_exit_entry_point_not_found = 0xC0000139U;
     case WorkflowFailure::files:
         return L"OkuRead files are missing or damaged.";
     case WorkflowFailure::gpu_fault:
-        return L"The NVIDIA GPU reported a problem.";
+        return L"The GPU reported a problem.";
     case WorkflowFailure::reader_lost:
         return L"OkuRead can no longer read the screen.";
     default:

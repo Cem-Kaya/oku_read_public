@@ -1,0 +1,14 @@
+{
+  "DirectML.dll": [
+    18444832,
+    "77b0db83ff903f2323f5caf538499d75af6038bbea23b7959f7d232d9a4ab9d4"
+  ],
+  "onnxruntime.dll": [
+    17546784,
+    "939fa0be435d253eadd9e394ee94ad6b6ac1878c83b64118bb4bda669eb0e28c"
+  ],
+  "onnxruntime_providers_shared.dll": [
+    21528,
+    "3923290b6fc5dcd754b4d533463a9b8b46da0889d3991ef4f9b9afa17929e3e2"
+  ]
+}

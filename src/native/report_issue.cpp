@@ -296,6 +296,7 @@ issue_report::Diagnostics collect(const Application &app)
 {
     issue_report::Diagnostics d;
     d.app_version = app_version();
+    d.backend = static_cast<prototype::accelerator::Backend>(reinterpret_cast<UINT_PTR>(GetPropW(app.root, L"OkuRead.App.Accelerator")));
 #ifdef OKUREAD_INSTALLED_LAYOUT
     d.installed_build = true;
 #endif

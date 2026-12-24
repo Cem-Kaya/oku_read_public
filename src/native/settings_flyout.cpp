@@ -3,6 +3,7 @@
 #include <UIAutomation.h>
 #include <algorithm>
 #include <stdexcept>
+#include <utility>
 
 namespace okuread::native_ui
 {
@@ -70,6 +71,12 @@ void SettingsFlyout::open(Input input)
     SendMessageW(auto_hide_, BM_SETCHECK, input_.settings.auto_hide_controls ? BST_CHECKED : BST_UNCHECKED, 0);
     paint_as(auto_hide_, ControlKind::setting, style);
     auto_hide_hint_ = text(prototype::auto_hide_state_line(input_.settings.auto_hide_controls), auto_hide_hint_id, SS_NOPREFIX);
+    screenshots_ = CreateWindowExW(0, L"BUTTON", L"Include OkuRead text in &screenshots", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                                   0, 0, 1, 1, popup_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(screenshots_control_id)), GetModuleHandleW(nullptr), nullptr);
+    SendMessageW(screenshots_, WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
+    SendMessageW(screenshots_, BM_SETCHECK, input_.screenshots ? BST_CHECKED : BST_UNCHECKED, 0);
+    paint_as(screenshots_, ControlKind::setting, style);
+    screenshots_hint_ = text(screenshots_line(input_.screenshots), screenshots_hint_id, SS_NOPREFIX);
     extra_models_ = CreateWindowExW(0, L"BUTTON", L"Use &extra models for faster reading (uses more GPU memory)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
                                     0, 0, 1, 1, popup_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(extra_models_control_id)), GetModuleHandleW(nullptr), nullptr);
     SendMessageW(extra_models_, WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
@@ -121,6 +128,19 @@ void SettingsFlyout::open(Input input)
     advanced_hint_ = text(L"", advanced_hint_id, SS_NOPREFIX);
     document_ = button(prototype::workflow_labels::read_document.text, advanced_document_id);
     model_state_ = text((L"Models: " + input_.model_location).c_str(), advanced_models_id, SS_NOPREFIX);
+    ocr_engine_label_ = text(L"OCR e&ngine");
+    for (unsigned i = 0; i < engines_.size(); ++i)
+    {
+        const auto id = static_cast<UINT_PTR>(ocr_engine_control_id + i);
+        const auto flags = WS_CHILD | BS_AUTORADIOBUTTON | BS_MULTILINE | (i == 0 ? WS_GROUP : 0);
+        engines_[i] = CreateWindowExW(0, L"BUTTON", prototype::ocr_engine_labels[i], flags, 0, 0, 1, 1,
+                                      popup_, reinterpret_cast<HMENU>(id), GetModuleHandleW(nullptr), nullptr);
+        if (!engines_[i])
+            throw std::runtime_error("OCR engine control could not be created.");
+        SendMessageW(engines_[i], WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
+        paint_as(engines_[i], ControlKind::radio, style);
+    }
+    ocr_engine_hint_ = text(L"", ocr_engine_hint_id, SS_NOPREFIX | WS_GROUP);
     groups_[1] = text(L"Model memory", 0, SS_NOPREFIX);
     labels_[2] = text(L"Keep in &GPU");
     combos_[2] = combo(gpu_control_id);
@@ -128,17 +148,10 @@ void SettingsFlyout::open(Input input)
     combos_[3] = combo(memory_control_id);
     help_button_ = button(L"About model &memory", memory_help_id, ControlKind::quiet);
     set_control_icon(help_button_, L'\xE70D');
-    help_ = text(L"Models move from GPU to RAM, then unload. Timers start after the last read. OCR uses the GPU.\n"
+    help_ = text(L"Timers start after the last read. CPU models use only the RAM timer. GPU models may also use RAM.\n"
                  L"Auto refresh keeps models ready and pauses here and in Read document. Show text off keeps reading available.",
                  0, SS_NOPREFIX);
     ShowWindow(help_, SW_HIDE);
-    groups_[2] = text(L"Screenshots", 0, SS_NOPREFIX);
-    screenshots_ = CreateWindowExW(0, L"BUTTON", L"Include OkuRead text in &screenshots", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
-                                   0, 0, 1, 1, popup_, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(screenshots_control_id)), GetModuleHandleW(nullptr), nullptr);
-    SendMessageW(screenshots_, WM_SETFONT, reinterpret_cast<WPARAM>(style.font), FALSE);
-    SendMessageW(screenshots_, BM_SETCHECK, input_.screenshots ? BST_CHECKED : BST_UNCHECKED, 0);
-    paint_as(screenshots_, ControlKind::setting, style);
-    screenshots_hint_ = text(screenshots_line(input_.screenshots), screenshots_hint_id, SS_NOPREFIX);
     notice_ = text(input_.notice.c_str(), notice_control_id, SS_NOPREFIX);
     close_ = button(L"C&lose settings", close_settings_id);
     quit_ = button(L"&Quit OkuRead", quit_control_id);
@@ -148,6 +161,7 @@ void SettingsFlyout::open(Input input)
     SendMessageW(combos_[1], CB_SETCURSEL, static_cast<unsigned>(input_.settings.appearance), 0);
     fill(combos_[2], prototype::gpu_choices, input_.settings.gpu_ms);
     fill(combos_[3], prototype::memory_choices, input_.settings.memory_ms);
+    populate_ocr_engines();
     update_shortcut_text();
     select_shortcut();
     if (input_.properties)
@@ -172,10 +186,13 @@ void SettingsFlyout::open(Input input)
             (void)input_.properties->SetHwndPropStr(auto_hide_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, prototype::auto_hide_help);
         for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
             (void)input_.properties->SetHwndPropStr(screenshots_, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, screenshots_help);
+        for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
+            for (const auto engine : engines_)
+                (void)input_.properties->SetHwndPropStr(engine, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, ocr_engine_help);
         VARIANT polite{};
         polite.vt = VT_I4;
         polite.lVal = 1;
-        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_, auto_hide_hint_, shortcut_status_})
+        for (const auto status : {notice_, startup_hint_, extra_hint_, screenshots_hint_, cover_hint_, auto_hide_hint_, ocr_engine_hint_, shortcut_status_})
             (void)input_.properties->SetHwndProp(status, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF,
                                                  LiveSetting_Property_GUID, polite);
     }
@@ -192,7 +209,7 @@ void SettingsFlyout::open(Input input)
     if (section_font_)
         for (const auto group : groups_)
             SendMessageW(group, WM_SETFONT, reinterpret_cast<WPARAM>(section_font_), FALSE);
-    for (const auto item : {document_, model_state_, groups_[1], labels_[2], combos_[2], labels_[3], combos_[3], help_button_, help_, groups_[2], screenshots_, screenshots_hint_})
+    for (const auto item : {document_, model_state_, ocr_engine_label_, ocr_engine_hint_, groups_[1], labels_[2], combos_[2], labels_[3], combos_[3], help_button_, help_})
         ShowWindow(item, SW_HIDE);
     for (const auto item : shortcut_items())
         ShowWindow(item, SW_HIDE);
@@ -222,6 +239,13 @@ bool SettingsFlyout::route(MSG &message)
         return false;
     const auto focus = GetFocus();
     const bool combo = is_combo(focus);
+    if (advanced_open_ && message.message == WM_SYSKEYDOWN && message.wParam == 'N' && (message.lParam & (1L << 29)))
+    {
+        for (const auto engine : engines_)
+            if (SendMessageW(engine, BM_GETCHECK, 0, 0) == BST_CHECKED)
+                SetFocus(engine);
+        return true;
+    }
     if (message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE)
     {
         if (combo && SendMessageW(focus, CB_GETDROPPEDSTATE, 0, 0))
@@ -234,7 +258,8 @@ bool SettingsFlyout::route(MSG &message)
         return true;
     }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == shortcut_apply_ || focus == shortcut_reset_ || focus == screenshots_ || focus == cover_ || focus == auto_hide_))
+        (focus == quit_ || focus == close_ || focus == help_button_ || focus == startup_ || focus == extra_models_ || focus == advanced_ || focus == document_ || focus == shortcuts_ || focus == shortcut_apply_ || focus == shortcut_reset_ || focus == screenshots_ || focus == cover_ || focus == auto_hide_ ||
+         std::find(engines_.begin(), engines_.end(), focus) != engines_.end()))
     {
         SendMessageW(focus, BM_CLICK, 0, 0);
         return true;
@@ -284,14 +309,38 @@ void SettingsFlyout::model_location(const std::wstring &location)
     }
 }
 
+void SettingsFlyout::ocr_engines(unsigned available_mask)
+{
+    const unsigned sanitized = prototype::engine_availability(available_mask);
+    if (!popup_ || !engines_[0])
+    {
+        input_.available_ocr_engines = sanitized;
+        return;
+    }
+    if (sanitized == input_.available_ocr_engines)
+        return;
+    input_.available_ocr_engines = sanitized;
+    const auto previous_hint = ocr_engine_hint_ ? control_text(ocr_engine_hint_) : std::wstring{};
+    populate_ocr_engines();
+    if (advanced_open_)
+    {
+        arrange();
+        RedrawWindow(popup_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        if (ocr_engine_hint_ && control_text(ocr_engine_hint_) != previous_hint)
+            NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, ocr_engine_hint_, OBJID_CLIENT, CHILDID_SELF);
+    }
+}
+
 void SettingsFlyout::toggle_advanced()
 {
     advanced_open_ = !advanced_open_;
-    const auto contents = {document_, model_state_, groups_[1], labels_[2], combos_[2], labels_[3], combos_[3], help_button_, groups_[2], screenshots_, screenshots_hint_};
+    const auto contents = {document_, model_state_, ocr_engine_label_, ocr_engine_hint_, groups_[1], labels_[2], combos_[2], labels_[3], combos_[3], help_button_};
     if (advanced_open_)
         ShowWindow(advanced_hint_, SW_HIDE);
     else
     {
+        for (const auto engine : engines_)
+            ShowWindow(engine, SW_HIDE);
         for (const auto item : contents)
             ShowWindow(item, SW_HIDE);
         ShowWindow(help_, SW_HIDE);
@@ -303,6 +352,8 @@ void SettingsFlyout::toggle_advanced()
     arrange();
     if (advanced_open_)
     {
+        for (const auto engine : engines_)
+            ShowWindow(engine, SW_SHOW);
         for (const auto item : contents)
             ShowWindow(item, SW_SHOW);
         if (help_open_)
@@ -366,8 +417,8 @@ void SettingsFlyout::update_shortcut_text()
     const auto &keys = input_.settings.shortcuts;
     const bool available = shortcut_registered(input_.shortcuts, ShortcutAction::show_document);
     const auto chord = shortcut_of(keys, ShortcutAction::show_document).chord();
-    const auto hint = available ? L"Read document (" + chord + L"), model memory, screenshots"
-                                : L"Read document, model memory, screenshots";
+    const auto hint = available ? L"Read document (" + chord + L"), OCR engine, model memory"
+                                : L"Read document, OCR engine, model memory";
     SetWindowTextW(advanced_hint_, hint.c_str());
     SetWindowTextW(shortcuts_note_, shortcut_note(input_.shortcuts).c_str());
     for (unsigned i = 0; i < shortcut_rows_.size(); ++i)
@@ -376,7 +427,7 @@ void SettingsFlyout::update_shortcut_text()
     const auto set = [&](HWND item, const MSAAPROPID &property, const std::wstring &text) {
         (void)input_.properties->SetHwndPropStr(item, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, text.c_str());
     };
-    std::wstring help = L"Show or hide Read document, model memory and the screenshot option.";
+    std::wstring help = L"Show or hide Read document, OCR engine and model memory options.";
     if (available) help += L" " + chord + L" opens the document directly.";
     for (const auto property : {PROPID_ACC_DESCRIPTION, HelpText_Property_GUID})
     {
@@ -481,6 +532,45 @@ void SettingsFlyout::apply_shortcut(bool reset)
     shortcut_status(message, true);
 }
 
+void SettingsFlyout::populate_ocr_engines()
+{
+    const unsigned mask = input_.available_ocr_engines | prototype::default_ocr_engines_mask;
+    const auto saved = static_cast<unsigned>(input_.settings.ocr_engine);
+    const auto selected = saved < engines_.size() && (mask & (1U << saved)) ? saved : 0U;
+    const auto focus = GetFocus();
+    bool move_focus = false;
+    for (unsigned i = 0; i < engines_.size(); ++i)
+    {
+        const auto item = engines_[i];
+        const bool enabled = (mask & (1U << i)) != 0;
+        if (focus == item && !enabled)
+            move_focus = true;
+        std::wstring name = prototype::ocr_engine_labels[i];
+        if (!enabled)
+            name += !input_.available_ocr_engines ? L" (checking)" : L" (unavailable)";
+        if (control_text(item) != name)
+            SetWindowTextW(item, name.c_str());
+        EnableWindow(item, enabled);
+        SendMessageW(item, BM_SETCHECK, i == selected ? BST_CHECKED : BST_UNCHECKED, 0);
+        const auto bits = GetWindowLongPtrW(item, GWL_STYLE);
+        SetWindowLongPtrW(item, GWL_STYLE, i == selected ? bits | WS_TABSTOP : bits & ~WS_TABSTOP);
+    }
+    if (move_focus)
+        SetFocus(engines_[selected]);
+    SetWindowTextW(ocr_engine_hint_, ocr_engine_line(input_.settings.ocr_engine, input_.available_ocr_engines).c_str());
+}
+
+void SettingsFlyout::ocr_engine_edited(unsigned index)
+{
+    if (!advanced_open_ || index >= engines_.size() || !IsWindowEnabled(engines_[index]))
+        return;
+    input_.settings.ocr_engine = static_cast<prototype::OcrEngine>(index);
+    populate_ocr_engines();
+    selection_changed();
+    ensure_visible(engines_[index], ocr_engine_hint_);
+    NotifyWinEvent(EVENT_OBJECT_LIVEREGIONCHANGED, ocr_engine_hint_, OBJID_CLIENT, CHILDID_SELF);
+}
+
 void SettingsFlyout::selection_changed()
 {
     auto next = input_.settings;
@@ -520,7 +610,9 @@ void SettingsFlyout::arrange()
     int label_width{}, combo_width{};
     for (std::size_t i = 0; i < (advanced_open_ ? labels_.size() : 2); ++i)
         label_width = std::max<int>(label_width, text_extent(dc, control_text(labels_[i])).cx);
-    for (const auto item : {cover_, auto_hide_, extra_models_, startup_})
+    if (advanced_open_)
+        label_width = std::max<int>(label_width, text_extent(dc, control_text(ocr_engine_label_)).cx);
+    for (const auto item : {cover_, auto_hide_, screenshots_, extra_models_, startup_})
         label_width = std::max<int>(label_width, setting_label_width(dc, item));
     const auto widest = [&](auto &&choices) {
         for (const auto &choice : choices)
@@ -529,6 +621,8 @@ void SettingsFlyout::arrange()
     widest(prototype::interval_choices);
     widest(prototype::gpu_choices);
     widest(prototype::memory_choices);
+    for (const auto *label : prototype::ocr_engine_labels)
+        combo_width = std::max<int>(combo_width, text_extent(dc, label).cx);
     combo_width += line + 2 * style.scale(14);
     const auto available = input_.work.width - 2 * margin;
     const auto scroll = GetSystemMetricsForDpi(SM_CXVSCROLL, style.dpi);
@@ -602,12 +696,21 @@ void SettingsFlyout::arrange()
                 {
                     setting(cover_, cover_hint_);
                     setting(auto_hide_, auto_hide_hint_);
+                    setting(screenshots_, screenshots_hint_);
                     setting(extra_models_, extra_hint_);
                     setting(startup_, startup_hint_);
                     shortcut_block();
                     add(advanced_, pad, content, button_height(dc, style, control_text(advanced_), content, true));
                     add(document_, pad, content, button_height(dc, style, control_text(document_), content, false));
                     add(model_state_, pad, content, text_extent(dc, control_text(model_state_), content).cy);
+                    add(ocr_engine_label_, pad, content, text_extent(dc, control_text(ocr_engine_label_), content).cy);
+                    for (const auto engine : engines_)
+                    {
+                        const auto text_width = std::max<int>(1, content - line - style.scale(32));
+                        const auto height = text_extent(dc, control_text(engine), text_width).cy + style.scale(10);
+                        add(engine, pad, content, std::max<int>(row, height));
+                    }
+                    add(ocr_engine_hint_, pad, content, text_extent(dc, control_text(ocr_engine_hint_), content).cy);
                 }
                 y += gap;
                 if (i == 2)
@@ -630,6 +733,7 @@ void SettingsFlyout::arrange()
         {
             setting(cover_, cover_hint_);
             setting(auto_hide_, auto_hide_hint_);
+            setting(screenshots_, screenshots_hint_);
             setting(extra_models_, extra_hint_);
             setting(startup_, startup_hint_);
             shortcut_block();
@@ -641,9 +745,6 @@ void SettingsFlyout::arrange()
             add(help_button_, pad, content, button_height(dc, style, control_text(help_button_), content, true));
             if (help_open_)
                 add(help_, pad, content, text_extent(dc, control_text(help_), content).cy);
-            y += gap;
-            add(groups_[2], pad, content, line);
-            setting(screenshots_, screenshots_hint_);
         }
         if (!control_text(notice_).empty())
             add(notice_, pad, content, text_extent(dc, control_text(notice_), content).cy);
@@ -759,6 +860,8 @@ void SettingsFlyout::ensure_visible(HWND item, HWND following)
 
 HWND SettingsFlyout::line_under(HWND item) const noexcept
 {
+    if (std::find(engines_.begin(), engines_.end(), item) != engines_.end())
+        return ocr_engine_hint_;
     if (item == shortcut_apply_ || item == shortcut_reset_)
         return shortcut_status_;
     return item == cover_ ? cover_hint_ : item == auto_hide_ ? auto_hide_hint_ : item == extra_models_ ? extra_hint_ : item == startup_ ? startup_hint_
@@ -772,7 +875,8 @@ void SettingsFlyout::destroy() noexcept
     const auto window = popup_;
     popup_ = nullptr;
     native_app::capture_exposure().note(native_app::CaptureExposure::settings_close);
-    heading_ = help_ = help_button_ = notice_ = quit_ = close_ = extra_models_ = extra_hint_ = startup_ = startup_hint_ = advanced_ = advanced_hint_ = document_ = model_state_ = shortcuts_ = shortcuts_note_ = document_keys_note_ = screenshots_ = screenshots_hint_ = cover_ = cover_hint_ = auto_hide_ = auto_hide_hint_ = nullptr;
+    heading_ = help_ = help_button_ = notice_ = quit_ = close_ = extra_models_ = extra_hint_ = startup_ = startup_hint_ = advanced_ = advanced_hint_ = document_ = model_state_ = shortcuts_ = shortcuts_note_ = document_keys_note_ = screenshots_ = screenshots_hint_ = cover_ = cover_hint_ = auto_hide_ = auto_hide_hint_ = ocr_engine_label_ = ocr_engine_hint_ = nullptr;
+    engines_.fill(nullptr);
     groups_.fill(nullptr);
     shortcut_apply_ = shortcut_reset_ = shortcut_status_ = nullptr;
     shortcut_labels_.fill(nullptr);
@@ -849,7 +953,8 @@ LRESULT CALLBACK SettingsFlyout::procedure(HWND window, UINT message, WPARAM wp,
             const auto item = reinterpret_cast<HWND>(lp);
             const bool quiet = item == self->extra_hint_ || item == self->startup_hint_ || item == self->advanced_hint_ ||
                                item == self->model_state_ || item == self->help_ || item == self->shortcuts_note_ || item == self->document_keys_note_ ||
-                               item == self->screenshots_hint_ || item == self->cover_hint_ || item == self->auto_hide_hint_;
+                               item == self->screenshots_hint_ || item == self->cover_hint_ || item == self->auto_hide_hint_ ||
+                               item == self->ocr_engine_hint_;
             SetTextColor(reinterpret_cast<HDC>(wp), colorref(quiet ? style.palette.muted : style.palette.text));
             SetBkColor(reinterpret_cast<HDC>(wp), colorref(style.palette.window));
             return reinterpret_cast<LRESULT>(style.window);
@@ -870,6 +975,12 @@ LRESULT CALLBACK SettingsFlyout::procedure(HWND window, UINT message, WPARAM wp,
                 if (code == CBN_SELCHANGE && SendMessageW(self->shortcut_combos_[id - shortcut_action_id], CB_GETDROPPEDSTATE, 0, 0))
                     return 0;
                 self->shortcut_edited();
+                return 0;
+            }
+            if (id >= ocr_engine_control_id && id < ocr_engine_hint_id)
+            {
+                if (code == BN_CLICKED)
+                    self->ocr_engine_edited(id - ocr_engine_control_id);
                 return 0;
             }
             if (id == advanced_document_id) { PostMessageW(self->input_.owner, WM_COMMAND, advanced_document_id, reinterpret_cast<LPARAM>(window)); return 0; }

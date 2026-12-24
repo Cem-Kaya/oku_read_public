@@ -1,5 +1,5 @@
 #pragma once
-#include "capture_route.hpp"
+#include "monitor_inventory.hpp"
 #include "engine.hpp"
 #include "owned_frame.hpp"
 #include <okuread/display/geometry.hpp>
@@ -11,12 +11,6 @@
 #include <vector>
 
 namespace okuread::prototype {
-struct Monitor {
-    HMONITOR handle{};Rect desktop;CaptureRoute route;
-    bool hdr{};float white_nits{80};unsigned rotation{};std::wstring name;
-    std::vector<DisplayPath> paths;
-    bool operator==(const Monitor&) const = default;
-};
 struct CaptureTiming {
     enum Stage:unsigned {item,pool,session,first_frame,copy,close,count};
     // Sub-spans inside item: adapter/CUDA device selection, and target

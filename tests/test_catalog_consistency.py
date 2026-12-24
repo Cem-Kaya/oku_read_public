@@ -55,7 +55,7 @@ def _extract_platform_names(text: str, platform: str) -> set[str]:
         m_if = re.match(r"^if\s*\((.*)\)\s*$", line)
         if m_if:
             cond = m_if.group(1).strip()
-            if re.search(r"\bNOT\s+WIN32\b", cond) or re.search(r"\bOKUREAD_ENABLE_VULKAN\b", cond):
+            if re.search(r"\bNOT\s+WIN32\b", cond):
                 stack.append((platform == "linux", "not_win32"))
             elif re.search(r"\bWIN32\b", cond) or re.search(r"\bOKUREAD_ENABLE_PROTOTYPE\b", cond):
                 stack.append((platform == "windows", "win32"))
@@ -98,9 +98,9 @@ def _extract_platform_names(text: str, platform: str) -> set[str]:
 def registered_test_names_for(platform: str) -> set[str]:
     files = [ROOT / "CMakeLists.txt", ROOT / "cmake" / "Core.cmake", ROOT / "cmake" / "CpuTests.cmake"]
     if platform == "windows":
-        files.extend([ROOT / "cmake" / "Native.cmake", ROOT / "cmake" / "Prototype.cmake"])
-    else:
-        files.append(ROOT / "cmake" / "VulkanKernels.cmake")
+        files.extend([ROOT / "cmake" / "Native.cmake", ROOT / "cmake" / "Prototype.cmake",
+                      ROOT / "cmake" / "DirectML.cmake"])
+    files.append(ROOT / "cmake" / "VulkanKernels.cmake")
     names: set[str] = set()
     for path in files:
         if path.is_file():
@@ -144,11 +144,12 @@ class TestCatalogConsistency(unittest.TestCase):
         self.assertEqual([], stale_iso, f"Stale isolated-UI scenarios not registered in Windows CMake: {stale_iso}")
 
         # Regression assertions proving platform separation is actually enforced.
-        for linux_only in ("vulkan_leaf_hash", "vulkan_ocr_kernels", "vulkan_binary_independence",
-                           "gpu_leaf_hash", "linux_process_transport"):
+        for shared in ("vulkan_leaf_hash", "vulkan_ocr_kernels", "vulkan_binary_independence"):
+            self.assertIn(shared, win_registered & linux_registered)
+        for linux_only in ("gpu_leaf_hash", "linux_process_transport"):
             self.assertNotIn(linux_only, win_registered, f"Linux-only test leaked into Windows set: {linux_only}")
             self.assertIn(linux_only, linux_registered, f"Linux-only test missing from Linux set: {linux_only}")
-        for win_only in ("native_process_transport", "prototype_recognition_words"):
+        for win_only in ("native_process_transport", "prototype_recognition_words", "directml_worker_protocol", "directml_win_capture"):
             self.assertNotIn(win_only, linux_registered, f"Windows-only test leaked into Linux set: {win_only}")
             self.assertIn(win_only, win_registered, f"Windows-only test missing from Windows set: {win_only}")
 

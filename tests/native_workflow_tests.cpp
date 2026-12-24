@@ -1,5 +1,6 @@
 #include "native_workflow.hpp"
 #include "capture_route.hpp"
+#include "accelerator.hpp"
 #include "control_auto_hide.hpp"
 #include "report_consent.hpp"
 #include <okuread/prototype/packaged_gpu.hpp>
@@ -184,6 +185,13 @@ void shortcut_preferences_and_accessible_names()
     const auto original = serialize(settings);
     CHECK(original.find("shortcuts=") == std::string::npos);
     CHECK(parse_settings(original) == settings);
+    for(unsigned id=0;id<ocr_engine_count;++id) {
+        auto choice=settings;
+        choice.ocr_engine=static_cast<OcrEngine>(id);
+        CHECK(parse_settings(serialize(choice))==choice);
+    }
+    CHECK(!parse_settings(original+"ocr_engine=cpu\n"));
+    CHECK(!parse_settings(original.substr(0,original.find("ocr_engine="))+"ocr_engine=unsupported\n"));
     CHECK(parse_settings(original.substr(0, original.find("extra_models="))) == settings);
     auto &keys = settings.shortcuts;
     keys[0] = {'9', control_shift};
@@ -1019,6 +1027,9 @@ void one_vocabulary()
 }
 void hybrid_capture_routes()
 {
+    const auto configured=configured_cuda_devices(4,[](int ordinal){return ordinal==1 || ordinal==3;});
+    CHECK(configured==std::vector<int>({1,3}));
+    CHECK(configured_cuda_devices(3,[](int){return false;}).empty());
     struct Adapter { std::uint64_t id; int cuda; };
     std::vector<Adapter> adapters{{10,2},{20,0},{30,-1}};
     std::vector<std::uint64_t> attempts;
@@ -1104,6 +1115,35 @@ void hybrid_capture_metrics()
 void read_failures_name_the_cause()
 {
     namespace m = worker_message;
+    using namespace accelerator;
+    const auto hybrid = candidates({true, true}, false);
+    CHECK(unavailable_failure({true, true}) == WorkflowFailure::monitor_gpu);
+    CHECK(unavailable_failure({false, true}) == WorkflowFailure::monitor_gpu);
+    CHECK(unavailable_failure({true, false}) == WorkflowFailure::nvidia_gpu);
+    CHECK(hybrid[0] == &tensor && hybrid[1] == &portable);
+    CHECK(candidates({true, false}, false)[1] == nullptr);
+    CHECK(candidates({false, true}, false)[0] == nullptr);
+    CHECK(candidates({false, true}, false)[1] == &portable);
+    CHECK(candidates({true, true}, true)[1] == nullptr);
+    constexpr Build all{true,true,true,true};
+    CHECK(candidates(all,false)[2]==&vk && candidates(all,false)[3]==&host);
+    const auto prefer_cpu=candidates(all,false,4);
+    CHECK(prefer_cpu[0]==&host && prefer_cpu[1]==&tensor && prefer_cpu[2]==&portable && prefer_cpu[3]==&vk);
+    CHECK(candidates(all,false,3)[0]==&vk && candidates(all,false,3)[1]==&tensor);
+    CHECK(candidates(all,false,77)==priority);
+    CHECK(candidates(all,true,4)[0]==&tensor && !candidates(all,true,4)[3]);
+    CHECK(!candidates({false,true,false,true},false,3)[0]);
+    CHECK(unsupported_cuda(m::no_nvidia_gpu) && unsupported_cuda(m::monitor_interop));
+    CHECK(!unsupported_cuda(m::model_changed) && !unsupported_cuda(m::displays_changed));
+    CHECK(declined(tensor,unavailable) && declined(portable,unavailable));
+    for (auto code : {worker_exit_dll_not_found, worker_exit_entry_point_not_found}) {
+        CHECK(declined(tensor,code) && !declined(portable,code));
+        CHECK(exit_failure(portable,code)==WorkflowFailure::files);
+        CHECK(exit_failure(tensor,code)==WorkflowFailure::nvidia_gpu);
+    }
+    for (auto worker : priority)
+        CHECK(!declined(*worker,worker_exit_deadline) && !declined(*worker,worker_exit_gpu_fault) && !declined(*worker,0));
+    CHECK(failure_from_worker_message(m::gpu_unavailable) == WorkflowFailure::monitor_gpu);
     CHECK(failure_from_worker_message(m::no_nvidia_gpu) == WorkflowFailure::nvidia_gpu);
     CHECK(failure_from_worker_message(m::monitor_interop) == WorkflowFailure::monitor_gpu);
     CHECK(failure_from_worker_message(m::hybrid_capture) == WorkflowFailure::hybrid_capture);
@@ -1144,7 +1184,7 @@ void read_failures_name_the_cause()
     CHECK(line(WorkflowFailure::nvidia_gpu, false) ==
           L"Not read: no working NVIDIA GPU · install or update the NVIDIA driver, then Refresh");
     CHECK(line(WorkflowFailure::monitor_gpu, true) ==
-          L"Not read: NVIDIA display capture unavailable · earlier text kept · check the graphics drivers, then Refresh");
+          L"Not read: graphics device unavailable · earlier text kept · check the graphics drivers, then Refresh");
     CHECK(line(WorkflowFailure::hybrid_capture, true) ==
           L"Not read: capture between GPUs failed · earlier text kept · check both graphics drivers, then Refresh");
     CHECK(line(WorkflowFailure::gpu_memory, true) ==
@@ -1162,7 +1202,7 @@ void read_failures_name_the_cause()
     CHECK(line(WorkflowFailure::reader_lost, true) ==
           L"OkuRead can no longer read · earlier text kept · quit OkuRead and start it again");
     CHECK(line(WorkflowFailure::gpu_fault, false) ==
-          L"Not read: the NVIDIA GPU reported a problem · Refresh to try again");
+          L"Not read: the GPU reported a problem · Refresh to try again");
     for (unsigned kind = 0; kind < workflow_failure_count; ++kind)
         for (const bool kept : {false, true})
         {

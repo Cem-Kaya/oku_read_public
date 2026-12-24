@@ -12,6 +12,7 @@
 #include <functional>
 
 namespace okuread::native_app {
+inline constexpr UINT backend_availability_message=WM_APP+170;
 inline constexpr UINT model_preload_message=WM_APP+142;
 inline constexpr UINT model_residency_message=WM_APP+149;
 inline constexpr UINT model_preparation_message=WM_APP+157;
@@ -35,7 +36,9 @@ class Broker final {
     prototype::ProcessDeadline deadline_;
     std::function<bool()> before_read_;
     std::function<bool()> composition_barrier_;
-    std::thread thread_;
+    std::atomic<unsigned> preferred_{},available_{}; // Zero while probing. Auto is always available afterwards.
+    std::thread thread_,probe_thread_;
+    void probe_workers() noexcept;
     void run() noexcept;
     void post(reading_fixture::RefreshUpdate value);
     void post_preparation(PreparationUpdate value);
@@ -43,7 +46,12 @@ public:
     Broker(HWND owner,std::filesystem::path directory,std::wstring fixture={},unsigned budget=1536,
            std::chrono::milliseconds request_budget=std::chrono::milliseconds(120000),std::function<bool()> before_read={},
            bool keep_models=true,bool preload=false,std::function<bool()> composition_barrier={},prototype::ModelRetention retention={},
-           std::chrono::milliseconds preparation_budget=maximum_preparation,bool extra_models=true);
+           std::chrono::milliseconds preparation_budget=maximum_preparation,bool extra_models=true,unsigned preferred_backend=0);
+    unsigned available_backends() const noexcept { return available_.load(); }
+    void prefer_backend(unsigned value) noexcept {
+        if (fixture_.empty() && preferred_.exchange(value)!=value) ++residency_revision_;
+        wake_.notify_all();
+    }
     ~Broker();
     Broker(const Broker&)=delete;Broker& operator=(const Broker&)=delete;
     void read(RequestToken token,HWND source);

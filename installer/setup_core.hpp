@@ -24,6 +24,18 @@ using Cancel=std::function<bool()>;
 using Progress=std::function<void(const std::wstring&,std::uint64_t,std::uint64_t)>;
 inline void require(bool value,const char* text) { if(!value)throw Error(text); }
 inline void cancelled(const Cancel& cancel) { if(cancel && cancel())throw Cancelled{}; }
+// A machine can have both an older GPU and a supported RTX. Keep this
+// preflight independent of display routing, engine construction and capture.
+template<class Compatible>
+int first_compatible_device(int count,Compatible compatible,const Cancel& cancel) {
+    cancelled(cancel);
+    for(int device=0;device<count;++device) {
+        const bool supported=compatible(device);
+        cancelled(cancel);
+        if(supported)return device;
+    }
+    return -1;
+}
 class Handle {
 public:
     explicit Handle(HANDLE value=nullptr):value_(value){}
@@ -191,7 +203,7 @@ inline void remove_generation(const fs::path& root,const std::string& id) {
         require(++entries<=1024,"An unexpected model generation was preserved.");ordinary_ancestors(entry.path());
         const auto relative=entry.path().lexically_relative(directory).generic_wstring();
         if(entry.is_directory()){folders.push_back(entry.path());continue;}
-        bool owned=relative==L"owner.txt" || relative==L"ready.txt" || relative==L"optional-models.txt" || relative==L"settings-before.txt" || relative==L"settings-after.txt" || relative==L"models/rec/medium/dictionary.bin";
+        bool owned=relative==L"directml-only.txt" || relative==L"owner.txt" || relative==L"ready.txt" || relative==L"optional-models.txt" || relative==L"settings-before.txt" || relative==L"settings-after.txt" || relative==L"models/rec/medium/dictionary.bin";
         for(const auto& asset:assets)owned=owned || relative==asset.relative || relative==std::wstring(asset.relative)+L".part";
         for(const auto& asset:optional_assets)owned=owned || relative==asset.relative || relative==std::wstring(asset.relative)+L".part";
         const auto name=entry.path().filename().wstring();
@@ -270,6 +282,20 @@ struct Transaction {
         if(active==id){if(previous.empty())require(DeleteFileW((root/L"active.txt").c_str())!=FALSE,"Cannot clear the failed asset generation.");else set_active(root,previous,id);}
         else require(active==previous,"A newer model generation was preserved.");
         remove_generation(root,id);fs::remove(root/(id+".active.part"));fs::remove(journal());
+    }
+    // DirectML-only setup can persist an explicit preference without creating
+    // an active CUDA generation. The ordinary rollback restores the old value.
+    void mark_directml_only() {
+        write_new(generation()/L"directml-only.txt",id);
+    }
+    bool directml_only() const {
+        const auto file=generation()/L"directml-only.txt";
+        return fs::exists(file) && small_text(file,32)==id;
+    }
+    void commit_settings_only() {
+        require(active_id(root)==previous,"Another setup changed OkuRead's models.");
+        remove_generation(root,id);
+        fs::remove(journal());
     }
     void commit() {
         require(active_id(root)==id,"The prepared asset generation is not active.");

@@ -3,11 +3,22 @@
 // cuda/ocr_detect_post.cu): 8-connected union-find with atomic CAS and
 // path halving via atomicMin.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0, std430) coherent buffer Labels {
     int labels[];
 };
+
+// Test membership on the immutable detector output. Only parent links
+// require atomics while the workgroups are merging components.
+layout(set = 0, binding = 1, std430) readonly buffer ProbMap {
+    float prob[];
+};
+
+bool member(int i) {
+    float value = prob[i];
+    return value > 0.2 && !isinf(value) && !isnan(value);
+}
 
 layout(push_constant) uniform Params {
     int w;
@@ -42,20 +53,20 @@ void join_nodes(int a, int b) {
 
 void main() {
     int i = int(gl_GlobalInvocationID.x);
-    if (i >= p.w * p.h || atomicOr(labels[i], 0) < 0) {
-        return;
-    }
+    if (i >= p.w * p.h) return;
+    if (!member(i)) return;
     int x = i % p.w;
-    int y = i / p.w;
-    if (x > 0 && atomicOr(labels[i - 1], 0) >= 0) {
-        join_nodes(i, i - 1);
-    }
-    if (y > 0) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            int nx = x + dx;
-            if (nx >= 0 && nx < p.w && atomicOr(labels[i - p.w + dx], 0) >= 0) {
-                join_nodes(i, i - p.w + dx);
-            }
-        }
+    bool left = x > 0 && member(max(0, i - 1));
+    if (left) join_nodes(i, i - 1);
+    if (i < p.w) return;
+
+    // Horizontal links already connect adjacent members in the preceding
+    // row. A run of overlapping 2x2 squares needs just one vertical link.
+    int top = i - p.w;
+    if (member(top)) {
+        if (!left || !member(max(0, top - 1))) join_nodes(i, top);
+    } else {
+        if (x > 0 && member(max(0, top - 1))) join_nodes(i, top - 1);
+        if (x + 1 < p.w && member(top + 1)) join_nodes(i, top + 1);
     }
 }

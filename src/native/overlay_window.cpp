@@ -905,6 +905,7 @@ int Application::run(bool reserved)
     SetPropW(root, L"OkuRead.App.CoverLetters", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(preferences.cover_letters)));
     private_desktop = okuread::prototype::on_isolated_test_desktop();
     SetPropW(root, L"OkuRead.App.AutoHide", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(preferences.auto_hide_controls)));
+    SetPropW(root, L"OkuRead.App.PreferredBackend", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(static_cast<unsigned>(preferences.ocr_engine))));
     auto_properties();
     if (names)
     {

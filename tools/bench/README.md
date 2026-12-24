@@ -570,3 +570,19 @@ Pixels and recognized text travel through local pipes. Reports use numbered
 case IDs for private inputs and retain no filenames, references, recognized
 text or images. The corpus digest covers both the pixels and the references.
 Keep the original input files and evidence local.
+
+
+## Comparing accelerator latency
+
+Use [the GPU worker comparison instructions](../../docs/decisions/0031-portable-gpu-worker.md#reproduce-the-comparisons)
+for generated offscreen inputs. The scripts compare DirectML with TensorRT
+or ncnn Vulkan at the inference boundary and compare two native DirectML
+configurations over a whole page. They need no live desktop or capture.
+
+Keep both workers warm, shuffle a balanced set of adjacent AB and BA pairs
+and record the seed, run order, hardware, driver and build. Use the median
+of the paired speed ratios with quartiles and inspect AB and BA separately.
+Choose a fresh seed for a new trial. Reuse a recorded seed to replay an order.
+Reject comparisons with different workloads or changed reading output.
+Keep inference speed separate from whole-page speed and report cold setup
+separately from repeated reads. No benchmark runs as part of a normal build.

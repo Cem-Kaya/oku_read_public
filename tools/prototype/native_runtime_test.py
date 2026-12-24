@@ -877,11 +877,17 @@ def _case_settings_persist(h: Harness):
         h.wait(lambda: h.prop(h.root, 'OkuRead.App.SettingsOpen'))
         return (h.windows(h.app.pid, 'OkuReadSettings-v1') or [[None]])[0][0]
     def pick(hwnd, control, index):
-        if control in (1103, 1104) and not u.IsWindowVisible(u.GetDlgItem(hwnd, control)):
+        if control in (1103, 1104, 1152) and not u.IsWindowVisible(u.GetDlgItem(hwnd, control)):
             u.SendMessageW(hwnd, 0x0111, 1109, 0)
         item = u.GetDlgItem(hwnd, control)
         u.SendMessageW(item, 0x014e, index, 0)
         u.SendMessageW(hwnd, 0x0111, control | (1 << 16), item)
+    def engine_states(hwnd):
+        return [bool(u.IsWindowEnabled(u.GetDlgItem(hwnd, 1152 + i))) for i in range(5)]
+    def select_engine(hwnd, index):
+        u.SendMessageW(u.GetDlgItem(hwnd, 1152 + index), 0x00f5, 0, 0)  # BM_CLICK
+    def checked_engine(hwnd):
+        return [i for i in range(5) if u.SendMessageW(u.GetDlgItem(hwnd, 1152 + i), 0x00f0, 0, 0)]
     h.inspect('--invoke', '1007')
     hwnd = popup()
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1101), 0x0147, 0, 0) == 6
@@ -891,12 +897,37 @@ def _case_settings_persist(h: Harness):
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1115), 0x00f0, 0, 0) == 1
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1150), 0x00f0, 0, 0) == 1
     assert h.prop(h.root, 'OkuRead.App.CoverLetters') == 1 and h.prop(h.root, 'OkuRead.App.AutoHide') == 1
+    assert h.prop(h.root, 'OkuRead.App.PreferredBackend') == 0
     pick(hwnd, 1101, 7)
     h.wait(lambda: h.settings_file.exists() and b'interval_ms=5000' in h.settings_file.read_bytes())
     text = import_text()
     assert len(text) < 256 and not set(text) - set('abcdefghijklmnopqrstuvwxyz-_=0123456789\n')
-    assert sorted(line.split('=')[0] for line in text.splitlines()[1:]) == ['appearance', 'auto_hide', 'cover_letters', 'extra_models', 'gpu_ms', 'interval_ms', 'memory_ms']
-    assert {'extra_models=1', 'cover_letters=1', 'auto_hide=1'} <= set(text.splitlines())
+    assert sorted(line.split('=')[0] for line in text.splitlines()[1:]) == ['appearance', 'auto_hide', 'cover_letters', 'extra_models', 'gpu_ms', 'interval_ms', 'memory_ms', 'ocr_engine']
+    assert {'extra_models=1', 'cover_letters=1', 'auto_hide=1', 'ocr_engine=automatic'} <= set(text.splitlines())
+    # All choices stay visible. Availability changes enable only compatible engines.
+    u.SendMessageW(hwnd, 0x0111, 1109, 0)
+    h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(hwnd, 1152)))
+    assert [h.text_of(u.GetDlgItem(hwnd, 1152 + i)).split(' (')[0] for i in range(5)] == [
+        'Automatic', 'CUDA/TensorRT', 'DirectML', 'Vulkan', 'CPU']
+    assert checked_engine(hwnd) == [0]
+    avail_msg = h.prop(h.root, 'OkuRead.Test.BackendAvailabilityMessage')
+    assert avail_msg > 0x8000
+    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b10101)
+    u.PostMessageW(h.root, avail_msg, 0, 0)
+    h.wait(lambda: engine_states(hwnd) == [True, False, True, False, True])
+    assert u.IsWindowVisible(u.GetDlgItem(hwnd, 1153))
+    # A disabled CUDA control and a forged selection message both leave Automatic checked.
+    u.SendMessageW(hwnd, 0x0111, 1153, u.GetDlgItem(hwnd, 1153))
+    assert checked_engine(hwnd) == [0] and 'ocr_engine=automatic' in import_text().splitlines()
+    assert 'unavailable' in h.text_of(u.GetDlgItem(hwnd, 1153))
+    h.tab_to(u.GetDlgItem(hwnd, 1152))
+    # Move from Automatic to DirectML and CPU, skipping both disabled radios.
+    for current, expected in [(1152, 2), (1154, 4)]:
+        assert u.PostMessageW(u.GetDlgItem(hwnd, current), 0x0100, 0x28, 0)
+        h.wait(lambda: checked_engine(hwnd) == [expected] and h.focused() == u.GetDlgItem(hwnd, 1152 + expected))
+    h.wait(lambda: b'ocr_engine=cpu\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 4)
+    cpu_hint = h.text_of(u.GetDlgItem(hwnd, 1157))
+    assert 'RAM' in cpu_hint and 'disk' in cpu_hint and 'next read' in cpu_hint
     item = u.GetDlgItem(hwnd, 1110)
     u.SendMessageW(item, 0x00f1, 0, 0)
     u.SendMessageW(hwnd, 0x0111, 1110, item)
@@ -912,6 +943,13 @@ def _case_settings_persist(h: Harness):
     h.app.wait(timeout=9)
     assert h.app.returncode == 0
     h.launch()
+    assert h.prop(h.root, 'OkuRead.App.PreferredBackend') == 4
+    avail_msg = h.prop(h.root, 'OkuRead.Test.BackendAvailabilityMessage')
+    assert avail_msg > 0x8000
+    # Simulate a machine where saved CPU is unavailable before opening Settings.
+    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b00001)
+    u.PostMessageW(h.root, avail_msg, 0, 0)
+    h.wait(lambda: h.prop(h.root, 'OkuRead.App.AvailableBackends') == 1)
     h.inspect('--invoke', '1007')
     hwnd = popup()
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1101), 0x0147, 0, 0) == 7
@@ -920,11 +958,27 @@ def _case_settings_persist(h: Harness):
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1115), 0x00f0, 0, 0) == 0
     assert u.SendMessageW(u.GetDlgItem(hwnd, 1150), 0x00f0, 0, 0) == 0
     assert h.prop(h.root, 'OkuRead.App.CoverLetters') == 0 and h.prop(h.root, 'OkuRead.App.AutoHide') == 0
-    assert {'cover_letters=0', 'auto_hide=0'} <= set(import_text().splitlines())
-    # Role, name, help, keyboard path and announcements of the new checkbox. It
-    # toggles twice (Space, Enter), so the saved off choice is kept.
+    assert {'cover_letters=0', 'auto_hide=0', 'ocr_engine=cpu'} <= set(import_text().splitlines())
+    # Role, name, help, keyboard path and announcements of the checkbox. It
+    # toggles twice (Space, Enter), so the saved off choice is kept, and an
+    # unrelated change must not clobber an unavailable saved OCR engine.
     h.inspect('--settings-option', '1150')
     h.wait(lambda: h.prop(h.root, 'OkuRead.App.AutoHide') == 0 and b'auto_hide=0\n' in h.settings_file.read_bytes())
+    assert 'ocr_engine=cpu' in import_text().splitlines()
+    u.SendMessageW(hwnd, 0x0111, 1109, 0)
+    h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(hwnd, 1152)))
+    assert engine_states(hwnd) == [True, False, False, False, False] and checked_engine(hwnd) == [0]
+    assert 'CPU is not available' in h.text_of(u.GetDlgItem(hwnd, 1157))
+    # Async compatibility update restores the saved CPU selection while open.
+    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', 0b11111)
+    u.PostMessageW(h.root, avail_msg, 0, 0)
+    h.wait(lambda: all(engine_states(hwnd)) and checked_engine(hwnd) == [4])
+    assert 'RAM' in h.text_of(u.GetDlgItem(hwnd, 1157))
+    select_engine(hwnd, 2)
+    h.wait(lambda: b'ocr_engine=directml\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 2)
+    select_engine(hwnd, 0)
+    h.wait(lambda: b'ocr_engine=automatic\n' in h.settings_file.read_bytes() and h.prop(h.root, 'OkuRead.App.PreferredBackend') == 0)
+    u.SetPropW(h.root, 'OkuRead.Test.AvailableBackends', None)
     u.PostMessageW(hwnd, 0x0111, 1105, 0)
     h.wait(lambda: not h.prop(h.root, 'OkuRead.App.SettingsOpen'))
     h.inspect('--toolbar', '0', '1', '1')
@@ -959,28 +1013,12 @@ def _case_settings_screenshots(h: Harness):
         rect = w.RECT()
         assert u.GetWindowRect(hwnd, c.byref(rect))
         return rect
-    def shown_texts(hwnd):
-        found = []
-        @h.callback
-        def visit(child, _):
-            if u.IsWindowVisible(child):
-                found.append(h.text_of(child))
-            return True
-        u.EnumChildWindows(hwnd, visit, 0)
-        return found
     def open_option():
         h.inspect('--invoke', '1007')
         hwnd = popup()
-        closed = frame(hwnd)
-        was_closed = not u.IsWindowVisible(u.GetDlgItem(hwnd, 1117))
-        if was_closed:
-            assert 'Screenshots' not in shown_texts(hwnd)
-            u.SendMessageW(hwnd, 0x0111, 1109, 0)
         assert u.IsWindowVisible(u.GetDlgItem(hwnd, 1117)) and u.IsWindowVisible(u.GetDlgItem(hwnd, 1118))
-        assert 'Screenshots' in shown_texts(hwnd)
+        assert not u.IsWindowVisible(u.GetDlgItem(hwnd, 1006)) and not u.IsWindowVisible(u.GetDlgItem(hwnd, 1152))
         opened, option, hint = frame(hwnd), frame(u.GetDlgItem(hwnd, 1117)), frame(u.GetDlgItem(hwnd, 1118))
-        if was_closed:
-            assert abs((opened.right - opened.left) - (closed.right - closed.left)) <= (closed.right - closed.left) // 20
         assert opened.left <= option.left and option.right <= opened.right and option.bottom <= hint.top + 2
         return hwnd
     def close_settings(hwnd):
@@ -1300,7 +1338,7 @@ def _case_reflow_or_theme(h: Harness):
             nonlocal help_row
             name = c.create_unicode_buffer(256)
             u.SendMessageW(hwnd, 0x000d, len(name), c.addressof(name))
-            if name.value.startswith('Models move from GPU'):
+            if name.value.startswith('Timers start after the last read.'):
                 help_row = hwnd
             return True
         u.EnumChildWindows(popup, find_help, 0)

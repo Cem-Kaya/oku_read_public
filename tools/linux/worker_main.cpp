@@ -3,6 +3,11 @@
 // Fixture tool only: CPU BGRA file input is for offscreen testing and is not
 // the Omarchy Wayland/DMA-BUF capture interface (decision 0002).
 #include "ocr_pipeline.hpp"
+#ifndef OKUREAD_USE_CPU
+#include "model_pins.hpp"
+#else
+#include <sys/resource.h>
+#endif
 #include "snapshot_native.hpp"
 #include "worker_snapshot_wire.hpp"
 #include <cerrno>
@@ -86,7 +91,13 @@ int main(int argc, char** argv) {
     } wire_guard{wire_fd};
 
     using namespace okuread;
+#ifdef OKUREAD_USE_CPU
+    // Lower only this worker's scheduling priority. Never raise inherited nice.
+    (void)::nice(5);
+#else
     using namespace okuread::vulkan;
+#endif
+    using namespace okuread::gpu_ocr;
 
     // Pre-scan --session / --request best-effort so argument-parsing failures
     // still carry the caller's request token when supplied.
@@ -107,10 +118,12 @@ int main(int argc, char** argv) {
     }
     try {
         OcrPipelineConfig cfg;
+#ifndef OKUREAD_USE_CPU
         std::filesystem::path manifest_path;
         std::string manifest_sha256;
         std::string det_key = "det/medium";
         std::string rec_key = "rec/medium";
+#endif
         std::filesystem::path bgra_path;
         int desktop_x = 0, desktop_y = 0, width = 0, height = 0, scale = 2;
         bool normalize_labels = true;
@@ -122,6 +135,14 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::invalid_argument(std::string("Missing value for ") + flag);
                 return argv[++i];
             };
+#ifdef OKUREAD_USE_CPU
+            if (arg == "--models") {
+                const std::filesystem::path root(next("--models"));
+                cfg.detector=root/"det/medium/inference.onnx";
+                cfg.recognizer=root/"rec/medium/inference.onnx";
+                cfg.dictionary=root/"rec/medium/dictionary.bin";
+            }
+#else
             if (arg == "--manifest") manifest_path = next("--manifest");
             else if (arg == "--manifest-sha256") manifest_sha256 = std::string(next("--manifest-sha256"));
             else if (arg == "--det-key") det_key = std::string(next("--det-key"));
@@ -132,6 +153,7 @@ int main(int argc, char** argv) {
             else if (arg == "--rec-bin") cfg.rec_bin = next("--rec-bin");
             else if (arg == "--dict") cfg.dictionary = next("--dict");
             else if (arg == "--allow-unpinned-models") cfg.allow_unpinned_models = true;
+#endif
             else if (arg == "--bgra") bgra_path = next("--bgra");
             else if (arg == "--x") desktop_x = parse_int_strict(next("--x"), "--x");
             else if (arg == "--y") desktop_y = parse_int_strict(next("--y"), "--y");
@@ -141,10 +163,15 @@ int main(int argc, char** argv) {
             else if (arg == "--session") session = parse_u64_strict(next("--session"), "--session");
             else if (arg == "--request") request = parse_u64_strict(next("--request"), "--request");
             else if (arg == "--no-normalize-labels") normalize_labels = false;
+#ifndef OKUREAD_USE_CPU
             else if (arg == "--fp32") cfg.fp16 = false;
+#endif
             else if (arg == "--self-decode-check") self_decode_check = true;
             else if (arg == "--backend") {
                 const auto b = next("--backend");
+#ifdef OKUREAD_USE_CPU
+                if (b != "cpu") throw std::invalid_argument("This worker only supports CPU OCR.");
+#else
                 if (b == "vulkan-gpu") {
                     cfg.vulkan_preference = DevicePreference::gpu_only;
                     cfg.inference_backend = InferenceBackend::vulkan_gpu;
@@ -157,6 +184,7 @@ int main(int argc, char** argv) {
                 } else {
                     throw std::invalid_argument("Unknown backend: " + std::string(b));
                 }
+#endif
             } else {
                 throw std::invalid_argument("Unknown option: " + std::string(arg));
             }
@@ -166,7 +194,7 @@ int main(int argc, char** argv) {
             width < 1 || height < 1 || width > 16384 || height > 16384 ||
             (scale != 1 && scale != 2)) {
             throw std::invalid_argument(
-                "Invalid worker arguments: require --bgra, --dict, valid --width/--height (1..16384), --scale 1|2.");
+                "Invalid worker arguments: require --bgra, verified models, valid --width/--height (1..16384), --scale 1|2.");
         }
         const std::uint64_t expected_bytes_u64 =
             static_cast<std::uint64_t>(width) * static_cast<std::uint64_t>(height) * 4ULL;
@@ -176,9 +204,16 @@ int main(int argc, char** argv) {
         }
         const std::size_t expected_bytes = static_cast<std::size_t>(expected_bytes_u64);
 
+#ifndef OKUREAD_USE_CPU
+        if (!cfg.allow_unpinned_models) {
+            if (manifest_path.empty() || (!manifest_sha256.empty() && manifest_sha256 != kManifestSha256))
+                throw std::runtime_error("Use the pinned manifest or explicitly allow development models.");
+            manifest_sha256 = kManifestSha256;
+        }
         if (!manifest_path.empty()) {
             load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256);
         }
+#endif
         std::ifstream f(bgra_path, std::ios::binary | std::ios::ate);
         if (!f) throw std::runtime_error("Cannot open BGRA fixture: " + bgra_path.string());
         const auto pos = f.tellg();
@@ -187,6 +222,12 @@ int main(int argc, char** argv) {
         }
         f.seekg(0);
         std::vector<std::uint8_t> pixels(expected_bytes);
+#ifdef OKUREAD_USE_CPU
+        struct Clear {
+            std::vector<std::uint8_t>& data;
+            ~Clear() { explicit_bzero(data.data(),data.size()); }
+        } clear{pixels};
+#endif
         if (!f.read(reinterpret_cast<char*>(pixels.data()), static_cast<std::streamsize>(expected_bytes))) {
             throw std::runtime_error("Incomplete read from BGRA fixture.");
         }

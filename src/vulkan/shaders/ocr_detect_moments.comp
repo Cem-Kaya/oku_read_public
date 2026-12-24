@@ -4,7 +4,7 @@
 // signed 64-bit integer moments using paired 32-bit atomicAdd so no
 // VK_KHR_shader_atomic_int64 extension is required.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct Component {
     int n;

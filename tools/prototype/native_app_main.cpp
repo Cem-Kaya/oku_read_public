@@ -214,7 +214,13 @@ struct Runtime {
                     while(GetPropW(root,L"OkuRead.Test.CaptureDrainHold") && GetTickCount64()<until)Sleep(1);
                 }
                 return flushed;
-            },app->preferences.retention(),config.isolated?std::chrono::milliseconds(config.timeout):okuread::native_app::maximum_preparation,app->preferences.extra_models);
+            },app->preferences.retention(),config.isolated?std::chrono::milliseconds(config.timeout):okuread::native_app::maximum_preparation,app->preferences.extra_models,
+            config.fixture.empty()?static_cast<unsigned>(app->preferences.ocr_engine):0U);
+        if(config.isolated)SetPropW(root,L"OkuRead.Test.BackendAvailabilityMessage",reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(backend_availability_message)));
+        {
+            const auto initial_override=config.isolated?static_cast<unsigned>(reinterpret_cast<UINT_PTR>(GetPropW(root,L"OkuRead.Test.AvailableBackends"))):0U;
+            app->ocr_engines_available(initial_override?(initial_override&okuread::prototype::all_ocr_engines_mask):broker->available_backends());
+        }
         registration.start(app->preferences.shortcuts,[this](unsigned id,Shortcut key){return acquire_shortcut(id,key);});
         shortcuts=registration.mask();
         if(!config.isolated){
@@ -483,6 +489,13 @@ struct Runtime {
         if(message==okuread::native_ui::preparation_cancel_message){app->cancel_preparation();return true;}
         if(message==okuread::native_ui::preparation_focus_strip_message){app->focus_strip_from_setup();return true;}
         if(message==model_residency_message && wp<=2){app->model_location(static_cast<unsigned>(wp));return true;}
+        if(message==backend_availability_message){
+            const auto override_mask=config.isolated?static_cast<unsigned>(reinterpret_cast<UINT_PTR>(GetPropW(root,L"OkuRead.Test.AvailableBackends"))):0U;
+            const auto mask=override_mask?(override_mask&okuread::prototype::all_ocr_engines_mask)
+                :(broker?broker->available_backends():okuread::prototype::default_ocr_engines_mask);
+            app->ocr_engines_available(mask);
+            return true;
+        }
         if(message==model_preload_message){
             // A delayed idle announcement must not replace an active read,
             // retained snapshot or failure status. All accessibility events
@@ -628,6 +641,12 @@ struct Runtime {
             }
         };
         h.extra_models=[this](bool enabled){if(broker)broker->extra_models(enabled);};
+        h.prefer_backend=[this](unsigned value){if(broker && config.fixture.empty())broker->prefer_backend(value);};
+        h.available_backends=[this]{
+            const auto override_mask=config.isolated?static_cast<unsigned>(reinterpret_cast<UINT_PTR>(GetPropW(root,L"OkuRead.Test.AvailableBackends"))):0U;
+            if(override_mask)return override_mask&okuread::prototype::all_ocr_engines_mask;
+            return broker?broker->available_backends():okuread::prototype::default_ocr_engines_mask;
+        };
         h.capture_changed=[this]{capture_changed();};
         // Report an issue (decision 0027). The real runtime only: a private
         // desktop or fixture never reaches a capture.

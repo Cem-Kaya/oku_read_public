@@ -6,7 +6,7 @@ OkuRead makes text in screen images available to screen readers. It creates a
 whole-screen OCR snapshot and can display replacement text at its source
 positions. Reading text remains available when replacement text is hidden.
 
-[Download the Windows installer](https://github.com/Cem-Kaya/oku_read_public/releases)
+[Download the Windows installer or portable ZIP](https://github.com/Cem-Kaya/oku_read_public/releases)
 or [report a problem](https://github.com/Cem-Kaya/oku_read_public/issues).
 
 [Website](https://okuread.okuflow.com/) · [Privacy](https://okuread.okuflow.com/privacy/) · [License](https://okuread.okuflow.com/license/)
@@ -17,12 +17,23 @@ for its review and availability in the WinGet catalog.
 
 ## Install
 
-The MSI installs for the current user. Setup downloads verified PP-OCRv6 Medium
-models and, by default, optional Tiny and Small models without requiring a GPU.
-The first requested read prepares TensorRT engines locally and offline for the
-computer's NVIDIA GPU. Internet access is required during setup; models are not
-bundled in the MSI. If an optional model cannot be downloaded, setup still
-completes and OkuRead uses Medium.
+Choose a package for your Windows 11 PC. Open **Settings → System → About**
+in Windows to check your system type.
+
+| Package | When to use it | Available OCR engines |
+| --- | --- | --- |
+| x64 MSI | Install or upgrade on an Intel or AMD PC. Recommended for NVIDIA RTX. | CUDA with TensorRT, DirectML, Vulkan, CPU |
+| x64 portable ZIP | Run from an extracted folder on an Intel or AMD PC. | DirectML, Vulkan, CPU |
+| ARM64 portable ZIP | Run on Windows on Arm. This build still needs testing on an Arm device. | DirectML, CPU |
+
+For a ZIP, extract the entire archive into a new folder and start
+`oku_read.exe`. Keep its files together. Quit any running copy of OkuRead
+first. Portable and installed copies use settings in the same Windows profile.
+
+The MSI installs for the current user. All three packages include offline
+Medium models. On compatible NVIDIA systems, setup also downloads and
+verifies CUDA models, including optional Tiny and Small models by default.
+The first CUDA read prepares missing TensorRT engines locally.
 
 Setup closes a running OkuRead from its own installation folder before updating,
 repairing or removing it. After a successful interactive setup, the checked
@@ -49,18 +60,28 @@ retain their own license terms, which are included in the installation.
 
 ## Requirements and current limits
 
-- 64-bit Windows and a supported NVIDIA RTX GPU with a compatible CUDA 12.9+ driver.
+- Windows 11 with Windows Graphics Capture and a working display driver.
+  The CPU engine also requires screen capture support.
+- DirectML needs Direct3D 12, Shader Model 6 and FP16 support. Vulkan needs a
+  compatible driver with support for sharing images with Direct3D 11.
+- CUDA with TensorRT needs a compatible NVIDIA RTX GPU and driver.
 - Hybrid laptop support remains experimental. The built-in panel can
-  stay connected to Intel or AMD graphics. OkuRead asks Windows to deliver
+  stay connected to Intel or AMD graphics. The CUDA engine asks Windows to deliver
   the screen image to the NVIDIA GPU for recognition. This still needs a
   live check on a laptop with both GPUs. If any enabled display fails,
   OkuRead reports the failure and preserves the last completed snapshot.
 - Starting with 0.2.33, the installer includes the native TensorRT files
   for RTX 20, 30, 40 and 50 series GPUs, including the RTX 5070 Ti.
-  Hardware testing so far covers the RTX 4090.
+  GPU tests so far cover the RTX 4090. Other GPU families and native ARM64
+  still need device testing.
 
 ## Use
 
+- **Settings → Advanced → OCR engine** lets you select a compatible engine.
+  Unavailable choices are disabled. Automatic tries the engines in the order
+  listed for your package.
+- **Settings → Include OkuRead text in screenshots** lets screenshots and
+  screen sharing include the overlay. This setting resets when you quit.
 - **Ctrl+Alt+G** opens a new snapshot or closes the current overlay by default.
 - **Refresh:** take a whole-screen snapshot without selecting an app. With Auto
   off this runs once. With Auto on, the configured timer continues. If a
@@ -73,7 +94,7 @@ retain their own license terms, which are included in the installation.
   run one at a time; actual speed depends on the GPU and screen content.
 - **Settings → Start with Windows:** opt in to starting in the tray. Models stay
   unloaded until the first explicit read.
-- **Settings → Use extra models for faster reading:** on by default. Uses the
+- **Settings → Use extra models for faster reading:** on by default for CUDA. Uses the
   smaller Tiny/Small models alongside Medium and more GPU memory; off uses the
   Medium-only path. Reading can differ slightly between the two.
 - **Settings → Cover original letters:** on by default. Draws a fill behind the
@@ -123,7 +144,8 @@ For a reading check, keep one snapshot unchanged for at least 60 seconds.
 
 Screen capture and OCR processing stay on the computer. The application runtime
 makes no network requests and does not save captured images, recognized text or
-product logs by default. Setup downloads the model files. Report an issue opens
+product logs by default. CPU mode briefly holds a copy of the captured image
+in system memory. Setup downloads models for CUDA when needed. Report an issue opens
 your browser, which sends the drafted details to GitHub. Its picture stays on the
 clipboard unless you paste it. GitHub issues are public. See the
 [privacy policy](PRIVACY.md) for details, including how to control screenshots.
@@ -140,6 +162,8 @@ This repository holds the OkuRead source code and the official Windows
 installers. OkuRead builds on 64-bit Windows with Visual Studio 2022 or 2026 (MSVC),
 CMake, Ninja and Python 3.11+. The NVIDIA application build also needs a global
 CUDA Toolkit (12.9+, via `CUDA_PATH`) and TensorRT SDK (via `TENSORRT_ROOT`).
+See the [Windows and Linux OCR backend guide](docs/decisions/0031-portable-gpu-worker.md)
+for build requirements, benchmarks and hardware limits.
 The `msvc-cpu` preset builds and tests the core and Win32 front end without either.
 
 The CMake presets write build output under `.work/build/<preset>` inside the

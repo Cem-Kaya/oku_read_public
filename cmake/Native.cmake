@@ -3,6 +3,10 @@
 # Zero CUDA, TensorRT, or Qt dependencies.
 # Note: oku_read_native_decoder static library is defined unconditionally in cmake/Core.cmake.
 
+add_library(oku_read_monitors STATIC src/prototype/monitor_inventory.cpp)
+target_link_libraries(oku_read_monitors PUBLIC oku_read_core user32 windowsapp)
+target_include_directories(oku_read_monitors PUBLIC src/prototype)
+
 add_library(oku_read_raster STATIC
   src/raster/glyph_fit.cpp
   src/raster/glyph_coverage.cpp

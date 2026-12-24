@@ -2,7 +2,7 @@
 // Pass 1 of Vulkan detector post-processing (counterpart of probabilityStatus + init
 // in cuda/ocr_detect_post.cu). Pure shared-memory reduction, subgroup-size agnostic.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct DetectionStatus {
     int eligible;
@@ -44,9 +44,9 @@ layout(push_constant) uniform Params {
     int n;
 } p;
 
-shared int s_above[256];
-shared int s_inv[256];
-shared float s_max[256];
+shared int s_above[gl_WorkGroupSize.x];
+shared int s_inv[gl_WorkGroupSize.x];
+shared float s_max[gl_WorkGroupSize.x];
 
 bool is_finite_f(float v) {
     return !isnan(v) && !isinf(v);
@@ -64,21 +64,27 @@ void main() {
     if (inside) {
         bool is_active = finite && value > 0.2;
         labels[i] = is_active ? i : -1;
-        Component c;
-        c.n = 0;
-        c.score = 0.0;
-        c.x_lo = 0u; c.x_hi = 0u;
-        c.y_lo = 0u; c.y_hi = 0u;
-        c.xx_lo = 0u; c.xx_hi = 0u;
-        c.yy_lo = 0u; c.yy_hi = 0u;
-        c.xy_lo = 0u; c.xy_hi = 0u;
-        c.c = 1.0; c.s = 0.0;
-        c.u0_bits = floatBitsToInt(1e20);
-        c.u1_bits = floatBitsToInt(-1e20);
-        c.v0_bits = floatBitsToInt(1e20);
-        c.v1_bits = floatBitsToInt(-1e20);
-        c.pad0 = 0; c.pad1 = 0;
-        comps[i] = c;
+        // Only an active pixel can become a root. All later passes
+        // check the count or label before reading any other field.
+        if (!is_active) {
+            comps[i].n = 0;
+        } else {
+            Component c;
+            c.n = 0;
+            c.score = 0.0;
+            c.x_lo = 0u; c.x_hi = 0u;
+            c.y_lo = 0u; c.y_hi = 0u;
+            c.xx_lo = 0u; c.xx_hi = 0u;
+            c.yy_lo = 0u; c.yy_hi = 0u;
+            c.xy_lo = 0u; c.xy_hi = 0u;
+            c.c = 1.0; c.s = 0.0;
+            c.u0_bits = floatBitsToInt(1e20);
+            c.u1_bits = floatBitsToInt(-1e20);
+            c.v0_bits = floatBitsToInt(1e20);
+            c.v1_bits = floatBitsToInt(-1e20);
+            c.pad0 = 0; c.pad1 = 0;
+            comps[i] = c;
+        }
     }
 
     s_above[lid] = above ? 1 : 0;
@@ -86,7 +92,7 @@ void main() {
     s_max[lid] = (inside && !invalid) ? value : 0.0;
     barrier();
 
-    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+    for (uint stride = gl_WorkGroupSize.x / 2u; stride > 0u; stride >>= 1u) {
         if (lid < stride) {
             s_above[lid] += s_above[lid + stride];
             s_inv[lid] |= s_inv[lid + stride];

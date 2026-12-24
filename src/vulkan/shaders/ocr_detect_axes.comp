@@ -1,9 +1,11 @@
 #version 450
 // Pass 4 of Vulkan detector post-processing (counterpart of axes() in
 // cuda/ocr_detect_post.cu). Computes each component's principal axis using
-// high-precision double moments reconstructed from (lo, hi) pairs.
+// integer moments. Keep the subtractions exact even on devices without
+// shaderFloat64 or shaderInt64. Maps are at most 960 x 960, so each
+// first moment fits int32 and n * sum(dx*dy) fits signed 64 bits.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct Component {
     int n;
@@ -26,8 +28,23 @@ layout(push_constant) uniform Params {
     int n;
 } p;
 
-double from_s64(uint lo, uint hi) {
-    return double(int(hi)) * 4294967296.0 + double(lo);
+uvec2 subtract64(uvec2 a, uvec2 b) {
+    return uvec2(a.x - b.x, a.y - b.y - uint(a.x < b.x));
+}
+
+uvec2 centered(uint n, uvec2 moment, int x, int y) {
+    uint hi, lo;
+    umulExtended(moment.x, n, hi, lo);
+    int productHi, productLo;
+    imulExtended(x, y, productHi, productLo);
+    return subtract64(uvec2(lo, hi + moment.y * n), uvec2(productLo, productHi));
+}
+
+float as_float(uvec2 value) {
+    bool negative = int(value.y) < 0;
+    uvec2 mag = negative ? subtract64(uvec2(0), value) : value;
+    float magnitude = float(mag.y) * 4294967296.0 + float(mag.x);
+    return negative ? -magnitude : magnitude;
 }
 
 void main() {
@@ -35,16 +52,16 @@ void main() {
     if (i >= p.n || comps[i].n < 9) {
         return;
     }
-    double count = double(comps[i].n);
-    double x = from_s64(comps[i].x_lo, comps[i].x_hi);
-    double y = from_s64(comps[i].y_lo, comps[i].y_hi);
-    double xx = from_s64(comps[i].xx_lo, comps[i].xx_hi);
-    double yy = from_s64(comps[i].yy_lo, comps[i].yy_hi);
-    double xy = from_s64(comps[i].xy_lo, comps[i].xy_hi);
-
-    double num = 2.0 * (xy - x * y / count);
-    double den = (xx - x * x / count) - (yy - y * y / count);
-    float a = 0.5 * atan(float(num), float(den));
+    uint count = uint(comps[i].n);
+    int x = int(comps[i].x_lo), y = int(comps[i].y_lo);
+    uvec2 xx = centered(count, uvec2(comps[i].xx_lo, comps[i].xx_hi), x, x);
+    uvec2 yy = centered(count, uvec2(comps[i].yy_lo, comps[i].yy_hi), y, y);
+    uvec2 xy = centered(count, uvec2(comps[i].xy_lo, comps[i].xy_hi), x, y);
+    // The common positive factor count cancels in atan2. An isotropic
+    // component has no preferred direction, so keep its axes upright.
+    float num = 2.0 * as_float(xy);
+    float den = as_float(subtract64(xx, yy));
+    float a = (num == 0.0 && den == 0.0) ? 0.0 : 0.5 * atan(num, den);
     comps[i].c = cos(a);
     comps[i].s = sin(a);
 }

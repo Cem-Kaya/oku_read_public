@@ -1,7 +1,8 @@
 #include "capture.hpp"
 #include "pipeline.hpp"
 #include "verified_cache.hpp"
-#include "protocol.hpp"
+#include "worker_channel.hpp"
+#include "accelerator.hpp"
 #include "worker_word_wire.hpp"
 #include "isolated_desktop.hpp"
 #include "read_failure.hpp"
@@ -37,47 +38,6 @@ void trace_worker_exception(std::string_view message) noexcept {
         out<<"{\"event\":\"worker_exception_identity\",\"cuda_error\":"<<static_cast<int>(cudaPeekAtLastError())<<",\"sha256\":\""<<digest<<"\"}\n";
     } catch(...) { }
 }
-bool exact_read(void* output,DWORD bytes) {
-    auto* cursor=static_cast<std::byte*>(output);
-    while(bytes) { DWORD n{};if(!ReadFile(GetStdHandle(STD_INPUT_HANDLE),cursor,bytes,&n,nullptr) || !n)return false;cursor+=n;bytes-=n; }return true;
-}
-class Channel {
-public:
-    void send(ipc::Kind kind,const ipc::Writer& writer) {
-        const auto bytes=ipc::packet(kind,writer);std::lock_guard lock(mutex_);size_t offset{};
-        while(offset<bytes.size()) {
-            DWORD n{};if(!WriteFile(GetStdHandle(STD_OUTPUT_HANDLE),bytes.data()+offset,static_cast<DWORD>(bytes.size()-offset),&n,nullptr) || !n)ExitProcess(0);
-            offset+=n;
-        }
-    }
-    void message(ipc::Kind kind,RequestToken token,const std::string& text) { ipc::Writer w;w.token(token);w.text(text);send(kind,w); }
-private:std::mutex mutex_;
-};
-struct Commands {
-    std::mutex mutex;std::condition_variable cv;std::optional<ipc::Command> pending;
-    std::atomic<std::uint64_t> generation{};std::atomic<bool> quit{},keep{true},keep_memory{},purge{},release_targets{};std::atomic<bool> extra_models{true};std::atomic<unsigned> budget_mib{1536};bool reconfigure{};RequestToken residency_token{};
-    void read() {
-        for(;;) {
-            ipc::Header header{};if(!exact_read(&header,sizeof(header)))break;
-            if(header.magic!=ipc::magic || header.bytes!=28)ExitProcess(2);
-            std::array<std::byte,28> bytes{};if(!exact_read(bytes.data(),static_cast<DWORD>(bytes.size())))break;
-            const auto cmd=ipc::command(static_cast<ipc::Kind>(header.kind),bytes);
-            std::lock_guard lock(mutex);
-            if(cmd.kind==ipc::Kind::quit) { ++generation;quit=true;pending.reset();cv.notify_one();return; }
-            if(cmd.kind==ipc::Kind::cancel) { ++generation;purge=true;pending.reset(); }
-            // The overlay session ended (Close, Pause, desktop change or a
-            // cancelled read): drop capture targets. Not a request; no reply.
-            else if(cmd.kind==ipc::Kind::preload && cmd.parameter==0xf101) { release_targets=true; }
-            else if(cmd.kind==ipc::Kind::residency) {
-                const auto options=ipc::ResidencyOptions::decode(cmd.parameter);
-                keep=options.gpu;keep_memory=options.memory;extra_models=options.extra_models;budget_mib=options.budget_mib;
-                residency_token=cmd.token;reconfigure=true;
-            } else { ++generation;pending=cmd; }
-            cv.notify_one();
-        }
-        std::lock_guard lock(mutex);quit=true;++generation;pending.reset();cv.notify_one();
-    }
-};
 struct Models { std::unique_ptr<Pipeline> pipeline;std::uint64_t observed_bytes{}; };
 void model_memory_trace(const char* event,const std::array<size_t,4>& bytes,std::uint64_t admitted=0,size_t budget=0){
     if(!verified::flag(L"OKUREAD_TEST_MODEL_MEMORY"))return;
@@ -146,15 +106,29 @@ void rectangle(ipc::Writer& w,Rect r) { w.value(r.x);w.value(r.y);w.value(r.widt
 int serve(DWORD,bool generated_capture=false) {
     if(generated_capture && !on_isolated_test_desktop())return 77;
     winrt::init_apartment(winrt::apartment_type::multi_threaded);Channel channel;Commands commands;
-    std::thread input([&] { try { commands.read(); } catch(...) { ExitProcess(2); } });
-    struct Join { Commands& commands;std::thread& input;~Join() {
-        commands.quit=true;++commands.generation;
-        // Cancellation in the gap before ReadFile is not queued for that call.
-        // Keep cancelling until the reader is terminal, then join it.
-        if(input.joinable()){while(WaitForSingleObject(input.native_handle(),1)==WAIT_TIMEOUT)CancelSynchronousIo(input.native_handle());input.join();}
-    } } join{commands,input};
+    std::unique_ptr<Capture> capture;
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+    // Only this pre-read step may decline the route. No models, frames or
+    // capture sessions exist, and the broker has sent no commands yet.
+    if(!generated_capture) {
+#ifdef OKUREAD_INSTALLED_LAYOUT
+        // A driver can be added after setup skipped CUDA. Keep
+        // reading with the bundled worker until Repair provisions CUDA.
+        if(!std::filesystem::exists(installation::user_root()/L"assets/active.txt"))
+            return accelerator::unavailable;
+#endif
+        try {
+            capture=std::make_unique<Capture>();
+            (void)capture->inventory();
+        } catch(const std::runtime_error& e) {
+            if(accelerator::unsupported_cuda(e.what()))return accelerator::unavailable;
+            throw;
+        }
+    }
+#endif
+    CommandReader reader(commands);
     channel.message(ipc::Kind::ready,{},"Ready. Capture and OCR are stopped.");
-    std::unique_ptr<Capture> capture;std::map<int,Models> models;bool model_policy=true;
+    std::map<int,Models> models;bool model_policy=true;
     // Default: a new capture target per read. Keeping targets for one overlay
     // session (decision 0022) stays off until its release paths have tests on
     // real targets, captured frames are checked against the barrier time, and
@@ -198,6 +172,10 @@ int serve(DWORD,bool generated_capture=false) {
                 }
             }
             if(!commands.pending)continue;command=*commands.pending;commands.pending.reset();generation=commands.generation;
+        }
+        if(command.kind==ipc::Kind::cancel) {
+            channel.message(ipc::Kind::cancelled,command.token,"Request cancelled.");
+            continue;
         }
         const Cancel cancel=[&] { return commands.quit || commands.generation!=generation; };
         const Progress progress=[&](const std::string& status) { if(!cancel())channel.message(ipc::Kind::status,command.token,status); };
@@ -378,7 +356,7 @@ int serve(DWORD,bool generated_capture=false) {
             return entry.second.observed_bytes+capture->retained_image_bytes(entry.first)>budget;
         })))capture->release_owned_buffers();
         if(!commands.keep || std::any_of(models.begin(),models.end(),[&](const auto& entry) { return entry.second.observed_bytes>budget; })) {
-            clear_models(models);capture.reset();channel.message(ipc::Kind::status,{},"GPU models released under the residency preference. No background OCR is running.");
+            clear_models(models);capture.reset();channel.message(ipc::Kind::status,{},ipc::models_released);
         }
     }
     return 0;
@@ -635,6 +613,15 @@ int wmain(int argc,wchar_t** argv) {
     // to the separate offline diagnostic executable, even with inherited flags.
     SetEnvironmentVariableW(L"OKUREAD_TEST_BUCKET_TRACE",nullptr);
     try {
+        if(argc==2 && std::wstring_view(argv[1])==L"--probe") {
+#ifdef OKUREAD_INSTALLED_LAYOUT
+            if(!std::filesystem::exists(installation::user_root()/L"assets/active.txt"))
+                return accelerator::unavailable;
+#endif
+            winrt::init_apartment(winrt::apartment_type::multi_threaded);
+            Capture capture;
+            return capture.inventory().empty()?accelerator::unavailable:0;
+        }
         if(argc==2 && std::wstring_view(argv[1])==L"--private-generated-capture")return serve(0,true);
         if(argc==3 && std::wstring_view(argv[1])==L"--private-image-file")return private_file_worker(argv[2]);
         if(argc==2 && std::wstring_view(argv[1])==L"--offscreen-self-test")return offscreen_self_test();

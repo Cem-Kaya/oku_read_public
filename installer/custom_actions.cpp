@@ -72,15 +72,15 @@ fs::path assets_root(HANDLE token) {
     fs::path result=fs::path(value)/L"OkuRead/assets";CoTaskMemFree(value);ordinary_ancestors(result);return result;
 }
 struct Context {
-    std::string id;fs::path root,application;std::wstring sid;bool interactive{},prepare_gpu{},extra_models{true},save_extra_models{},keep_plans{};
+    std::string id;fs::path root,application;std::wstring sid;bool interactive{},prepare_gpu{},extra_models{true},save_extra_models{},keep_plans{},cuda_assets{};
 };
 Context context(MSIHANDLE session) {
     const auto value=property(session,L"CustomActionData");std::vector<std::wstring> fields;size_t offset{};
     for(size_t i=0;i<=value.size();++i)if(i==value.size() || value[i]==L'\n'){fields.push_back(value.substr(offset,i-offset));offset=i+1;}
-    require(fields.size()==9 && (fields[8]==L"0" || fields[8]==L"1") && (fields[7]==L"0" || fields[7]==L"1") && (fields[6]==L"0" || fields[6]==L"1") && (fields[4]==L"0" || fields[4]==L"1") && (fields[5]==L"0" || fields[5]==L"1"),"Invalid installer transaction data.");
+    require(fields.size()==10 && (fields[9]==L"0" || fields[9]==L"1") && (fields[8]==L"0" || fields[8]==L"1") && (fields[7]==L"0" || fields[7]==L"1") && (fields[6]==L"0" || fields[6]==L"1") && (fields[4]==L"0" || fields[4]==L"1") && (fields[5]==L"0" || fields[5]==L"1"),"Invalid installer transaction data.");
     require(fields[0].size()==32 && fields[0].find_first_not_of(L"0123456789abcdef")==std::wstring::npos,"Invalid installer transaction identity.");
     std::string id;for(const auto c:fields[0])id.push_back(static_cast<char>(c));
-    Context c{std::move(id),fields[1],fields[2],fields[3],fields[4]==L"1",fields[5]==L"1",fields[6]==L"1",fields[7]==L"1",fields[8]==L"1"};
+    Context c{std::move(id),fields[1],fields[2],fields[3],fields[4]==L"1",fields[5]==L"1",fields[6]==L"1",fields[7]==L"1",fields[8]==L"1",fields[9]==L"1"};
     require(installation::generation_id(c.id),"Invalid installer transaction identity.");
     auto token=user_token();require(token_sid(token.get())==c.sid && assets_root(token.get())==c.root,"Setup will not use a different user's folders.");
     ordinary_ancestors(c.application);require(c.application.is_absolute(),"Invalid installation folder.");return c;
@@ -99,7 +99,17 @@ std::wstring quote(const std::wstring& value) {
     // CommandLineToArgvW doubles trailing backslashes inside quotes.
     for(size_t i=value.size();i && value[i-1]==L'\\';--i)result+=L'\\';return result+L'\"';
 }
-void run_helper(MSIHANDLE session,const Context& c,const wchar_t* mode,const Cancel& cancel) {
+bool cuda_driver_present() {
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+    wchar_t system[MAX_PATH]{};
+    const auto size=GetSystemDirectoryW(system,MAX_PATH);
+    require(size && size<MAX_PATH,"The system directory could not be located.");
+    return fs::is_regular_file(fs::path(system)/prototype::accelerator::tensor.system_driver);
+#else
+    return true;
+#endif
+}
+bool run_helper(MSIHANDLE session,const Context& c,const wchar_t* mode,const Cancel& cancel) {
     auto token=user_token();const auto suffix=new_id();const std::wstring wide(suffix.begin(),suffix.end());
     const auto pipe_name=L"\\\\.\\pipe\\OkuReadSetup-"+wide,event_name=L"Global\\OkuReadSetup-"+wide;
     Security security(c.sid);
@@ -144,7 +154,22 @@ void run_helper(MSIHANDLE session,const Context& c,const wchar_t* mode,const Can
         require(std::chrono::steady_clock::now()-started<std::chrono::minutes(30),"GPU setup exceeded its watchdog. No models were activated.");
     };
     if(!connect && connect_error==ERROR_IO_PENDING){
-        while(WaitForSingleObject(io_event.get(),50)==WAIT_TIMEOUT){check_wait();require(WaitForSingleObject(child.get(),0)==WAIT_TIMEOUT,"GPU setup could not connect. Check your NVIDIA driver and retry.");}
+        while(WaitForSingleObject(io_event.get(),50)==WAIT_TIMEOUT) {
+            check_wait();
+            const auto child_state=WaitForSingleObject(child.get(),0);
+            if(child_state==WAIT_TIMEOUT)continue;
+            // A short probe can connect, send and exit between our two waits.
+            if(WaitForSingleObject(io_event.get(),0)==WAIT_OBJECT_0)break;
+            if(cancelling)throw Cancelled{};
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+            DWORD code{};
+            if(child_state==WAIT_OBJECT_0 && GetExitCodeProcess(child.get(),&code) &&
+               (std::wcscmp(mode,L"compatibility")==0 || std::wcscmp(mode,L"probe")==0) &&
+               (code==prototype::worker_exit_dll_not_found || code==prototype::worker_exit_entry_point_not_found))
+                return false;
+#endif
+            throw Error("GPU setup could not connect. Check your NVIDIA driver and retry.");
+        }
         DWORD transferred{};const auto result=GetOverlappedResult(pipe.get(),&connected,&transferred,FALSE);connecting.completed();
         require(result!=FALSE,"The GPU setup progress connection failed.");
     }
@@ -173,7 +198,12 @@ void run_helper(MSIHANDLE session,const Context& c,const wchar_t* mode,const Can
     while(WaitForSingleObject(child.get(),50)==WAIT_TIMEOUT)check_wait();
     DWORD exit{};require(GetExitCodeProcess(child.get(),&exit)!=FALSE,"The GPU setup result is unavailable.");
     if(cancelling || exit==ERROR_INSTALL_USEREXIT)throw Cancelled{};
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+    if(exit==prototype::accelerator::unavailable && !ready &&
+       (std::wcscmp(mode,L"compatibility")==0 || std::wcscmp(mode,L"probe")==0))return false;
+#endif
     require(exit==0 && ready,"GPU setup failed. Check GPU support, driver and available memory; no new models were activated.");
+    return true;
 }
 bool retry(MSIHANDLE session,const std::string& text,bool interactive) {
     if(!interactive)return false;
@@ -203,13 +233,17 @@ extern "C" __declspec(dllexport) UINT __stdcall ScheduleModels(MSIHANDLE session
         // prepares them all again. Updates keep them.
         const bool repair=!property(session,L"REINSTALL").empty();
         const auto id=new_id();const std::wstring wide(id.begin(),id.end());
-        const auto data=wide+L"\n"+root.native()+L"\n"+application+L"\n"+sid+L"\n"+(interactive?L"1":L"0")+L"\n"+(prepare==L"1"?L"1":L"0")+L"\n"+(option.enabled?L"1":L"0")+L"\n"+(option.persist?L"1":L"0")+L"\n"+(repair?L"0":L"1");
+        // Freeze the driver check across actions. The installed helper can
+        // still decline CUDA before any download in the deferred action.
+        const bool cuda_assets=property(session,L"REMOVE")!=L"ALL" && cuda_driver_present();
+        const auto data=wide+L"\n"+root.native()+L"\n"+application+L"\n"+sid+L"\n"+(interactive?L"1":L"0")+L"\n"+(prepare==L"1"?L"1":L"0")+L"\n"+(option.enabled?L"1":L"0")+L"\n"+(option.persist?L"1":L"0")+L"\n"+(repair?L"0":L"1")+L"\n"+(cuda_assets?L"1":L"0");
         for(const auto name:{L"InstallModels",L"RollbackModels",L"CommitModels",L"RemoveModels"})set_property(session,name,data);
     });
 }
 extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session) {
     return guarded(session,[&]{
-        const auto c=context(session);Security security(c.sid);
+        const auto c=context(session);
+        Security security(c.sid);
         const auto lock_name=L"Global\\OkuReadModelSetup-"+c.sid;
         Handle lock(CreateMutexW(&security.attributes,FALSE,lock_name.c_str()));require(lock.valid() && WaitForSingleObject(lock.get(),0)==WAIT_OBJECT_0,"Another OkuRead model setup is running.");
         struct Unlock{HANDLE value;~Unlock(){ReleaseMutex(value);}} unlock{lock.get()};
@@ -218,10 +252,32 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
             require(std::chrono::steady_clock::now()-started<std::chrono::minutes(40),"Model installation exceeded its time budget. Retry with a working connection.");
             if(!cancel_requested)cancel_requested=!pump(session);return cancel_requested;
         };
+        if(!c.cuda_assets) {
+            status(session,L"Using the included models for DirectML, Vulkan and CPU. No CUDA download is needed.");
+            if(c.save_extra_models)Transaction::begin(c.root,c.id).save_extra_models(c.extra_models);
+            return;
+        }
         auto transaction=Transaction::begin(c.root,c.id);
-        // Asset installation needs no RTX/display. Device engines are built
-        // offline on the first read, or explicitly here when requested.
-        if(c.prepare_gpu){status(session,L"Checking GPU support");run_helper(session,c,L"probe",cancel);}
+        const bool prepare=c.prepare_gpu;
+        bool supported=true;
+#ifdef OKUREAD_HAS_DIRECTML_WORKER
+        status(session,L"Checking CUDA support");
+        supported=run_helper(session,c,L"compatibility",cancel);
+#endif
+        if(supported && prepare){
+            status(session,L"Checking GPU preparation support");
+            supported=run_helper(session,c,L"probe",cancel);
+        }
+        if(!supported) {
+            cancelled(cancel);
+            status(session,L"CUDA is unavailable. Using the included models for DirectML, Vulkan and CPU.");
+            MsiRecord record(0);
+            MsiRecordSetStringW(record.value,0,L"OkuRead setup: CUDA preflight declined before download.");
+            if(!message(session,INSTALLMESSAGE_INFO,record.value))throw Cancelled{};
+            if(c.save_extra_models)transaction.save_extra_models(c.extra_models);
+            transaction.mark_directml_only();
+            return;
+        }
         ULARGE_INTEGER available{};require(GetDiskFreeSpaceExW(c.root.c_str(),&available,nullptr,nullptr)!=FALSE && available.QuadPart>=3ULL*1024*1024*1024,"OkuRead needs at least 3 GiB of free space for model staging and GPU preparation.");
         const auto previous=c.root/L"generations"/transaction.previous;
         const auto fetch=[&](const Asset& asset,bool optional){
@@ -242,18 +298,25 @@ extern "C" __declspec(dllexport) UINT __stdcall InstallModels(MSIHANDLE session)
         copy_verified(c.application/L"setup/dictionary.bin",transaction.generation()/dictionary.relative,dictionary,cancel);
         unsigned kept{};
         if(c.keep_plans && !transaction.previous.empty()){status(session,L"Keeping prepared GPU engines");kept=keep_prepared_plans(previous,transaction.generation(),cancel);}
-        if(c.prepare_gpu){run_helper(session,c,L"prepare",cancel);run_helper(session,c,L"inspect",cancel);}
+        if(prepare){run_helper(session,c,L"prepare",cancel);run_helper(session,c,L"inspect",cancel);}
         if(c.save_extra_models)transaction.save_extra_models(c.extra_models);
         status(session,L"Optional Tiny detector: "+std::wstring(optional[0]?L"installed":L"unavailable")+L"; optional Small recognizer: "+(optional[1]?L"installed":L"unavailable"));
         cancelled(cancel);write_new(transaction.generation()/L"ready.txt",std::string(manifest_id)+"\nready\n");
-        status(session,L"Activating verified Medium models");transaction.publish();status(session,c.prepare_gpu?L"Medium models and GPU engines are ready.":L"Medium models are installed. Kept "+std::to_wstring(kept)+L" prepared GPU engines; any missing ones will be prepared offline on first read.");
+        status(session,L"Activating verified Medium models");transaction.publish();status(session,prepare?L"Medium models and GPU engines are ready.":L"Medium models are installed. Kept "+std::to_wstring(kept)+L" prepared GPU engines. CUDA prepares missing engines offline on first read.");
     });
 }
 extern "C" __declspec(dllexport) UINT __stdcall RollbackModels(MSIHANDLE session) {
-    return guarded(session,[&]{const auto c=context(session);const auto journal=c.root/L"transactions"/(c.id+".txt");if(fs::exists(journal))Transaction::load(c.root,c.id).rollback();});
+    return guarded(session,[&]{const auto c=context(session);if(!c.cuda_assets && !c.save_extra_models)return;const auto journal=c.root/L"transactions"/(c.id+".txt");if(fs::exists(journal))Transaction::load(c.root,c.id).rollback();});
 }
 extern "C" __declspec(dllexport) UINT __stdcall CommitModels(MSIHANDLE session) {
-    return guarded(session,[&]{const auto c=context(session);Transaction::load(c.root,c.id).commit();
+    return guarded(session,[&]{const auto c=context(session);
+        if(!c.cuda_assets) {
+            if(c.save_extra_models)Transaction::load(c.root,c.id).commit_settings_only();
+            return;
+        }
+        auto transaction=Transaction::load(c.root,c.id);
+        if(transaction.directml_only()) { transaction.commit_settings_only(); return; }
+        transaction.commit();
         // Cleanup cannot revoke an already validated active installation.
         try{(void)cleanup_owned_generations(c.root,c.id);}catch(const std::exception&){}
     });

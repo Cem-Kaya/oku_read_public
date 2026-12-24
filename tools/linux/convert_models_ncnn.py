@@ -69,6 +69,8 @@ def main() -> int:
         print(f"pnnx executable not found: {args.pnnx}", file=sys.stderr)
         return 2
 
+    args.out_dir = args.out_dir.resolve()
+    args.pnnx = pathlib.Path(shutil.which(args.pnnx) or args.pnnx).resolve()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     manifest: dict[str, dict[str, object]] = {}
 
@@ -87,11 +89,11 @@ def main() -> int:
         out_param = dest / "model.ncnn.param"
         out_bin = dest / "model.ncnn.bin"
 
-        with tempfile.TemporaryDirectory(prefix="okuread_pnnx_") as tmp:
+        with tempfile.TemporaryDirectory(prefix="okuread_pnnx_", dir=args.out_dir) as tmp:
             tmp_dir = pathlib.Path(tmp)
-            # Run pnnx on a symlinked copy inside tmp so sidecar files never touch --models-dir.
+            # Keep all converter sidecars outside the input tree, including on Windows.
             local_onnx = tmp_dir / "inference.onnx"
-            local_onnx.symlink_to(onnx_path.resolve())
+            shutil.copyfile(onnx_path, local_onnx)
             cmd = [
                 str(args.pnnx),
                 str(local_onnx),
@@ -114,7 +116,7 @@ def main() -> int:
         }
 
     manifest_path = args.out_dir / "manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     print(f"Wrote verified ncnn manifest: {manifest_path}")
     return 0
 

@@ -1,5 +1,5 @@
-# Vulkan compute kernels and optional ncnn Vulkan OCR pipeline for Linux
-# (Omarchy / WSL). Compiles GLSL compute shaders to SPIR-V at build time using
+# Vulkan compute kernels and optional ncnn Vulkan OCR pipeline for Windows and Linux.
+# Compiles GLSL compute shaders to SPIR-V at build time using
 # glslc (shaderc), validates every module with spirv-val when available, and
 # embeds the SPIR-V words into C++ headers so shipping binaries need no runtime
 # shader compiler.
@@ -49,6 +49,7 @@ foreach(_shader
   ocr_detect_extents
   ocr_detect_boxes
   ocr_recognize_rectify
+  ocr_word_palette
   ocr_recognize_argmax)
   okuread_add_vulkan_shader(_hdr "src/vulkan/shaders/${_shader}.comp" "${_shader}")
   list(APPEND _okuread_vk_shaders "${_hdr}")
@@ -57,24 +58,28 @@ endforeach()
 add_library(oku_read_vulkan_kernels STATIC
   src/vulkan/context.cpp
   src/vulkan/verified_ocr_hash.cpp
-  src/vulkan/ocr_kernels.cpp
+  src/gpu/ocr_kernels.cpp
   ${_okuread_vk_shaders})
 target_include_directories(oku_read_vulkan_kernels PUBLIC
-  src/vulkan
+  src/vulkan src/gpu
   "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(oku_read_vulkan_kernels PUBLIC
   oku_read_core
   Vulkan::Vulkan)
 
-if(OKUREAD_VULKAN_REQUIRE_NCNN)
+if(OKUREAD_VULKAN_REQUIRE_NCNN OR WIN32)
   find_package(ncnn REQUIRED)
 else()
   find_package(ncnn QUIET)
 endif()
 if(ncnn_FOUND)
+  if(DEFINED NCNN_VULKAN AND NOT NCNN_VULKAN)
+    message(FATAL_ERROR "OkuRead requires ncnn built with Vulkan support.")
+  endif()
   add_library(oku_read_vulkan_ocr STATIC
+    src/gpu/dictionary.cpp
     src/vulkan/ncnn_engine.cpp
-    src/vulkan/ocr_pipeline.cpp)
+    src/gpu/ocr_pipeline.cpp)
   target_include_directories(oku_read_vulkan_ocr PUBLIC src/vulkan)
   target_link_libraries(oku_read_vulkan_ocr PUBLIC
     oku_read_vulkan_kernels
@@ -84,8 +89,21 @@ if(ncnn_FOUND)
   add_executable(oku_read_vulkan_ocr_cli tools/linux/vulkan_ocr_cli.cpp)
   target_link_libraries(oku_read_vulkan_ocr_cli PRIVATE oku_read_vulkan_ocr)
 
-  add_executable(oku_read_linux_worker tools/linux/worker_main.cpp)
-  target_link_libraries(oku_read_linux_worker PRIVATE oku_read_vulkan_ocr)
+  if(NOT WIN32)
+    add_executable(oku_read_linux_worker tools/linux/worker_main.cpp)
+    target_link_libraries(oku_read_linux_worker PRIVATE oku_read_vulkan_ocr)
+  else()
+    add_executable(oku_read_vulkan_inference EXCLUDE_FROM_ALL tools/bench/vulkan_inference.cpp)
+    target_link_libraries(oku_read_vulkan_inference PRIVATE oku_read_vulkan_ocr)
+
+    if(NCNN_SHARED_LIB OR NOT NCNN_SIMPLEVK)
+      message(FATAL_ERROR "Windows GPU capture requires static ncnn with NCNN_SIMPLEVK=ON.")
+    endif()
+    # The upstream Windows archive exports include/ncnn but the source
+    # includes ncnn/... to avoid collisions with the SDK and Win32 headers.
+    get_filename_component(_ncnn_prefix "${ncnn_DIR}/../../.." ABSOLUTE)
+    target_include_directories(oku_read_vulkan_ocr SYSTEM PRIVATE "${_ncnn_prefix}/include")
+  endif()
 else()
   message(STATUS "ncnn not found; building Vulkan compute kernels without the ncnn OCR pipeline.")
 endif()

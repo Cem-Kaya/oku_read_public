@@ -1,6 +1,10 @@
-// Standalone offscreen Linux Vulkan + ncnn OCR runner for generated or
+// Standalone offscreen GPU OCR runner for generated or
 // explicitly supplied local BGRA8 fixtures. No window, display, or capture.
 #include "ocr_pipeline.hpp"
+#ifdef OKUREAD_USE_DIRECTML
+#include "model_pins.hpp"
+#include <okuread/ocr/install_paths.hpp>
+#endif
 #include "snapshot_native.hpp"
 #include "worker_snapshot_wire.hpp"
 #include <cstdint>
@@ -70,12 +74,22 @@ std::string utf16_to_utf8(okuread::text_view units) {
 } // namespace
 
 int main(int argc, char** argv) {
-    using namespace okuread::vulkan;
+    using namespace okuread::gpu_ocr;
     OcrPipelineConfig cfg;
+#ifdef OKUREAD_USE_DIRECTML
+    using namespace okuread::directml;
+    const auto models = okuread::installation::module_directory() / "models";
+    bool trim_after_page = false;
+    cfg.detector = models / "directml/det.onnx";
+    cfg.recognizer = models / "directml/rec.onnx";
+    cfg.dictionary = models / "rec/medium/dictionary.bin";
+#else
+    using namespace okuread::vulkan;
     std::filesystem::path manifest_path;
     std::string manifest_sha256;
     std::string det_key = "det/medium";
     std::string rec_key = "rec/medium";
+#endif
     std::filesystem::path bgra_path;
     std::filesystem::path batch_path;
     int width = 0, height = 0, scale = 2;
@@ -88,6 +102,11 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) throw std::invalid_argument(std::string("Missing value for ") + flag);
             return argv[++i];
         };
+#ifdef OKUREAD_USE_DIRECTML
+        if (arg == "--serial") cfg.budget_mib = 0;
+        else if (arg == "--trim-after-page") trim_after_page = true;
+        else if (arg == "--budget-mib") cfg.budget_mib = std::stoul(std::string(next("--budget-mib")));
+#else
         if (arg == "--manifest") manifest_path = next("--manifest");
         else if (arg == "--manifest-sha256") manifest_sha256 = std::string(next("--manifest-sha256"));
         else if (arg == "--det-key") det_key = std::string(next("--det-key"));
@@ -98,6 +117,7 @@ int main(int argc, char** argv) {
         else if (arg == "--rec-bin") cfg.rec_bin = next("--rec-bin");
         else if (arg == "--dict") cfg.dictionary = next("--dict");
         else if (arg == "--allow-unpinned-models") cfg.allow_unpinned_models = true;
+#endif
         else if (arg == "--emit-decoded") emit_decoded = true;
         else if (arg == "--bgra") bgra_path = next("--bgra");
         else if (arg == "--batch") batch_path = next("--batch");
@@ -105,6 +125,7 @@ int main(int argc, char** argv) {
         else if (arg == "--height") height = std::stoi(std::string(next("--height")));
         else if (arg == "--scale") scale = std::stoi(std::string(next("--scale")));
         else if (arg == "--no-normalize-labels") normalize_labels = false;
+#ifndef OKUREAD_USE_DIRECTML
         else if (arg == "--fp32") cfg.fp16 = false;
         else if (arg == "--backend") {
             const auto b = next("--backend");
@@ -121,25 +142,33 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "Unknown backend: %.*s\n", int(b.size()), b.data());
                 return 2;
             }
-        } else {
+        }
+#endif
+        else {
             std::fprintf(stderr, "Unknown option: %.*s\n", int(arg.size()), arg.data());
             return 2;
         }
     }
 
     if (batch_path.empty() && (bgra_path.empty() || width < 1 || height < 1)) {
+#ifdef OKUREAD_USE_DIRECTML
+        std::fprintf(stderr, "Usage: %s --batch LIST [--serial | --budget-mib MIB] [--trim-after-page] [--emit-decoded]\n", argv[0]);
+#else
         std::fprintf(stderr, "Usage: %s (--manifest M [--det-key det/medium --rec-key rec/medium] | "
                              "--det-param P --det-bin B --rec-param P --rec-bin B --allow-unpinned-models) --dict D "
                              "(--bgra FILE --width W --height H | --batch LIST) [--scale 1|2] "
                              "[--backend vulkan-gpu|vulkan-cpu|cpu] [--fp32] [--emit-decoded]\n",
                      argv[0]);
+#endif
         return 2;
     }
 
     try {
+#ifndef OKUREAD_USE_DIRECTML
         if (!manifest_path.empty()) {
             load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256);
         }
+#endif
         OcrPipeline pipeline(cfg);
         auto run_one = [&](const std::string& name, const std::filesystem::path& path, int w, int h) {
             if (w < 1 || h < 1 || w > 16384 || h > 16384) {
@@ -182,7 +211,7 @@ int main(int argc, char** argv) {
                 decoded_all = utf16_to_utf8(okuread::native_decode::reading_text(snap, true));
                 const auto oan1 = okuread::native_decode::encode_app_stdout(snap, /*best_effort=*/false);
                 if (oan1.code != 0 || oan1.bytes.size() < sizeof(okuread::native_decode::Oan1Header)) {
-                    throw std::runtime_error("OAN1 encoding failed for decoded Vulkan snapshot.");
+                    throw std::runtime_error("OAN1 encoding failed for decoded GPU snapshot.");
                 }
                 okuread::native_decode::Oan1Header hdr{};
                 std::memcpy(&hdr, oan1.bytes.data(), sizeof(hdr));
@@ -198,19 +227,25 @@ int main(int argc, char** argv) {
                         "\"compute_device\":\"%s\",\"inference_device\":\"%s\","
                         "\"det_param_sha256\":\"%s\",\"det_bin_sha256\":\"%s\","
                         "\"rec_param_sha256\":\"%s\",\"rec_bin_sha256\":\"%s\","
-                        "\"words\":%zu,\"det_calls\":%d,\"rec_calls\":%d,"
+                        "\"words\":%zu,\"det_calls\":%d,\"rec_calls\":%d,\"det_batches\":%d,\"rec_batches\":%d,"
                         "\"timing\":{\"upload_ms\":%.2f,\"det_pre_ms\":%.2f,\"det_infer_ms\":%.2f,"
                         "\"det_post_ms\":%.2f,\"rec_pre_ms\":%.2f,\"rec_infer_ms\":%.2f,"
                         "\"rec_post_ms\":%.2f,\"total_ms\":%.2f},"
                         "\"text\":\"%s\"",
                         json_escape(name).c_str(), scale, result.detector_tiles,
                         json_escape(pipeline.compute_device().name).c_str(),
+#ifdef OKUREAD_USE_DIRECTML
+                        json_escape(pipeline.compute_device().name).c_str(),
+                        "", kDetectorPin.data(), "", kRecognizerPin.data(),
+#else
                         json_escape(pipeline.inference_device()).c_str(),
                         pipeline.det_param_sha256().c_str(),
                         pipeline.det_bin_sha256().c_str(),
                         pipeline.rec_param_sha256().c_str(),
                         pipeline.rec_bin_sha256().c_str(),
+#endif
                         result.words.size(), result.detector_calls, result.recognizer_calls,
+                        result.detector_batches, result.recognizer_batches,
                         result.timing.upload_ms, result.timing.det_pre_ms, result.timing.det_infer_ms,
                         result.timing.det_post_ms, result.timing.rec_pre_ms, result.timing.rec_infer_ms,
                         result.timing.rec_post_ms, result.timing.total_ms,
@@ -223,16 +258,26 @@ int main(int argc, char** argv) {
                             json_escape(decoded_all).c_str(),
                             json_escape(oan1_document).c_str());
             }
+#ifdef OKUREAD_USE_DIRECTML
+            std::printf(",\"resident_bytes\":%llu", static_cast<unsigned long long>(pipeline.context().resident_bytes()));
+            if (trim_after_page) {
+                const bool retained = pipeline.trim_to_budget();
+                std::printf(",\"retained\":%s,\"trimmed_bytes\":%llu", retained ? "true" : "false",
+                            static_cast<unsigned long long>(pipeline.context().resident_bytes()));
+            }
+#endif
             std::printf("}\n");
             std::fflush(stdout);
         };
 
         if (!batch_path.empty()) {
-            std::ifstream bf(batch_path);
+            std::ifstream file_stream;
+            if (batch_path != "-") file_stream.open(batch_path);
+            std::istream& bf = batch_path == "-" ? std::cin : file_stream;
             if (!bf) throw std::runtime_error("Cannot open batch list.");
             std::string name, file;
             int w = 0, h = 0;
-            while (bf >> name >> w >> h >> file) {
+            while (bf >> name >> w >> h && std::getline(bf >> std::ws, file)) {
                 run_one(name, file, w, h);
             }
         } else {

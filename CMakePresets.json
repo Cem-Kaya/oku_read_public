@@ -59,6 +59,41 @@
       }
     },
     {
+      "name": "msvc-vulkan",
+      "displayName": "Windows Vulkan comparison benchmark",
+      "inherits": "msvc-cpu",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OKUREAD_ENABLE_VULKAN": "ON",
+        "OKUREAD_VULKAN_REQUIRE_NCNN": "ON"
+      }
+    },
+    {
+      "name": "msvc-directml",
+      "displayName": "Windows DirectML, Vulkan and CPU",
+      "inherits": "msvc-cpu",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OKUREAD_ENABLE_DIRECTML": "ON",
+        "OKUREAD_ENABLE_VULKAN": "ON",
+        "OKUREAD_VULKAN_REQUIRE_NCNN": "ON"
+      }
+    },
+    {
+      "name": "msvc-hybrid",
+      "displayName": "Windows CUDA, DirectML, Vulkan and CPU",
+      "inherits": "msvc-prototype",
+      "binaryDir": "${sourceDir}/.work/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "OKUREAD_ENABLE_VULKAN": "ON",
+        "OKUREAD_ENABLE_DIRECTML": "ON",
+        "OKUREAD_VULKAN_REQUIRE_NCNN": "ON"
+      }
+    },
+    {
       "name": "linux-cpu",
       "displayName": "Linux headless CPU validation (GCC)",
       "generator": "Ninja",
@@ -103,6 +138,18 @@
       "cacheVariables": {
         "OKUREAD_ENABLE_VULKAN": "ON"
       }
+    },
+    {
+      "name": "msvc-arm64",
+      "displayName": "Windows ARM64 DirectML and CPU",
+      "inherits": "msvc-directml",
+      "binaryDir": "${sourceDir}/.work/build/msvc-arm64",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_VULKAN": "OFF",
+        "OKUREAD_BUILD_TESTS": "OFF",
+        "OKUREAD_INSTALLED_LAYOUT": "ON",
+        "OKUREAD_TARGET_ARM64": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -127,6 +174,18 @@
       "configurePreset": "msvc-prototype-dev"
     },
     {
+      "name": "msvc-vulkan",
+      "configurePreset": "msvc-vulkan"
+    },
+    {
+      "name": "msvc-directml",
+      "configurePreset": "msvc-directml"
+    },
+    {
+      "name": "msvc-hybrid",
+      "configurePreset": "msvc-hybrid"
+    },
+    {
       "name": "linux-cpu",
       "configurePreset": "linux-cpu"
     },
@@ -141,6 +200,13 @@
     {
       "name": "linux-vulkan",
       "configurePreset": "linux-vulkan"
+    },
+    {
+      "name": "msvc-arm64",
+      "configurePreset": "msvc-arm64",
+      "targets": [
+        "oku_read_shipping"
+      ]
     }
   ],
   "testPresets": [
@@ -217,6 +283,54 @@
       },
       "execution": {
         "jobs": 8
+      }
+    },
+    {
+      "name": "msvc-vulkan",
+      "configurePreset": "msvc-vulkan",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-directml",
+      "configurePreset": "msvc-directml",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
+      "name": "msvc-hybrid",
+      "configurePreset": "msvc-hybrid",
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
       }
     },
     {

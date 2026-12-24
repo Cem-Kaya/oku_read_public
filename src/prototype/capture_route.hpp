@@ -5,6 +5,7 @@
 #include <span>
 #include <initializer_list>
 #include <optional>
+#include <vector>
 
 namespace okuread::prototype {
 // The display adapter identifies the output. The frame adapter owns the
@@ -24,6 +25,16 @@ struct DisplayPath {
     std::uint32_t source_id{},target_id{};
     auto operator<=>(const DisplayPath&) const = default;
 };
+
+// CUDA ordinals are independent. Preserve their indices across failures
+// so DXGI interop cannot accidentally select an unconfigured primary context.
+template<class Configure>
+std::vector<int> configured_cuda_devices(int count, Configure configure) {
+    std::vector<int> devices;
+    for (int ordinal=0;ordinal<count;++ordinal)
+        if (configure(ordinal)) devices.push_back(ordinal);
+    return devices;
+}
 
 // Prefer any local path in a clone group. If all are on other adapters,
 // keep the actual source identity even when Windows supplies a remote frame.

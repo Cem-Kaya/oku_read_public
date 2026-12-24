@@ -1,12 +1,12 @@
 param(
-    [ValidateSet('msvc-cpu','msvc-cuda-debug','msvc-cuda-release','msvc-prototype','msvc-prototype-dev')][string]$Preset = 'msvc-cpu',
+    [ValidateSet('msvc-cpu','msvc-directml','msvc-vulkan','msvc-hybrid','msvc-cuda-debug','msvc-cuda-release','msvc-prototype','msvc-prototype-dev')][string]$Preset = 'msvc-cpu',
     [string]$CudaToolkit = $env:CUDA_PATH,
     [string]$WorkDirectory = $env:OKUREAD_WORK_DIR,
     [switch]$SkipTests,
     [switch]$DesktopReserved,
     [string]$BuildDirectory,
     [string]$TestFilter,
-    [ValidateSet('oku_read_bench','oku_read_ocr_accuracy','oku_read_rerender_accuracy')][string]$BenchmarkTarget
+    [ValidateSet('oku_read_bench','oku_read_ocr_accuracy','oku_read_rerender_accuracy','oku_read_vulkan_inference','oku_read_tensorrt_inference','oku_read_directml_ocr_cli')][string]$BenchmarkTarget
 )
 $ErrorActionPreference = 'Stop'
 if ($BenchmarkTarget -and (-not $SkipTests -or $DesktopReserved -or $TestFilter)) {
@@ -33,8 +33,14 @@ $arguments = @('--preset', $Preset,'-B',$binaryDir)
 $arguments += '-DOKUREAD_WORK_DIR=' + ($workRoot -replace '\\','/')
 $arguments += '-DOKUREAD_ENABLE_WINDOW_TESTS=' + $(if($DesktopReserved) { 'ON' } else { 'OFF' })
 $arguments += '-DOKUREAD_ENABLE_ISOLATED_UI_TESTS=OFF'
+if ($Preset -in 'msvc-vulkan','msvc-directml','msvc-hybrid' -and -not $env:ncnn_DIR) {
+    $localNcnn = Join-Path $workRoot 'deps\ncnn-20261020-windows-vs2022\x64\lib\cmake\ncnn'
+    if (Test-Path -LiteralPath (Join-Path $localNcnn 'ncnnConfig.cmake')) {
+        $arguments += '-Dncnn_DIR=' + ($localNcnn -replace '\\','/')
+    }
+}
 $cudaSetup = ''
-if ($Preset -ne 'msvc-cpu') {
+if ($Preset -notin 'msvc-cpu','msvc-directml','msvc-vulkan') {
     if (-not $CudaToolkit) {
         $latestCuda = Get-ChildItem 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA' -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -First 1
         if ($latestCuda) { $CudaToolkit = $latestCuda.FullName }
@@ -46,7 +52,7 @@ if ($Preset -ne 'msvc-cpu') {
     $arguments += "-DCMAKE_CUDA_COMPILER=$CudaToolkit\bin\nvcc.exe"
 }
 # Paths are quoted as cmd arguments; reject command metacharacters in overrides.
-foreach ($path in @($repo, $vs, $workRoot, $run, $binaryDir) + $(if ($Preset -ne 'msvc-cpu') { @($CudaToolkit) } else { @() })) {
+foreach ($path in @($repo, $vs, $workRoot, $run, $binaryDir) + $(if ($Preset -notin 'msvc-cpu','msvc-directml','msvc-vulkan') { @($CudaToolkit) } else { @() })) {
     if ($path -match '["%&|<>^\r\n]') { throw 'Unsupported shell metacharacter in build path.' }
 }
 $configure = ($arguments | ForEach-Object { '"' + $_ + '"' }) -join ' '
@@ -154,7 +160,7 @@ try {
         benchmark_target = $BenchmarkTarget
         window_tests_authorized = [bool]$DesktopReserved
         window_methods_isolated = [bool]$methodIsolation
-        cuda_toolkit = if ($Preset -ne 'msvc-cpu') { $CudaToolkit } else { $null }
+        cuda_toolkit = if ($Preset -notin 'msvc-cpu','msvc-directml','msvc-vulkan') { $CudaToolkit } else { $null }
     } | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $run 'manifest.json') -Encoding utf8
     Write-Host "Retained build evidence: $run"
 }

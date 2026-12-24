@@ -39,6 +39,7 @@ enum class ControlKind : UINT_PTR
     compact_primary,
     compact_toggle,
     quiet,
+    radio,
     setting
 };
 

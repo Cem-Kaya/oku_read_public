@@ -1,9 +1,11 @@
-// Window-free unit tests for OkuRead's Linux Vulkan OCR compute kernels:
+// Window-free unit tests for OkuRead's Vulkan OCR compute kernels:
 //   - normalize_detect (bilinear sampling, ROI, scale 1/2, divisor 1/2/4, privacy mask)
 //   - detect_post (6-pass connected components, signed 64-bit moments, PCA axes,
 //     extents, box score threshold, 1.4x unclipping, invalid probability guard)
 //   - rectify_batch (straight & tilted quads, dark-theme label contrast, privacy, padding)
 //   - decode_argmax (18,710 classes, tie-breaking, NaN/out-of-range invalidation)
+//   - batched forms of the above against their single-item forms
+//   - ncnn graphs on a device shared with Context, batched, FP32 and FP16
 //   - compact_tokens (duplicate collapse, internal space recovery, weakest blank)
 // Runs on every available Vulkan compute device (GPU and/or CPU software Vulkan).
 // Console only: no window, display, capture or input. Exits 77 when no Vulkan device exists.
@@ -15,7 +17,7 @@
 #include <okuread/ocr/artifacts.hpp>
 #include <filesystem>
 #include <fstream>
-#include <unistd.h>
+#include <random>
 #endif
 #include <algorithm>
 #include <array>
@@ -23,13 +25,16 @@
 #include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace {
 using namespace okuread::vulkan;
+using namespace okuread::gpu_ocr;
 
 int failures{};
 void check(bool condition, const std::string& name) {
@@ -236,21 +241,31 @@ void test_rectify_and_argmax(const Context& ctx, const OcrKernels& kernels, cons
 
 #ifdef OKUREAD_HAS_NCNN
 std::filesystem::path make_exclusive_temp_dir(const char* prefix) {
-    std::string tmpl = (std::filesystem::temp_directory_path() / (std::string(prefix) + "XXXXXX")).string();
-    std::vector<char> buf(tmpl.begin(), tmpl.end());
-    buf.push_back('\0');
-    char* created = ::mkdtemp(buf.data());
-    if (!created) throw std::runtime_error("mkdtemp failed for vulkan test directory.");
-    return std::filesystem::path(created);
+    std::random_device random;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        const auto path = std::filesystem::temp_directory_path() /
+                          (prefix + std::to_string(random()) + '_' + std::to_string(random()));
+        // False when the name already exists, so the directory is always ours.
+        if (std::filesystem::create_directory(path)) {
+            std::filesystem::permissions(path, std::filesystem::perms::owner_all);
+            return path;
+        }
+    }
+    throw std::runtime_error("Could not create an exclusive vulkan test directory.");
 }
+
+struct ScopedDir {
+    std::filesystem::path path;
+    explicit ScopedDir(const char* prefix) : path(make_exclusive_temp_dir(prefix)) {}
+    ~ScopedDir() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    ScopedDir(const ScopedDir&) = delete;
+    ScopedDir& operator=(const ScopedDir&) = delete;
+};
 
 void test_verified_asset_guards() {
     namespace fs = std::filesystem;
-    const fs::path dir = make_exclusive_temp_dir("okuread_vk_verify_");
-    struct Cleanup {
-        fs::path p;
-        ~Cleanup() { std::error_code ec; fs::remove_all(p, ec); }
-    } cleanup{dir};
+    const ScopedDir scoped("okuread_vk_verify_");
+    const fs::path& dir = scoped.path;
 
     // Build a valid 3-class ORDICT01 dictionary: ["", "A", " "].
     std::vector<std::uint8_t> dict;
@@ -284,20 +299,31 @@ void test_verified_asset_guards() {
           "verified_dictionary: refuses mismatched SHA-256");
 
     const fs::path link_path = dir / "dict_link.bin";
-    fs::create_symlink(dict_path, link_path);
-    check(throws([&] { (void)load_verified_dictionary(link_path, good_sha, 3); }),
-          "verified_dictionary: refuses symlink");
+    std::error_code link_error;
+    fs::create_symlink(dict_path, link_path, link_error);
+#ifdef _WIN32
+    // Windows only lets elevated or Developer Mode processes create links.
+    if (link_error) std::printf("{\"event\":\"vulkan_ocr_kernels\",\"skipped\":\"symlink creation is not permitted\"}\n");
+#else
+    check(!link_error, "verified_dictionary: creates the symlink fixture");
+#endif
+    if (!link_error) {
+        check(throws([&] { (void)load_verified_dictionary(link_path, good_sha, 3); }),
+              "verified_dictionary: refuses symlink");
+    }
 
     const fs::path bad_param = dir / "bad.param";
     const fs::path bad_bin = dir / "bad.bin";
     { std::ofstream(bad_param) << "7767517\n0 0\n"; }
     { std::ofstream(bad_bin) << "abcd"; }
-    check(throws([&] {
+    bool changed = false;
+    try {
         NcEngineOptions opts;
         opts.backend = InferenceBackend::cpu;
         opts.expected_param_sha256 = std::string(64, '0');
         NcnnEngine eng(bad_param, bad_bin, opts);
-    }), "ncnn_engine: refuses mismatched param SHA-256");
+    } catch (const ModelVerificationError&) { changed = true; }
+    check(changed, "ncnn_engine: reports mismatched param SHA-256 as asset damage");
 
     // Manifest validation & fail-closed unpinned model refusal.
     {
@@ -466,7 +492,232 @@ void test_verified_asset_guards() {
         }
     }
 }
+
+// Runs ncnn graphs on a device borrowed by Context, several per submission,
+// and compares every result with ncnn's CPU backend.
+void test_shared_device_batches(const ContextOptions& options, InferenceBackend backend, const char* tag) {
+    namespace fs = std::filesystem;
+    const ScopedDir dir("okuread_vk_shared_");
+    const auto write = [&](const char* name, const void* data, std::size_t bytes) {
+        std::ofstream f(dir.path / name, std::ios::binary);
+        f.write(static_cast<const char*>(data), static_cast<std::streamsize>(bytes));
+    };
+    const std::string det_param =
+        "7767517\n2 2\n"
+        "Input in0 0 1 in0\n"
+        "Convolution conv0 1 1 in0 out0 0=1 1=1 5=1 6=3\n";
+    // [3, 48, W] -> [4, 1, W/8] -> Squeeze -> [4, W/8] -> [W/8, 4]: the tail
+    // of the real recognizer, including the layer ncnn only runs on the CPU.
+    const std::string rec_param =
+        "7767517\n4 4\n"
+        "Input in0 0 1 in0\n"
+        "Convolution conv0 1 1 in0 a 0=4 1=8 11=48 2=1 12=1 3=8 13=48 4=0 14=0 5=1 6=4608\n"
+        "Squeeze squeeze0 1 1 a b -23303=1,1\n"
+        "Permute permute0 1 1 b out0 0=1\n";
+    const std::vector<float> det_weights{0.0f, 0.5f, 0.25f, 0.25f, 0.1f}; // storage tag, 3 weights, bias
+    std::vector<float> rec_weights(1 + 4608 + 4, 0.0f);
+    for (std::size_t i = 0; i < 4608; ++i) rec_weights[1 + i] = (static_cast<float>(i % 7) - 2.0f) * 1e-3f;
+    for (std::size_t i = 0; i < 4; ++i) rec_weights[4609 + i] = 0.1f * static_cast<float>(i + 1);
+    write("det.param", det_param.data(), det_param.size());
+    write("rec.param", rec_param.data(), rec_param.size());
+    write("det.bin", det_weights.data(), det_weights.size() * sizeof(float));
+    write("rec.bin", rec_weights.data(), rec_weights.size() * sizeof(float));
+
+    const auto runtime = std::make_shared<NcnnRuntime>([&](void* instance, std::span<void* const> candidates) -> void* {
+        std::vector<VkPhysicalDevice> devices;
+        for (void* c : candidates) devices.push_back(static_cast<VkPhysicalDevice>(c));
+        return Context::select_physical_device(static_cast<VkInstance>(instance), devices, options);
+    });
+    ContextOptions borrowed = options;
+    borrowed.borrowed.instance = static_cast<VkInstance>(runtime->handles().instance);
+    borrowed.borrowed.physical = static_cast<VkPhysicalDevice>(runtime->handles().physical);
+    borrowed.borrowed.device = static_cast<VkDevice>(runtime->handles().device);
+    borrowed.borrowed.queue = static_cast<VkQueue>(runtime->handles().queue);
+    borrowed.borrowed.queue_family = runtime->handles().queue_family;
+    const Context ctx(borrowed);
+    const auto bits = [](const Buffer& b) { return reinterpret_cast<std::uint64_t>(b.handle()); };
+
+    NcEngineOptions cpu;
+    cpu.backend = InferenceBackend::cpu;
+    const NcnnEngine cpu_det(dir.path / "det.param", dir.path / "det.bin", cpu);
+    const NcnnEngine cpu_rec(dir.path / "rec.param", dir.path / "rec.bin", cpu);
+
+    for (const bool fp16 : {false, true}) {
+        if (fp16 && backend != InferenceBackend::vulkan_gpu) continue;
+        NcEngineOptions gpu;
+        gpu.backend = backend;
+        gpu.fp16 = fp16;
+        gpu.runtime = runtime;
+        const NcnnEngine det(dir.path / "det.param", dir.path / "det.bin", gpu);
+        const NcnnEngine rec(dir.path / "rec.param", dir.path / "rec.bin", gpu);
+        const std::string name = std::string(tag) + (fp16 ? " fp16" : " fp32");
+
+        const auto run = [&](const NcnnEngine& engine, bool detector, std::span<const std::array<int, 2>> shapes) {
+            std::vector<std::vector<float>> hosts;
+            std::vector<GpuInput> inputs;
+            std::size_t bytes = 0;
+            for (std::size_t i = 0; i < shapes.size(); ++i) {
+                const auto [h, w] = shapes[i];
+                std::vector<float> host(static_cast<std::size_t>(3) * h * w);
+                for (std::size_t k = 0; k < host.size(); ++k) {
+                    host[k] = static_cast<float>((k * 13 + i * 101) % 257) / 257.0f;
+                }
+                inputs.push_back({{0, bytes, host.size() * sizeof(float)}, h, w});
+                bytes += (host.size() * sizeof(float) + 255) / 256 * 256;
+                hosts.push_back(std::move(host));
+            }
+            const Buffer in = ctx.create_storage_buffer(bytes);
+            const Buffer out = ctx.create_storage_buffer(bytes);
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                in.upload(hosts[i].data(), inputs[i].tensor.bytes, inputs[i].tensor.offset);
+                inputs[i].tensor.buffer = bits(in);
+            }
+            std::vector<std::array<int, 2>> got(shapes.size());
+            const GpuOutputSink sink = [&](std::size_t i, int h, int w) -> GpuTensor {
+                got[i] = {h, w};
+                return {bits(out), inputs[i].tensor.offset, inputs[i].tensor.bytes};
+            };
+            if (detector) engine.run_detector_gpu(inputs, sink);
+            else engine.run_recognizer_gpu(inputs, sink);
+
+            for (std::size_t i = 0; i < inputs.size(); ++i) {
+                int h = 0, w = 0;
+                std::vector<float> expected;
+                if (detector) {
+                    auto r = cpu_det.run_detector(hosts[i], inputs[i].height, inputs[i].width);
+                    h = r.height; w = r.width; expected = std::move(r.map);
+                } else {
+                    auto r = cpu_rec.run_recognizer(hosts[i], inputs[i].width);
+                    h = r.steps; w = r.classes; expected = std::move(r.probs);
+                }
+                const std::string item = name + (detector ? ": shared detector " : ": shared recognizer ") + std::to_string(i);
+                check(got[i][0] == h && got[i][1] == w, item + " shape");
+                if (got[i][0] != h || got[i][1] != w) continue;
+                std::vector<float> observed(expected.size());
+                out.download(observed.data(), observed.size() * sizeof(float), inputs[i].tensor.offset);
+                double worst = 0.0;
+                for (std::size_t k = 0; k < expected.size(); ++k) {
+                    worst = std::max(worst, std::abs(double(observed[k]) - double(expected[k])));
+                }
+                check(worst < (fp16 ? 1e-2 : 1e-3), item + " matches the CPU backend (worst " + std::to_string(worst) + ")");
+            }
+        };
+        const std::array<std::array<int, 2>, 3> tiles{{{32, 64}, {96, 32}, {32, 64}}};
+        const std::array<std::array<int, 2>, 4> crops{{{48, 256}, {48, 256}, {48, 256}, {48, 512}}};
+        run(det, true, tiles);
+        run(rec, false, crops);
+
+        const Buffer small = ctx.create_storage_buffer(3 * 32 * 32 * sizeof(float));
+        const GpuInput one{{bits(small), 0, static_cast<std::size_t>(small.size())}, 32, 32};
+        bool refused = false;
+        try {
+            det.run_detector_gpu(std::span(&one, 1), [&](std::size_t, int, int) { return GpuTensor{bits(small), 0, 16}; });
+        } catch (const std::runtime_error&) { refused = true; }
+        check(refused, name + ": refuses an output range that is too small");
+    }
+}
 #endif
+
+// Batched kernels must reproduce their single-item forms bit for bit.
+void test_batches(const Context& ctx, const OcrKernels& kernels, const char* tag) {
+    constexpr int w = 200, h = 120;
+    std::vector<std::uint32_t> pixels(static_cast<std::size_t>(w) * h);
+    for (std::size_t i = 0; i < pixels.size(); ++i) {
+        pixels[i] = 0xff000000u | (static_cast<std::uint32_t>(i) * 2654435761u >> 8);
+    }
+    Buffer pix = ctx.create_storage_buffer(pixels.size() * 4);
+    pix.upload(pixels.data(), pixels.size() * 4);
+    const std::array<Rect, 1> masks{{{20, 20, 30, 10}}};
+    const PrivacyBuffer privacy = kernels.upload_privacy(masks);
+    const auto read = [](const Buffer& b, std::size_t count, std::size_t offset = 0) {
+        std::vector<float> v(count);
+        b.download(v.data(), count * sizeof(float), offset * sizeof(float));
+        return v;
+    };
+    const auto same = [](std::span<const float> a, std::span<const float> b) {
+        return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size_bytes()) == 0;
+    };
+
+    // Detector tiles of different shapes in one submission.
+    Buffer first = ctx.create_storage_buffer(3 * 128 * 64 * sizeof(float));
+    Buffer second = ctx.create_storage_buffer(3 * 32 * 96 * sizeof(float));
+    Buffer single = ctx.create_storage_buffer(3 * 128 * 64 * sizeof(float));
+    const std::array<DetectInput, 2> tiles{{{{0, 0, 120, 60}, 1, 1, 128, 64, &first},
+                                            {{40, 100, 30, 90}, 2, 1, 32, 96, &second}}};
+    kernels.normalize_detect_batch(pix, w, h, privacy, tiles);
+    for (const auto& t : tiles) {
+        kernels.normalize_detect(pix, w, h, masks, t.roi, t.scale, t.divisor, t.out_w, t.out_h, single);
+        const std::size_t count = static_cast<std::size_t>(3) * t.out_w * t.out_h;
+        check(same(read(*t.out_tensor, count), read(single, count)), std::string(tag) + ": batched normalize matches single");
+    }
+
+    // Maps of different sizes share scratch; the larger one runs first so
+    // leftovers in the shared buffers would show in the second.
+    std::vector<float> large(128 * 96, 0.0f), small(64 * 32, 0.0f);
+    for (int y = 10; y < 22; ++y) for (int x = 12; x < 60; ++x) large[static_cast<std::size_t>(y * 128 + x)] = 0.9f;
+    for (int y = 40; y < 55; ++y) for (int x = 30; x < 110; ++x) large[static_cast<std::size_t>(y * 128 + x)] = 0.8f;
+    for (int y = 8; y < 20; ++y) for (int x = 5; x < 50; ++x) small[static_cast<std::size_t>(y * 64 + x)] = 0.7f;
+    Buffer large_buf = ctx.create_storage_buffer(large.size() * sizeof(float));
+    Buffer small_buf = ctx.create_storage_buffer(small.size() * sizeof(float));
+    large_buf.upload(large.data(), large.size() * sizeof(float));
+    small_buf.upload(small.data(), small.size() * sizeof(float));
+    const std::array<DetectPostJob, 2> jobs{{{&large_buf, 128, 96, 256, 192}, {&small_buf, 64, 32, 64, 32}}};
+    const auto batched = kernels.detect_post_batch(jobs);
+    check(batched.size() == 2 && batched[0].quads.size() == 2 && batched[1].quads.size() == 1,
+          std::string(tag) + ": batched detect_post finds every box in its own map");
+    for (std::size_t i = 0; i < jobs.size() && i < batched.size(); ++i) {
+        DetectStatus status{};
+        std::vector<DetectQuad> quads;
+        kernels.detect_post(*jobs[i].prob_map, jobs[i].map_w, jobs[i].map_h, jobs[i].source_w, jobs[i].source_h, status, quads);
+        bool equal = quads.size() == batched[i].quads.size() && status.eligible == batched[i].status.eligible &&
+                     status.above_threshold == batched[i].status.above_threshold && status.maximum == batched[i].status.maximum;
+        for (std::size_t q = 0; equal && q < quads.size(); ++q) {
+            equal = quads[q].xy == batched[i].quads[q].xy && quads[q].component_root == batched[i].quads[q].component_root;
+        }
+        check(equal, std::string(tag) + ": batched detect_post matches single");
+    }
+
+    // Crops taken from the middle of a page-wide quad buffer.
+    std::vector<DetectQuad> quads(4);
+    for (std::size_t i = 0; i < quads.size(); ++i) {
+        const float x = 5.0f + 11.0f * static_cast<float>(i), y = 6.0f + 23.0f * static_cast<float>(i);
+        quads[i].xy = {x, y, x + 80.0f, y + 2.0f, x + 80.0f, y + 20.0f, x, y + 18.0f};
+        quads[i].valid_width = 150 + 30 * static_cast<int>(i);
+    }
+    constexpr std::size_t crop = 3 * 48 * 256;
+    Buffer crops = ctx.create_storage_buffer(2 * crop * sizeof(float));
+    Buffer lone = ctx.create_storage_buffer(crop * sizeof(float));
+    kernels.rectify_batch(pix, w, h, privacy, kernels.upload_quads(quads), 1, 2, 256, true, crops);
+    for (int i = 0; i < 2; ++i) {
+        kernels.rectify_batch(pix, w, h, masks, quads, i + 1, 1, 256, true, lone);
+        check(same(read(crops, crop, static_cast<std::size_t>(i) * crop), read(lone, crop)),
+              std::string(tag) + ": batched rectify matches single");
+    }
+
+    // Padded slots, and the space posterior that replaces the full readback.
+    constexpr std::size_t steps = 3, classes = 700, stride = steps * classes + 64;
+    std::vector<float> probs(2 * stride, 0.9f); // padding would win if it were read
+    for (std::size_t s = 0; s < 2; ++s) {
+        for (std::size_t t = 0; t < steps; ++t) {
+            float* row = probs.data() + s * stride + t * classes;
+            std::fill(row, row + classes, 0.0f);
+            row[10 * s + t] = 0.6f;
+            row[classes - 1] = 0.01f * static_cast<float>(s * steps + t + 1);
+        }
+    }
+    Buffer prob_buf = ctx.create_storage_buffer(probs.size() * sizeof(float));
+    prob_buf.upload(probs.data(), probs.size() * sizeof(float));
+    const auto best = kernels.decode_argmax(prob_buf, 2, steps, classes, stride);
+    bool right = best.ids.size() == 2 * steps && best.space_scores.size() == 2 * steps;
+    for (std::size_t s = 0; right && s < 2; ++s) {
+        for (std::size_t t = 0; t < steps; ++t) {
+            const std::size_t i = s * steps + t;
+            right = right && best.ids[i] == static_cast<int>(10 * s + t) && best.scores[i] == 0.6f &&
+                    best.space_scores[i] == probs[s * stride + (t + 1) * classes - 1];
+        }
+    }
+    check(right, std::string(tag) + ": strided argmax reads each slot and its space posterior");
+}
 
 void test_can_normalize_label_adapter() {
     DetectQuad q{};
@@ -489,6 +740,16 @@ void run_on_device(const ContextOptions& options, const char* tag) {
     test_normalize(ctx, kernels, tag);
     test_detect_post(ctx, kernels, tag);
     test_rectify_and_argmax(ctx, kernels, tag);
+    test_batches(ctx, kernels, tag);
+    std::vector<std::uint32_t> colors(32 * 8, 0xffe0efffu);
+    for (int y = 1; y < 7; ++y)
+        for (int x = 2; x < 16; x += 4) colors[y * 32 + x] = 0xff301409u;
+    auto surface = ctx.create_storage_buffer(colors.size() * 4);
+    surface.upload(colors.data(), colors.size() * 4);
+    const std::array<Rect, 2> boxes{{{0,0,16,8},{16,0,16,8}}};
+    const auto measured = kernels.palettes(surface, 32, 8, boxes);
+    check(measured[0].ink == 0x301409 && measured[0].paper == 0xe0efff &&
+          !measured[1].valid(), "Word palettes preserve RGB order and reject flat fields");
     std::printf("{\"event\":\"vulkan_ocr_kernels\",\"mode\":\"%s\",\"device\":\"%s\",\"passed\":%s}\n",
                 tag, ctx.device_info().name.c_str(), failures ? "false" : "true");
 }
@@ -518,26 +779,36 @@ int main() {
         bool ran = false;
         const bool has_gpu = std::any_of(devices.begin(), devices.end(), [](const auto& d) {
             return (d.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
-                    d.device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) && d.shader_float64;
+                    d.device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
         });
         const bool has_cpu = std::any_of(devices.begin(), devices.end(), [](const auto& d) {
-            return d.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU && d.shader_float64;
+            return d.device_type == VK_PHYSICAL_DEVICE_TYPE_CPU;
         });
         if (has_gpu) {
-            run_on_device({DevicePreference::gpu_only, {}}, "gpu");
+            ContextOptions options;
+            options.preference = DevicePreference::gpu_only;
+            run_on_device(options, "gpu");
+#ifdef OKUREAD_HAS_NCNN
+            test_shared_device_batches(options, InferenceBackend::vulkan_gpu, "gpu");
+#endif
             ran = true;
         }
         if (has_cpu) {
-            run_on_device({DevicePreference::cpu_only, {}}, "cpu");
+            ContextOptions options;
+            options.preference = DevicePreference::cpu_only;
+            run_on_device(options, "cpu");
+#ifdef OKUREAD_HAS_NCNN
+            test_shared_device_batches(options, InferenceBackend::vulkan_cpu, "cpu");
+#endif
             ran = true;
         }
         if (!ran) {
             if (failures != 0) return 1;
             if (require_exec) {
-                std::fprintf(stderr, "FAIL vulkan_ocr_kernels: OKUREAD_VULKAN_REQUIRE_EXECUTION=1 but no shaderFloat64 device found\n");
+                std::fprintf(stderr, "FAIL vulkan_ocr_kernels: OKUREAD_VULKAN_REQUIRE_EXECUTION=1 but no GPU or CPU Vulkan device found\n");
                 return 1;
             }
-            std::printf("{\"event\":\"vulkan_ocr_kernels\",\"skipped\":\"no shaderFloat64 Vulkan device\"}\n");
+            std::printf("{\"event\":\"vulkan_ocr_kernels\",\"skipped\":\"no GPU or CPU Vulkan device\"}\n");
             return 77;
         }
     } catch (const std::exception& ex) {

@@ -1,7 +1,7 @@
 """Package an installed-layout build. No model download or engine reuse here.
 
 All outputs must be new directories under the local work storage (OKUREAD_WORK_DIR
-or <repo>/.work). The MSI's deferred action downloads pinned Medium models.
+or <repo>/.work). The MSI downloads CUDA assets only when required.
 Device plans are prepared offline on first read, or explicitly during setup.
 This script does not install or launch the application.
 """
@@ -26,10 +26,115 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
 from cuda_targets import builder_targets, installer_media, release_architectures  # noqa: E402
-PROGRAMS = ("oku_read.exe", "oku_read_worker.exe", "oku_read_document.exe",
-            "oku_read_snapshot_decoder.exe", "oku_read_setup_gpu.exe")
+from directml.stage_models import verify, verify_staged  # noqa: E402
+COMMON_PROGRAMS = ("oku_read.exe", "oku_read_document.exe", "oku_read_snapshot_decoder.exe")
+MSI_PROGRAMS = ("oku_read_worker.exe", "oku_read_setup_gpu.exe")
 CRT = ("msvcp140.dll", "msvcp140_atomic_wait.dll", "vcruntime140.dll", "vcruntime140_1.dll")
+DIRECTML_WORKER = "oku_read_directml_worker.exe"
+CPU_WORKER = "oku_read_cpu_worker.exe"
+VULKAN_WORKER = "oku_read_vulkan_worker.exe"
+DIRECTML_DLLS = ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "directml.dll")
+CPU_GRAPHS = ("models/det/medium/inference.onnx", "models/rec/medium/inference.onnx")
+ONNX_ASSETS = {*CPU_GRAPHS, "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
+               "models/directml/det.onnx", "models/directml/rec.onnx", "models/rec/medium/dictionary.bin",
+               "licenses/DirectML-LICENSE.txt", "licenses/DirectML-ThirdPartyNotices.txt",
+               "licenses/onnxruntime-LICENSE.txt", "licenses/onnxruntime-ThirdPartyNotices.txt"}
 DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
+CUDA_IMPORTS = ("nvcuda", "cudart", "nvrtc", "nvinfer", "nvonnxparser", "cublas", "cudnn", "nvjitlink")
+NCNN_MANIFEST = "models/ncnn/manifest.json"
+PRODUCT_LINKS = ("Privacy: https://okuread.okuflow.com/privacy/\n"
+                 "License: https://okuread.okuflow.com/license/\n")
+OFFLINE_NOTICE = ("The included Medium models support ONNX Runtime on CPU or DirectML and ncnn on Vulkan. "
+                  "See licenses for the runtime, model and third-party notices.\n")
+
+
+def check_layout(cache, version, *, portable=False, cuda_only=False, arch="x64"):
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ValueError("Use a three-part release version.")
+    settings = dict(re.findall(r"^(\w+):\w+=(.*)$", cache, re.MULTILINE))
+    if settings.get("CMAKE_BUILD_TYPE") != "Release" or settings.get("CMAKE_PROJECT_VERSION") != version:
+        raise ValueError("Package only a Release build matching --version.")
+    flags = dict(INSTALLED_LAYOUT=True, BUILD_INSTALLER=not portable, ENABLE_CUDA=not portable,
+                 ENABLE_DIRECTML=not cuda_only, ENABLE_VULKAN=not cuda_only and arch == "x64")
+    for key, enabled in flags.items():
+        values = ("ON", "TRUE", "YES", "Y", "1") if enabled else ("OFF", "FALSE", "NO", "N", "0")
+        if settings.get("OKUREAD_" + key, "").upper() not in values:
+            raise ValueError(f"Package requires OKUREAD_{key}={values[0]}. Use --cuda-only only for a CUDA-only MSI.")
+
+
+def check_imports(relative, dependencies, hybrid):
+    directml = hybrid and (relative == DIRECTML_WORKER or relative.lower() in DIRECTML_DLLS)
+    vulkan = hybrid and relative == VULKAN_WORKER
+    cpu = hybrid and relative == CPU_WORKER
+    if not dependencies:
+        raise ValueError(f"No imports in {relative}.")
+    if relative not in MSI_PROGRAMS and not relative.startswith("runtime/") and any(dep.startswith(CUDA_IMPORTS) for dep in dependencies):
+        raise ValueError(f"{relative} must be independent of CUDA/TensorRT.")
+    if relative == DIRECTML_WORKER and not {"onnxruntime.dll", "directml.dll"}.issubset(dependencies):
+        raise ValueError("The DirectML worker must import ONNX Runtime and DirectML.")
+    if cpu and "onnxruntime.dll" not in dependencies:
+        raise ValueError("The CPU worker must import ONNX Runtime.")
+    if vulkan and "vulkan-1.dll" not in dependencies:
+        raise ValueError("The Vulkan worker must import the system Vulkan loader.")
+    for dep in dependencies:
+        if vulkan and dep in ("vulkan-1.dll", "vcomp140.dll"):
+            continue
+        if cpu and dep == "onnxruntime.dll":
+            continue
+        if ("qt6" in dep or "python" in dep or dep.startswith(("vulkan-", "ncnn", "vcomp", "libomp", "libiomp"))
+                or (dep.startswith(("onnxruntime", "directml")) and not (directml and dep in DIRECTML_DLLS))):
+            raise ValueError(f"Unexpected dependency {dep} in {relative}.")
+
+
+def ncnn_assets():
+    # Git may check out the reference text with CRLF. The staged manifest
+    # itself must match the original LF bytes used by the worker.
+    data = (REPO_ROOT / "installer/ncnn-manifest.json").read_bytes().replace(b"\r\n", b"\n")
+    manifest = json.loads(data)
+    assets = {NCNN_MANIFEST: (len(data), hashlib.sha256(data).hexdigest())}
+    for task in ("det/medium", "rec/medium"):
+        for kind in ("param", "bin"):
+            entry = manifest[task]
+            size, sha = entry[kind + "_bytes"], entry[kind + "_sha256"]
+            if entry["fp16_weights"] is not False or size <= 0 or not re.fullmatch("[0-9a-f]{64}", sha):
+                raise ValueError(f"Invalid ncnn pin for {task}/{kind}.")
+            assets[f"models/ncnn/{task}/model.ncnn.{kind}"] = (size, sha)
+    return assets
+
+
+def copy_offline_payload(build, copy, crt, openmp, arch="x64"):
+    assets = verify_staged(build, arch=arch)
+    if assets.keys() != ONNX_ASSETS:
+        raise ValueError("Unexpected ONNX Runtime payload inventory.")
+    if assets["models/rec/medium/dictionary.bin"][1] != DICTIONARY_SHA:
+        raise ValueError("DirectML and CUDA dictionaries differ.")
+    ncnn = ncnn_assets() if arch == "x64" else {}
+    for relative, pin in ncnn.items():
+        verify(build / relative, pin)
+    # An older executable left after a partial rebuild could otherwise
+    # reject every graph even though the staged files themselves are valid.
+    graphs = {DIRECTML_WORKER: ("models/directml/det.onnx", "models/directml/rec.onnx"),
+              CPU_WORKER: CPU_GRAPHS, VULKAN_WORKER: (NCNN_MANIFEST,)}
+    pins = assets | ncnn
+    workers = [DIRECTML_WORKER, CPU_WORKER]
+    if ncnn:
+        workers.append(VULKAN_WORKER)
+    for name in workers:
+        binary = copy(build / name, name).read_bytes()
+        for graph in graphs[name]:
+            if pins[graph][1].encode("ascii") not in binary:
+                raise ValueError(f"Rebuild {name} with the pinned SHA-256 for {graph}.")
+    for relative, (_, sha) in pins.items():
+        copy(build / relative, relative, sha)
+    copy(crt / "msvcp140_1.dll", "msvcp140_1.dll")
+    if not ncnn:
+        return
+    copy(REPO_ROOT / "installer/ncnn-LICENSE.txt", "licenses/ncnn-LICENSE.txt")
+    if openmp is None:
+        openmp = crt.with_suffix(".OpenMP")
+    if not (openmp / "vcomp140.dll").is_file():
+        raise ValueError("Pass --openmp pointing to the x64 Microsoft.VC*.OpenMP redist directory.")
+    copy(openmp / "vcomp140.dll", "vcomp140.dll")
 
 
 def digest(path):
@@ -44,7 +149,7 @@ def local_output(path):
     return path
 
 
-def imports(path):
+def imports(path, arch="x64"):
     """Inspect PE imports via bounded reads without loading any executable or vendor DLL."""
     with path.open("rb") as stream:
         stream.seek(0, os.SEEK_END)
@@ -59,8 +164,9 @@ def imports(path):
             return chunk
         pe = struct.unpack("<I", read_at(0x3c, 4))[0]
         header = read_at(pe, 24)
-        if header[:4] != b"PE\0\0" or struct.unpack_from("<H", header, 4)[0] != 0x8664:
-            raise ValueError(f"Not an x64 PE: {path.name}")
+        machine = {"x64": 0x8664, "arm64": 0xaa64}[arch]
+        if header[:4] != b"PE\0\0" or struct.unpack_from("<H", header, 4)[0] != machine:
+            raise ValueError(f"Expected {arch} PE: {path.name}")
         sections, optsize = struct.unpack_from("<H", header, 6)[0], struct.unpack_from("<H", header, 20)[0]
         optional = pe + 24
         opt = read_at(optional, optsize)
@@ -73,20 +179,88 @@ def imports(path):
                 if address <= rva < address + max(virtual, rawsize):
                     return raw + rva - address
             raise ValueError("Invalid PE import mapping.")
-        rva = struct.unpack_from("<I", opt, 112 + 8)[0]
-        if not rva:
-            return []
-        start, result = offset(rva), []
-        for index in range(512):
-            descriptor = struct.unpack("<5I", read_at(start + 20 * index, 20))
-            if not any(descriptor):
-                return result
-            name_off = offset(descriptor[3])
-            stream.seek(name_off)
-            raw_name = stream.read(256)
-            end = raw_name.index(b"\0")
-            result.append(raw_name[:end].decode("ascii").lower())
-        raise ValueError("PE import count exceeds the package audit bound.")
+        result = []
+        # IMAGE_IMPORT_DESCRIPTOR and ImgDelayDescr both name dependencies.
+        for directory, size, name_index in ((1, 20, 3), (13, 32, 1)):
+            if struct.unpack_from("<I", opt, 108)[0] <= directory:
+                continue
+            rva = struct.unpack_from("<I", opt, 112 + 8 * directory)[0]
+            if not rva:
+                continue
+            start = offset(rva)
+            for index in range(512):
+                descriptor = read_at(start + size * index, size)
+                if not any(descriptor):
+                    break
+                name_rva = struct.unpack_from("<I", descriptor, name_index * 4)[0]
+                stream.seek(offset(name_rva))
+                raw_name = stream.read(256)
+                result.append(raw_name[:raw_name.index(b"\0")].decode("ascii").lower())
+            else:
+                raise ValueError("PE import count exceeds the package audit bound.")
+        return result
+
+
+class Payload:
+    """One allowlisted file inventory for staging, import auditing and packaging."""
+
+    def __init__(self, out):
+        self.root = out / "payload"
+        self.root.mkdir()
+        self.files = []
+
+    def record(self, relative, expected=None):
+        target = self.root / relative
+        sha = digest(target)
+        if not target.stat().st_size or (expected and sha != expected):
+            raise ValueError(f"Empty or changed payload file: {relative}")
+        self.files.append(dict(path=relative, bytes=target.stat().st_size, sha256=sha))
+
+    def copy(self, source, relative, expected=None):
+        before = digest(source)
+        if expected and before != expected:
+            raise ValueError(f"Pinned asset differs: {relative}")
+        target = self.root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Immutable SDK/model inputs stay linked. Build products must remain
+        # independent of later relinks, and CRT sources may be on another volume.
+        if any(source.resolve().is_relative_to((STORAGE / folder).resolve()) for folder in ("sdks", "models")):
+            os.link(source, target)
+        else:
+            shutil.copy2(source, target)
+        self.record(relative, before)
+        return target
+
+    def stage(self, args, hybrid, arch="x64", model_license_sha=None):
+        for name in COMMON_PROGRAMS:
+            self.copy(args.build / name, name)
+        for name in CRT:
+            # The ARM64 redist's _1 is for x64 emulation. Native ARM64
+            # uses vcruntime140.dll alone. The audit checks this below.
+            if arch == "arm64" and name == "vcruntime140_1.dll":
+                continue
+            self.copy(args.crt / name, name)
+        if hybrid:
+            copy_offline_payload(args.build, self.copy, args.crt, args.openmp, arch)
+        self.copy(REPO_ROOT / "third_party/okuflow/LICENSE", "licenses/OkuFlow-LICENSE.txt")
+        self.copy(args.crt_license, "licenses/Visual-Cpp-LICENSE.rtf")
+        self.copy(args.model_license, "licenses/Medium-model-LICENSE.txt", model_license_sha)
+
+    def audit(self, hybrid, arch="x64"):
+        audit = {}
+        names = {row["path"].lower() for row in self.files}
+        if len(names) != len(self.files):
+            raise ValueError("Duplicate payload filename.")
+        for row in self.files:
+            name = row["path"]
+            if name.lower().endswith((".exe", ".dll")):
+                dependencies = imports(self.root / name, arch)
+                check_imports(name, dependencies, hybrid)
+                for dll in dependencies:
+                    if dll.startswith(("vcomp", "msvcp", "vcruntime", "concrt")) and dll not in names:
+                        raise ValueError(f"Missing app-local dependency {dll} in {name}.")
+                audit[name] = dependencies
+        return audit
 
 
 class ArticleText(HTMLParser):
@@ -118,38 +292,25 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.35")
+    p.add_argument("--version", default="0.2.36")
+    p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
+    p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v3.json pin file")
     p.add_argument("--compression", choices=("high", "medium", "low", "none"), default="high")
     p.add_argument("--no-cab-cache", action="store_true", help="Disable reusable content-keyed CAB cache for immutable runtime DLLs")
     a = p.parse_args()
     t_start = time.perf_counter()
-    if not re.fullmatch(r"\d+\.\d+\.\d+", a.version): raise ValueError("Use a three-part MSI version.")
-    cache = (a.build / "CMakeCache.txt").read_text()
-    if "OKUREAD_INSTALLED_LAYOUT:BOOL=ON" not in cache or "OKUREAD_BUILD_INSTALLER:BOOL=ON" not in cache:
-        raise ValueError("Package only a build explicitly configured for installed layout and installer helpers.")
+    cache = (a.build / "CMakeCache.txt").read_text(encoding="utf-8")
+    check_layout(cache, a.version, cuda_only=a.cuda_only)
     architectures = re.search(r"^CMAKE_CUDA_ARCHITECTURES:[^=]+=(.+)$", cache, re.MULTILINE)
     shipping = release_architectures()
     if not architectures or sorted(architectures[1].strip().split(";")) != sorted(shipping):
         raise ValueError(f"Package only the msvc-cuda-release CUDA targets {shipping}. Use msvc-prototype.")
     media = installer_media(builder_targets(shipping))
+    hybrid = not a.cuda_only
     out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
-    payload = out / "payload"; payload.mkdir()
-    identities = []
-    def copy(source, relative, expected=None):
-        before = digest(source)
-        if expected and before != expected: raise ValueError(f"Pinned asset differs: {relative}")
-        target = payload / relative; target.parent.mkdir(parents=True, exist_ok=True)
-        # Immutable SDK/model inputs stay linked. Build products must remain
-        # independent of later relinks, and CRT sources may be on another volume.
-        if source.resolve().is_relative_to((STORAGE / "sdks").resolve()) or source.resolve().is_relative_to((STORAGE / "models").resolve()):
-            os.link(source, target)
-        else:
-            shutil.copy2(source, target)
-        if digest(target) != before: raise ValueError("Payload changed while copying.")
-        identities.append(dict(path=relative, bytes=target.stat().st_size, sha256=before))
-    for name in PROGRAMS: copy(a.build / name, name)
-    for name in CRT: copy(a.crt / name, name)
+    staged = Payload(out)
+    payload, identities, copy = staged.root, staged.files, staged.copy
     pins_path = a.pins
     if pins_path is None:
         for candidate in (STORAGE / "sdks/local-assets-v3.json", a.sdk.parent / "local-assets-v3.json",
@@ -158,6 +319,9 @@ def main():
                 pins_path = candidate
                 break
     pins = json.loads(pins_path.read_text())["files"] if pins_path else {}
+    staged.stage(a, hybrid, model_license_sha=pins.get("models/MODEL_LICENSES.txt"))
+    for name in MSI_PROGRAMS:
+        copy(a.build / name, name)
     for name in media.tensorrt:
         expected = pins.get("bin/" + name)
         if pins_path and not expected:
@@ -166,54 +330,46 @@ def main():
     cuda_bin = a.cuda / "bin" / "x64"
     if not cuda_bin.is_dir():
         cuda_bin = a.cuda / "bin"
-    nvrtc_dlls = sorted(cuda_bin.glob("nvrtc64_*.dll")) + sorted(cuda_bin.glob("nvrtc-builtins64_*.dll"))
-    if len(nvrtc_dlls) < 2:
-        raise ValueError(f"Expected nvrtc64_*.dll and nvrtc-builtins64_*.dll in {cuda_bin}")
-    for dll in nvrtc_dlls:
-        copy(dll, "runtime/" + dll.name)
+    for prefix in ("nvrtc64", "nvrtc-builtins64"):
+        matches = sorted(cuda_bin.glob(prefix + "_*.dll"))
+        if not matches or any(not re.fullmatch(prefix + r"_[0-9_]+\.dll", dll.name) for dll in matches):
+            raise ValueError(f"Expected versioned {prefix}_*.dll in {cuda_bin}")
+        for dll in matches:
+            copy(dll, "runtime/" + dll.name)
     copy(a.dictionary, "setup/dictionary.bin", DICTIONARY_SHA)
     repo = Path(__file__).resolve().parents[1]
-    copy(repo / "third_party/okuflow/LICENSE", "licenses/OkuFlow-LICENSE.txt")
     copy(repo / "third_party/nvapi/LICENSE", "licenses/NVAPI-LICENSE.txt")
     copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
-    copy(a.crt_license, "licenses/Visual-Cpp-LICENSE.rtf")
-    copy(a.model_license, "licenses/Medium-model-LICENSE.txt", pins.get("models/MODEL_LICENSES.txt"))
     copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
     notice = payload / "licenses/NOTICE.txt"
-    product_links = ("Privacy: https://okuread.okuflow.com/privacy/\n"
-                     "License: https://okuread.okuflow.com/license/\n")
+    backend = "Supported NVIDIA RTX GPUs use CUDA first. " + OFFLINE_NOTICE if hybrid else ""
     notice.write_text("OkuRead\n"
                       "GPL-3.0-only with an NVIDIA linking exception or a separate commercial license.\n"
-                      f"{product_links}\n"
+                      f"{PRODUCT_LINKS}\n"
+                      f"{backend}"
                       "Local whole-screen OCR using PaddleOCR PP-OCRv6 Medium with optional Tiny/Small accelerators.\n"
                       "NVIDIA TensorRT and CUDA are distributed under the included NVIDIA agreements, not the OkuFlow or model license.\n"
                       "Microsoft Visual C++ runtime terms are included separately.\n"
-                      "Setup downloads pinned models; first read prepares device-specific engines offline.\n"
+                      "Setup downloads pinned CUDA models when needed. CUDA prepares device-specific engines offline on first read.\n"
                       "No images or recognized text are saved by default.\n", encoding="utf-8")
-    identities.append(dict(path="licenses/NOTICE.txt", bytes=notice.stat().st_size, sha256=digest(notice)))
+    staged.record("licenses/NOTICE.txt")
     parser = ArticleText(); parser.feed(a.trt_license.read_text(encoding="utf-8"))
     vendor = "".join(parser.text)
     if "license grant" not in vendor.lower() or "TensorRT SUPPLEMENT" not in vendor:
         raise ValueError("TensorRT license article is incomplete.")
-    terms = ("OkuRead setup\n\nThis per-user installer downloads the Medium models and optional Tiny detector / Small recognizer. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
-             "Internet is needed during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
-             f"{product_links}\n"
+    terms = (f"OkuRead setup\n\n{backend}This per-user installer downloads Medium and optional Tiny / Small models when CUDA assets are needed. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
+             "CUDA model downloads require an internet connection during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
+             f"{PRODUCT_LINKS}\n"
              "Included NVIDIA components are subject to the following NVIDIA agreement and the CUDA terms installed in licenses. "
              "Other included component notices are installed in licenses.\n\n" + vendor)
     license_rtf = out / "SetupLicense.rtf"
     license_rtf.write_text("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22\n" + rtf_text(terms) + "}", encoding="ascii")
     t_staged = time.perf_counter()
-    audit = {}
-    for row in identities:
-        path = payload / row["path"]
-        if path.suffix.lower() in (".exe", ".dll"):
-            dependencies = imports(path); audit[row["path"]] = dependencies
-            if any("qt6" in dep or "onnxruntime" in dep or "python" in dep for dep in dependencies):
-                raise ValueError("Shipping payload acquired an unintended framework dependency.")
+    audit = staged.audit(hybrid)
     t_audited = time.perf_counter()
     runtime_hasher = hashlib.sha256()
     for row in sorted(identities, key=lambda r: r["path"]):
-        if media.disk_id_for(row["path"]) != media.app:
+        if hybrid or media.disk_id_for(row["path"]) != media.app:
             runtime_hasher.update(f"{row['path']}:{row['sha256']}\n".encode("ascii"))
     runtime_key = runtime_hasher.hexdigest()[:16]
 
@@ -261,10 +417,12 @@ def main():
     with (out / "wix-build.log").open("w", encoding="utf-8") as log:
         completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     t_wix_end = time.perf_counter()
-    manifest = dict(schema=1, version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
-                    bundled_model_weights=False, bundled_device_plans=False, payload=identities, imports=audit,
+    manifest = dict(schema=1, arch="x64", version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
+                    bundled_model_weights=hybrid, bundled_device_plans=False, payload=identities, imports=audit,
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)
+    if hybrid:
+        manifest.update(directml=True, cpu=True, vulkan=True)
     # This manifest is published alongside the installer. Keep the local
     # output directory in the build log only.
     if completed.returncode == 0: manifest.update(msi=msi.name, msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)

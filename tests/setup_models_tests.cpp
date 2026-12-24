@@ -2,6 +2,7 @@
 // version no longer uses. Works on generated scratch files under the project
 // work directory only; no installer, GPU or network.
 #include "../installer/setup_core.hpp"
+#include <okuread/prototype/packaged_gpu.hpp>
 #include <cstdio>
 #include <string>
 
@@ -33,6 +34,21 @@ size_t plans(const fs::path& generation) {
     return count;
 }
 void run() {
+    // The default hybrid preflight only asks for device capabilities. A
+    // driver DLL can be present with no devices or only older architectures.
+    const auto supported=[](int ordinal){return prototype::packaged_gpu(ordinal==1?prototype::packaged_sms[0]:61);};
+    check(first_compatible_device(0,supported,{})==-1,"driver without devices declines CUDA");
+    check(first_compatible_device(1,supported,{})==-1,"unsupported GPU declines CUDA");
+    check(first_compatible_device(3,supported,{})==1,"a later compatible GPU enables CUDA");
+    bool interrupted=false;
+    try{(void)first_compatible_device(1,[](int){return false;},[]{return true;});}
+    catch(const Cancelled&){interrupted=true;}
+    check(interrupted,"cancellation cannot become an unsupported GPU");
+    bool failed=false;
+    try{(void)first_compatible_device(1,[](int)->bool{throw Error("inventory failed");},{});}
+    catch(const Error&){failed=true;}
+    check(failed,"failed verification cannot become an unsupported GPU");
+
     // A plan's path takes up to 188 characters below this folder, and Windows
     // allows 259 in all. Keep the folder name short.
     const auto root=installation::data_root()/L"build"/(L"su"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64()%1000));
@@ -42,6 +58,26 @@ void run() {
     const auto& detector=assets[0];const auto& recognizer=assets[3];const auto& tiny=optional_assets[0];const auto& small=optional_assets[2];
     check(detector.relative==L"models/det/medium/inference.onnx" && recognizer.relative==L"models/rec/medium/inference.onnx" &&
           tiny.relative==L"models/det/tiny/inference.onnx" && small.relative==L"models/rec/small/inference.onnx","model table order");
+
+    // Keep settings.txt inside this test's unique scratch directory.
+    const auto offline=root/L"assets";
+    auto options=Transaction::begin(offline,new_id());
+    options.save_extra_models(false);
+    Transaction::load(offline,options.id).commit_settings_only();
+    check(active_id(offline).empty() && !extra_models_option(offline,L"").enabled &&
+          !fs::exists(options.generation()),"driverless setup keeps opt-out for a later CUDA repair");
+    auto repair=Transaction::begin(offline,new_id());
+    repair.save_extra_models(true);
+    repair.mark_directml_only();
+    Transaction::load(offline,repair.id).rollback();
+    check(!extra_models_option(offline,L"").enabled && !fs::exists(repair.generation()) &&
+          active_id(offline).empty(),"cancelled DirectML repair restores the driverless preference");
+    auto unsupported=Transaction::begin(offline,new_id());
+    unsupported.save_extra_models(true);
+    unsupported.mark_directml_only();
+    Transaction::load(offline,unsupported.id).commit_settings_only();
+    check(extra_models_option(offline,L"").enabled && !fs::exists(unsupported.generation()) &&
+          active_id(offline).empty(),"unsupported GPU saves explicit preferences without CUDA models");
 
     auto first=Transaction::begin(root,new_id());
     write(first.generation()/L"ready.txt",std::string(manifest_id)+"\nready\n");first.publish();first.commit();
@@ -77,6 +113,12 @@ void run() {
     write(after/L"ready.txt",std::string(manifest_id)+"\nready\n");second.publish();second.commit();
     check(!fs::exists(before) && plans(after)==4 && active_id(root)==second.id,"commit removes only the previous generation");
 
+    auto declined=Transaction::begin(root,new_id());
+    declined.mark_directml_only();
+    auto restored=Transaction::load(root,declined.id);
+    check(restored.directml_only(),"commit recognizes an explicit CUDA decline");
+    restored.commit_settings_only();
+    check(active_id(root)==second.id && !fs::exists(declined.generation()),"CUDA decline preserves previous models");
     auto third=Transaction::begin(root,new_id());bool stopped=false;
     write(third.generation()/detector.relative,"stand-in model");
     try{(void)keep_prepared_plans(after,third.generation(),[]{return true;});}catch(const Cancelled&){stopped=true;}

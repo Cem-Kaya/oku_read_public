@@ -182,6 +182,7 @@ inline std::optional<SourceBox> approximate_free_rectangle(SourceBox search,Sour
     }
     const auto unique=[](auto& a){std::sort(a.begin(),a.end());a.erase(std::unique(a.begin(),a.end()),a.end());};
     unique(xs);unique(ys);
+    if(xs.size()<2 || ys.size()<2)return {}; // No positive-area grid cell.
     const auto nx=xs.size(),ny=ys.size(),cost=nx*ny*6+clips.size()*4;
     if(work>maximum_work || cost>maximum_work-work)return {};
     work+=cost;

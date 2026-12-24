@@ -274,7 +274,12 @@ void draft_shape()
     CHECK(contains(text, L"auto refresh off, every 3 seconds"));
     CHECK(contains(text, L"Models now in GPU"));
     CHECK(contains(text, L"OCR GPU selection: unknown"));
-    CHECK(contains(text, L"Windows Graphics Capture, D3D11, CUDA, TensorRT"));
+    CHECK(contains(text, L"OCR path: no backend selected"));
+    auto selected = d;
+    selected.backend = okuread::prototype::accelerator::Backend::tensorrt;
+    CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, CUDA, TensorRT"));
+    selected.backend = okuread::prototype::accelerator::Backend::directml;
+    CHECK(contains(body(selected, false, 2, 2), L"Windows Graphics Capture, D3D11, D3D12, DirectML"));
     CHECK(!contains(text, L"not listed"));
     CHECK(!contains(text, L"Last read"));
 }

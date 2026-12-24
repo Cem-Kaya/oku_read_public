@@ -89,6 +89,8 @@ struct Application
         std::function<okuread::prototype::ShortcutChange(const okuread::prototype::ShortcutSet &, std::optional<unsigned>)> change_shortcuts;
         std::function<void(okuread::prototype::ModelRetention, bool)> retention;
         std::function<void(bool)> extra_models, automatic_hint_allowed;
+        std::function<void(unsigned)> prefer_backend;
+        std::function<unsigned()> available_backends;
         std::function<bool()> startup_enabled;
         std::function<bool(bool)> startup_changed;
         std::function<void()> status_changed;
@@ -173,6 +175,7 @@ struct Application
     ToolbarLayout toolbar;
     std::wstring models_text{L"Unloaded"};
     unsigned models_place{3};
+    unsigned ocr_engines_mask{okuread::prototype::default_ocr_engines_mask};
     unsigned shortcut_mask{okuread::prototype::all_shortcuts_mask};
     bool tray_available{true};
     int status_line{};
@@ -242,6 +245,7 @@ struct Application
     void apply_theme();
     void close_settings(bool restore_focus);
     void open_settings();
+    void ocr_engines_available(unsigned mask);
     void preferences_changed(const okuread::prototype::UiSettings &value);
     [[nodiscard]] LayoutRect usable_work(RECT work) const noexcept;
     void align_status_vertical(int measured_height);

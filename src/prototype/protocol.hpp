@@ -15,6 +15,7 @@
 
 namespace okuread::prototype::ipc {
 constexpr std::uint32_t magic=0x3350524f; // ORP3: readable OCR and visual geometry are separate authorities
+inline constexpr char models_released[]="GPU models released under the residency preference. No background OCR is running.";
 constexpr std::uint32_t maximum_payload=4*1024*1024;
 enum class Kind:std::uint32_t { read=1,cancel=2,prepare=3,residency=4,quit=5,preload=6,ready=101,status=102,result=103,failure=104,cancelled=105,prepared=106,metrics=107,residency_state=108,preparation_progress=109 };
 struct Header { std::uint32_t magic{},bytes{},kind{}; };

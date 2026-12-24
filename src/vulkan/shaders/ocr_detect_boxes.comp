@@ -4,7 +4,7 @@
 // rotated bounding box, applies the 1.4 unclip ratio, and emits up to 128
 // detected quads.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct DetectionStatus {
     int eligible;
@@ -97,19 +97,24 @@ void main() {
     int y0 = max(0, int(floor(miny)));
     int y1 = min(p.h - 1, int(ceil(maxy)));
 
-    double sum = 0.0;
+    // Compensate for rounding across large components without requiring FP64.
+    precise float sum = 0.0;
+    precise float correction = 0.0;
     int samples = 0;
     for (int y = y0; y <= y1; ++y) {
         for (int x = x0; x <= x1; ++x) {
             float u = float(x) * cc + float(y) * ss;
             float v = -float(x) * ss + float(y) * cc;
             if (u >= u0 && u <= u1 && v >= v0 && v <= v1) {
-                sum += double(prob[y * p.w + x]);
+                precise float term = prob[y * p.w + x] - correction;
+                precise float next = sum + term;
+                correction = (next - sum) - term;
+                sum = next;
                 ++samples;
             }
         }
     }
-    float score = float(sum);
+    float score = sum;
     if (samples == 0 || isnan(score) || isinf(score) || (score / float(samples) < 0.4)) {
         return;
     }

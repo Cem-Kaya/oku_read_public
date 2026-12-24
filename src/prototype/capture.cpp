@@ -22,45 +22,6 @@ using winrt::com_ptr;
 using namespace winrt::Windows::Graphics::Capture;
 using namespace winrt::Windows::Graphics::DirectX;
 using namespace winrt::Windows::Graphics::DirectX::Direct3D11;
-std::uint64_t key(LUID id) { return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(id.HighPart))<<32)|id.LowPart; }
-BOOL CALLBACK collect(HMONITOR monitor,HDC,LPRECT,LPARAM argument) {
-    reinterpret_cast<std::vector<HMONITOR>*>(argument)->push_back(monitor);return TRUE;
-}
-// Take one snapshot for the whole inventory, even with several outputs.
-std::vector<DISPLAYCONFIG_PATH_INFO> active_paths() {
-    UINT32 np{},nm{};
-    if(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&np,&nm)!=ERROR_SUCCESS || np>256 || nm>1024)
-        throw std::runtime_error("Current display color metadata is unavailable.");
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(np);std::vector<DISPLAYCONFIG_MODE_INFO> modes(nm);
-    if(QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&np,paths.data(),&nm,modes.data(),nullptr)!=ERROR_SUCCESS)
-        throw std::runtime_error(worker_message::display_configuration_changed);
-    paths.resize(np);
-    return paths;
-}
-void display_metadata(Monitor& monitor,std::span<const DISPLAYCONFIG_PATH_INFO> paths) {
-    for(const auto& path:paths) {
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
-        source.header={DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,sizeof(source),path.sourceInfo.adapterId,path.sourceInfo.id};
-        if(DisplayConfigGetDeviceInfo(&source.header)!=ERROR_SUCCESS || monitor.name!=source.viewGdiDeviceName)continue;
-        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO color{};
-        color.header={DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,sizeof(color),path.targetInfo.adapterId,path.targetInfo.id};
-        if(DisplayConfigGetDeviceInfo(&color.header)!=ERROR_SUCCESS)throw std::runtime_error("Display color state is unavailable.");
-        const bool hdr=color.advancedColorEnabled!=0;
-        float white=80;
-        if(hdr) {
-            DISPLAYCONFIG_SDR_WHITE_LEVEL level{};
-            level.header={DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,sizeof(level),path.targetInfo.adapterId,path.targetInfo.id};
-            if(DisplayConfigGetDeviceInfo(&level.header)!=ERROR_SUCCESS || !level.SDRWhiteLevel || level.SDRWhiteLevel>125000)
-                throw std::runtime_error("The HDR desktop white level is unavailable.");
-            white=static_cast<float>(level.SDRWhiteLevel)*.08F;
-        }
-        if(!monitor.paths.empty() && (monitor.hdr!=hdr || monitor.white_nits!=white || monitor.rotation!=static_cast<unsigned>(path.targetInfo.rotation)))throw std::runtime_error("Cloned displays have incompatible color or rotation settings.");
-        monitor.hdr=hdr;monitor.white_nits=white;monitor.rotation=static_cast<unsigned>(path.targetInfo.rotation);
-        monitor.paths.push_back({key(path.sourceInfo.adapterId),key(path.targetInfo.adapterId),path.sourceInfo.id,path.targetInfo.id});
-    }
-    if(monitor.paths.empty())throw std::runtime_error(worker_message::adapter_disappeared);
-    std::sort(monitor.paths.begin(),monitor.paths.end());
-}
 struct Wake {
     winrt::handle event{CreateEventW(nullptr,FALSE,FALSE,nullptr)};
     std::atomic<bool> closed{};
@@ -127,6 +88,7 @@ struct Capture::Impl {
         GraphicsCaptureItem::Closed_revoker revoke;
     };
     com_ptr<IDXGIFactory1> factory;std::map<std::uint64_t,Device> devices;std::map<HMONITOR,Target> targets;
+    std::vector<int> configured_devices;
     bool capture_supported{};
 
     const IDirect3DDevice& capture_device(Device& device) {
@@ -165,15 +127,17 @@ struct Capture::Impl {
         // No device, or a driver older than this worker, is named to the person
         // (Opus, UI round 5). Nothing is allocated yet, so it unwinds safely.
         const auto init=cuInit(0);
-        if(init==CUDA_ERROR_NO_DEVICE || init==CUDA_ERROR_SYSTEM_DRIVER_MISMATCH)
-            throw std::runtime_error(worker_message::no_nvidia_gpu);
-        if(init!=CUDA_SUCCESS)gpu_fault(static_cast<int>(init),"capture_driver_init");
+        // cuInit precedes all work and cannot leave an in-flight request.
+        // A broken or stub driver may still coexist with a working DirectML adapter.
+        if(init!=CUDA_SUCCESS)throw std::runtime_error(worker_message::no_nvidia_gpu);
         int count{};if(cuDeviceGetCount(&count)!=CUDA_SUCCESS || count<1)throw std::runtime_error(worker_message::no_nvidia_gpu);
-        for(int i=0;i<count;++i) {
-            unsigned flags{};int active{};
-            if(cuDevicePrimaryCtxGetState(i,&flags,&active)!=CUDA_SUCCESS)throw std::runtime_error("Cannot establish the GPU wait policy.");
-            if(!active && cuDevicePrimaryCtxSetFlags(i,CU_CTX_SCHED_BLOCKING_SYNC)!=CUDA_SUCCESS)throw std::runtime_error("Cannot configure blocking GPU waits.");
-        }
+        configured_devices=configured_cuda_devices(count,[](int ordinal) {
+            CUdevice device{};unsigned flags{};int active{};
+            if(cuDeviceGet(&device,ordinal)!=CUDA_SUCCESS ||
+               cuDevicePrimaryCtxGetState(device,&flags,&active)!=CUDA_SUCCESS)return false;
+            return active || cuDevicePrimaryCtxSetFlags(device,CU_CTX_SCHED_BLOCKING_SYNC)==CUDA_SUCCESS;
+        });
+        if(configured_devices.empty())throw std::runtime_error(worker_message::no_nvidia_gpu);
     }
     struct Adapter { std::uint64_t id;com_ptr<IDXGIAdapter1> dxgi;std::optional<int> probed; };
     std::vector<Adapter> graphics_adapters() {
@@ -192,7 +156,7 @@ struct Capture::Impl {
             DXGI_ADAPTER_DESC1 desc{};winrt::check_hresult(adapter->GetDesc1(&desc));
             // A usable NVIDIA device can expose zero DXGI outputs on a laptop.
             if(desc.VendorId==0x10de && !(desc.Flags&DXGI_ADAPTER_FLAG_SOFTWARE))
-                result.push_back({key(desc.AdapterLuid),std::move(adapter),{}});
+                result.push_back({adapter_key(desc.AdapterLuid),std::move(adapter),{}});
         }
         return result;
     }
@@ -224,8 +188,8 @@ struct Capture::Impl {
             if(status==cudaErrorMemoryAllocation)throw std::runtime_error(worker_message::gpu_memory_low);
             return -1;
         }
-        if(count!=1 || cuda[0]<0)return -1;
-#ifdef OKUREAD_INSTALLED_LAYOUT
+        if(count!=1 || std::find(configured_devices.begin(),configured_devices.end(),cuda[0])==configured_devices.end())return -1;
+#if defined(OKUREAD_INSTALLED_LAYOUT) || defined(OKUREAD_HAS_DIRECTML_WORKER)
         // Apply the same architecture check as setup before committing the
         // route. An unsupported adapter must not hide a usable second GPU.
         cudaDeviceProp properties{};
@@ -245,28 +209,17 @@ struct Capture::Impl {
 Capture::Capture():impl_(std::make_unique<Impl>()) { }
 Capture::~Capture()=default;
 std::vector<Monitor> Capture::inventory() {
-    std::vector<HMONITOR> handles;winrt::check_bool(EnumDisplayMonitors(nullptr,nullptr,collect,reinterpret_cast<LPARAM>(&handles)));
-    if(handles.empty() || handles.size()>32)throw std::runtime_error("The enabled monitor inventory is unavailable or exceeds this prototype's bound.");
+    auto monitors=monitor_inventory();
     auto adapters=impl_->graphics_adapters();
-    const auto paths=active_paths();
-    std::vector<Monitor> monitors;
-    for(const auto handle:handles) {
-        MONITORINFOEXW info{};info.cbSize=sizeof(info);winrt::check_bool(GetMonitorInfoW(handle,&info));
-        Monitor monitor;monitor.handle=handle;monitor.desktop={info.rcMonitor.left,info.rcMonitor.top,info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top};
-        monitor.name=info.szDevice;
-        if(!monitor.desktop.valid() || monitor.desktop.width>30720 || monitor.desktop.height>30720)throw std::runtime_error("An enabled display exceeds the qualified coordinate bounds.");
-        // QueryDisplayConfig identifies the active source independently of the
-        // GPU that can own capture textures. Never substitute a different panel.
-        display_metadata(monitor,paths);
+    for(auto& monitor:monitors) {
         const auto route=choose_capture_route(monitor.paths,adapters,[&](auto& adapter){
             // Remember failed probes only until the next inventory.
             if(!adapter.probed)adapter.probed=impl_->try_device(adapter);
             return *adapter.probed;
         });
         if(!route)throw std::runtime_error(worker_message::monitor_interop);
-        monitor.route=*route;monitors.push_back(std::move(monitor));
+        monitor.route=*route;
     }
-    std::sort(monitors.begin(),monitors.end(),[](const Monitor& a,const Monitor& b) { return a.desktop.y!=b.desktop.y?a.desktop.y<b.desktop.y:a.desktop.x<b.desktop.x; });
     // Any topology, size, name or adapter difference drops that target.
     for(auto it=impl_->targets.begin();it!=impl_->targets.end();)
         it=std::any_of(monitors.begin(),monitors.end(),[&](const Monitor& m){return m.handle==it->first && Impl::matches(it->second,m);})?std::next(it):impl_->targets.erase(it);

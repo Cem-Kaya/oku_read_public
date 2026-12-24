@@ -399,10 +399,23 @@ void Application::open_settings()
     in.startup_enabled = hooks.startup_enabled && hooks.startup_enabled();
     in.startup_changed = hooks.startup_changed;
     in.model_location = models_text;
+    if (hooks.available_backends)
+        ocr_engines_mask = okuread::prototype::engine_availability(hooks.available_backends());
+    if (root)
+        SetPropW(root, L"OkuRead.App.AvailableBackends", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(ocr_engines_mask)));
+    in.available_ocr_engines = ocr_engines_mask;
     in.shortcuts = shortcut_mask;
     in.change_shortcuts = hooks.change_shortcuts;
     flyout.open(std::move(in));
     SetPropW(root, L"OkuRead.App.SettingsOpen", reinterpret_cast<HANDLE>(1));
+}
+
+void Application::ocr_engines_available(unsigned mask)
+{
+    ocr_engines_mask = okuread::prototype::engine_availability(mask);
+    if (root)
+        SetPropW(root, L"OkuRead.App.AvailableBackends", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(ocr_engines_mask)));
+    flyout.ocr_engines(ocr_engines_mask);
 }
 
 void Application::preferences_changed(const okuread::prototype::UiSettings &value)
@@ -410,6 +423,7 @@ void Application::preferences_changed(const okuread::prototype::UiSettings &valu
     const bool appearance_changed = value.appearance != preferences.appearance;
     const bool cover_changed = value.cover_letters != preferences.cover_letters;
     const bool auto_hide_toggled = value.auto_hide_controls != preferences.auto_hide_controls;
+    const bool ocr_engine_changed = value.ocr_engine != preferences.ocr_engine;
     preferences = value;
     if (auto_hide_toggled)
         auto_hide_changed();
@@ -421,6 +435,8 @@ void Application::preferences_changed(const okuread::prototype::UiSettings &valu
         else
             refresh_palette();
     }
+    if (ocr_engine_changed)
+        SetPropW(root, L"OkuRead.App.PreferredBackend", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(static_cast<unsigned>(value.ocr_engine))));
     if (!test_auto_interval_ms)
         auto_refresh.interval(std::chrono::milliseconds(value.interval_ms), steady_now());
     if (appearance_changed)
@@ -428,6 +444,8 @@ void Application::preferences_changed(const okuread::prototype::UiSettings &valu
     apply_retention();
     if (hooks.preferences)
         hooks.preferences();
+    if (ocr_engine_changed && hooks.prefer_backend)
+        hooks.prefer_backend(static_cast<unsigned>(value.ocr_engine));
 }
 
 LayoutRect Application::usable_work(RECT work) const noexcept

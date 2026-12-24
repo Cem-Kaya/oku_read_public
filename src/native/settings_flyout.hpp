@@ -27,7 +27,8 @@ inline constexpr unsigned interval_control_id = 1101, appearance_control_id = 11
                           shortcut_apply_id = 1143, shortcut_reset_id = 1144, shortcut_status_id = 1145,
                           screenshots_control_id = 1117, screenshots_hint_id = 1118,
                           cover_control_id = 1115, cover_hint_id = 1116,
-                          auto_hide_control_id = 1150, auto_hide_hint_id = 1151;
+                          auto_hide_control_id = 1150, auto_hide_hint_id = 1151,
+                          ocr_engine_control_id = 1152, ocr_engine_hint_id = ocr_engine_control_id + prototype::ocr_engine_count;
 
 [[nodiscard]] constexpr const wchar_t *startup_line(bool enabled, bool applied = true) noexcept
 {
@@ -53,6 +54,36 @@ inline constexpr wchar_t cover_help[] =
 }
 inline constexpr wchar_t screenshots_help[] =
     L"Lets screenshots, recordings and screen sharing show the text OkuRead draws. Turns off when OkuRead quits. OkuRead saves no picture.";
+inline constexpr wchar_t ocr_engine_help[] =
+    L"Choose which compatible engine reads text on this PC. Unavailable engines are disabled. CUDA/TensorRT requires a compatible NVIDIA GPU and driver. "
+    L"CPU temporarily copies the screen image to system RAM only and never writes it to disk. "
+    L"Changes take effect on the next read.";
+[[nodiscard]] inline std::wstring ocr_engine_line(prototype::OcrEngine selected, unsigned available_mask)
+{
+    if (!available_mask)
+        return L"Checking available OCR engines. Your saved choice still applies.";
+    const auto id = static_cast<unsigned>(selected);
+    const auto mask = (available_mask & prototype::all_ocr_engines_mask) | prototype::default_ocr_engines_mask;
+    if (id >= prototype::ocr_engine_count)
+        return L"Automatic. Picks the best compatible engine on this PC. CPU temporarily copies the screen image to system RAM only, never to disk. Changes take effect on the next read.";
+    if (selected != prototype::OcrEngine::automatic && (mask & (1U << id)) == 0)
+        return std::wstring(prototype::ocr_engine_labels[id]) +
+               L" is not available on this PC. Using Automatic on the next read.";
+    switch (selected)
+    {
+    case prototype::OcrEngine::automatic:
+        return L"Automatic. Picks the best compatible engine on this PC. CPU temporarily copies the screen image to system RAM only, never to disk. Changes take effect on the next read.";
+    case prototype::OcrEngine::cuda:
+        return L"CUDA/TensorRT. Runs OCR on an NVIDIA GPU. Changes take effect on the next read.";
+    case prototype::OcrEngine::directml:
+        return L"DirectML. Runs OCR on a DirectX 12 GPU. Changes take effect on the next read.";
+    case prototype::OcrEngine::vulkan:
+        return L"Vulkan. Runs OCR on a Vulkan GPU. Changes take effect on the next read.";
+    case prototype::OcrEngine::cpu:
+        return L"CPU. Temporarily copies the screen image to system RAM only, never to disk. Changes take effect on the next read.";
+    }
+    return {};
+}
 inline constexpr UINT settings_dismiss_message = WM_APP + 152;
 
 class SettingsFlyout
@@ -68,6 +99,7 @@ class SettingsFlyout
         IAccPropServices *properties{};
         std::wstring notice;
         std::wstring model_location;
+        unsigned available_ocr_engines{prototype::default_ocr_engines_mask};
         unsigned shortcuts{prototype::all_shortcuts_mask};
         std::function<prototype::ShortcutChange(const prototype::ShortcutSet &, std::optional<unsigned>)> change_shortcuts;
         bool startup_enabled{};
@@ -85,6 +117,7 @@ class SettingsFlyout
     void repaint();
     void affinity(DWORD value);
     void model_location(const std::wstring &location);
+    void ocr_engines(unsigned available_mask);
     void toggle_advanced();
     void toggle_shortcuts();
 
@@ -117,6 +150,8 @@ class SettingsFlyout
         return choices.at(static_cast<std::size_t>(SendMessageW(combo, CB_GETCURSEL, 0, 0))).milliseconds;
     }
     void selection_changed();
+    void populate_ocr_engines();
+    void ocr_engine_edited(unsigned index);
     void arrange();
     [[nodiscard]] int rule_height() const noexcept { return std::max(1, input_.style->scale(1)); }
     void paint_rules(HDC dc, const RECT &area) const;
@@ -129,9 +164,11 @@ class SettingsFlyout
 
     Input input_;
     HWND popup_{}, heading_{}, help_{}, help_button_{}, notice_{}, quit_{}, close_{}, extra_models_{}, extra_hint_{}, startup_{}, startup_hint_{}, advanced_{}, advanced_hint_{}, document_{}, model_state_{};
-    std::array<HWND, 3> groups_{};
+    std::array<HWND, 2> groups_{};
     HWND shortcuts_{}, shortcuts_note_{}, document_keys_note_{}, screenshots_{}, screenshots_hint_{}, cover_{}, cover_hint_{};
     HWND auto_hide_{}, auto_hide_hint_{};
+    HWND ocr_engine_label_{}, ocr_engine_hint_{};
+    std::array<HWND, prototype::ocr_engine_count> engines_{};
     HWND shortcut_apply_{}, shortcut_reset_{}, shortcut_status_{};
     unsigned shortcut_row_{};
     std::array<HWND, 3> shortcut_labels_{}, shortcut_combos_{};

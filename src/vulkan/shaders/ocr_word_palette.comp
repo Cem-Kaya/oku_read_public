@@ -1,0 +1,39 @@
+#version 450
+// One bounded sample grid per word. Return two colors only for a repeated
+// background and a contrasting ink cluster. This grants no ink or fill authority.
+layout(local_size_x=128) in;
+layout(binding=0,std430) readonly buffer Screen { uint pixels[]; };
+layout(binding=1,std430) readonly buffer Regions { ivec4 boxes[]; };
+layout(binding=2,std430) writeonly buffer Palettes { uvec2 colors[]; };
+layout(push_constant) uniform Params { int width; } p;
+shared uint samples[128];
+
+ivec3 rgb(uint c) { return ivec3((c>>16)&255u, (c>>8)&255u, c&255u); }
+int diff(uint a, uint b) {
+    ivec3 d=abs(rgb(a)-rgb(b));
+    return max(d.x,max(d.y,d.z));
+}
+void main() {
+    uint i=gl_LocalInvocationIndex, word=gl_WorkGroupID.x;
+    ivec4 r=boxes[word];
+    ivec2 xy=r.xy+(2*ivec2(i%16u,i/16u)+1)*r.zw/ivec2(32,16);
+    samples[i]=pixels[xy.y*p.width+xy.x]&0xffffffu;
+    barrier();
+    if (i!=0u) return;
+    // Majority vote on near-identical colors, then validate the majority.
+    uint bg=0u, fg=0u;
+    int votes=0;
+    for(int j=0;j<128;++j) {
+        if(votes==0) bg=samples[j];
+        votes+=diff(bg,samples[j])<=10 ? 1 : -1;
+    }
+    int paper=0, contrast=0, ink=0;
+    for(int j=0;j<128;++j) {
+        int d=diff(bg,samples[j]);
+        if(d<=10) ++paper;
+        if(d>contrast) { contrast=d; fg=samples[j]; }
+    }
+    for(int j=0;j<128;++j) if(diff(fg,samples[j])<=24) ++ink;
+    colors[word]=(paper>=70 && contrast>=64 && ink>=3)
+        ? uvec2(fg,bg) : uvec2(0);
+}

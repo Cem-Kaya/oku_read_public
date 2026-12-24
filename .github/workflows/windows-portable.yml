@@ -1,0 +1,66 @@
+name: Windows portable
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    paths-ignore: ['docs/**', '**/*.md']
+  pull_request:
+    paths-ignore: ['docs/**', '**/*.md']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    name: Test x64 CPU worker and cross-build native ARM64 ZIP
+    runs-on: windows-2022
+    timeout-minutes: 35
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.11.9'
+          architecture: x64
+      - name: Locate the cross compiler and prepare pinned host tools, SDKs and models
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -version '[17.0,18.0)' -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath
+          if (!$vs) { throw 'VS 2022 ARM64 tools are required.' }
+          $work = "$env:RUNNER_TEMP\okuread-work"
+          "VCVARS=$vs\VC\Auxiliary\Build\vcvarsall.bat" >> $env:GITHUB_ENV
+          "OKUREAD_WORK_DIR=$work" >> $env:GITHUB_ENV
+          python -B -m venv "$work\venv"
+          $python = "$work\venv\Scripts\python.exe"
+          & $python -B -m pip install --disable-pip-version-check --no-cache-dir --only-binary=:all: --require-hashes -r tools/ci/portable-requirements.txt
+          & $python -B tools/ci/portable_inputs.py --work $work
+      # Fresh shells keep the target's LIB, INCLUDE and compiler paths separate.
+      - name: Run audited x64 CPU worker tests with generated inputs
+        shell: cmd
+        run: |
+          call "%VCVARS%" x64 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          pwsh -NoProfile -File tools\ci\portable.ps1 -Arch x64 || exit /b 1
+      - name: Build ARM64 shipping layout and verify portable archive
+        shell: cmd
+        run: |
+          call "%VCVARS%" x64_arm64 10.0.26100.0 -vcvars_ver=14.44 || exit /b 1
+          pwsh -NoProfile -File tools\ci\portable.ps1 -Arch arm64 || exit /b 1
+      - name: Retain the verified ZIP, inventory and checksums
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: OkuRead-windows-arm64-portable
+          path: |
+            ${{ runner.temp }}/okuread-work/portable/OkuRead-*-arm64-portable.zip
+            ${{ runner.temp }}/okuread-work/portable/portable-manifest.json
+            ${{ runner.temp }}/okuread-work/portable/SHA256SUMS
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14

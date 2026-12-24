@@ -1,7 +1,7 @@
 #pragma once
 // Pure, CUDA-free candidate merging, seam-sliver pruning, long-line window
 // splitting, and word deduplication shared by Windows (pipeline.cpp) and
-// Linux (src/vulkan/ocr_pipeline.cpp).
+// Linux (src/gpu/ocr_pipeline.cpp).
 #include "candidate_geometry.hpp"
 #include "ocr_word.hpp"
 #include <okuread/prototype/snapshot_limits.hpp>

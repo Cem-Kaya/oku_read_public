@@ -51,7 +51,7 @@ if [[ ! -s /etc/pacman.d/gnupg/trustdb.gpg ]]; then
   pacman-key --populate archlinux
 fi
 
-packages=(base-devel cmake ninja python git openssl clang lld gdb)
+packages=(base-devel cmake ninja python git openssl clang lld gdb onnxruntime-cpu)
 if (( cuda )); then
   packages+=(cuda)
 fi

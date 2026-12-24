@@ -3,7 +3,7 @@
 // cuda/ocr_detect_post.cu). Projects each active component pixel onto the
 // component's PCA axes and updates (u0, u1, v0, v1) via float CAS atomics.
 
-layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 struct Component {
     int n;

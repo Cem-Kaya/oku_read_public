@@ -10,7 +10,12 @@ if($Tag -notmatch '^v\d+\.\d+\.\d+$' -or $Commit -notmatch '^[a-f0-9]{40}$') { t
 $folder=[IO.Path]::GetFullPath($Directory)
 $version=$Tag.Substring(1)
 $msiName='OkuRead-'+$version+'-x64.msi'
-$expected=@($msiName,'package-manifest.json','release-manifest.json') | Sort-Object
+$expected=@($msiName,'package-manifest.json','release-manifest.json'
+    foreach($arch in 'x64','arm64') {
+        "OkuRead-$version-$arch-portable.zip"
+        "portable-$arch-manifest.json"
+    }
+) | Sort-Object
 $seen=@()
 foreach($line in Get-Content -LiteralPath (Join-Path $folder 'SHA256SUMS')) {
     if($line -notmatch '^([a-f0-9]{64})  ([A-Za-z0-9._-]+)$') { throw 'Invalid checksum record.' }
@@ -26,7 +31,14 @@ if($receipt.schema -ne 1 -or $receipt.version -ne $version -or $receipt.source_c
 $q=$receipt.qualification
 if(-not $q.passed -or -not $q.complete -or $q.test_count -lt 1 -or $q.failed -ne 0 -or $q.skipped -ne 0 -or -not $q.private_desktop_cleanup) { throw 'Complete local application qualification is required.' }
 if(-not $receipt.installed_layout.passed -or $receipt.installed_layout.test_count -lt 1) { throw 'Installed-layout checks are required.' }
-if(-not $package.installed_layout -or -not $package.runtime_offline -or $package.bundled_model_weights -or $package.bundled_device_plans -or $package.version -ne $version) { throw 'Unexpected package layout or runtime policy.' }
+if(-not $package.installed_layout -or -not $package.runtime_offline -or $package.bundled_device_plans -or $package.version -ne $version) { throw 'Unexpected package layout or runtime policy.' }
+. (Join-Path $PSScriptRoot 'directml_payload.ps1')
+Assert-DirectMLPayload $package
+if ($package.directml -ne $true -or $package.cpu -ne $true -or $package.vulkan -ne $true) {
+    throw 'Publication requires the hybrid MSI with all four workers.'
+}
+& python -B (Join-Path $PSScriptRoot 'verify_portable.py') --directory $folder --version $version
+if ($LASTEXITCODE) { throw 'Portable release verification failed.' }
 $msi=Get-Item -LiteralPath (Join-Path $folder $msiName)
 $actual=(Get-FileHash -LiteralPath $msi.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
 if($package.msi_sha256 -ne $actual -or $package.msi_bytes -ne $msi.Length -or $receipt.msi.sha256 -ne $actual -or $receipt.msi.bytes -ne $msi.Length -or $receipt.msi.filename -ne $msiName) { throw 'MSI differs from the tested package.' }
@@ -46,6 +58,6 @@ foreach($entry in $receipt.source_files) {
     $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($canonical)).ToLowerInvariant()
     if($hash -ne $entry.normalized_sha256) { throw ('Tagged source differs from qualification: '+$entry.path) }
 }
-& (Join-Path $PSScriptRoot 'verify_msi.ps1') -Msi $msi.FullName -Version $version -Report (Join-Path $folder 'msi-structure-result.json')
+& (Join-Path $PSScriptRoot 'verify_msi.ps1') -Msi $msi.FullName -Version $version -Report (Join-Path $folder 'msi-structure-result.json') -ExpectedDirectML $true
 if($LASTEXITCODE) { throw 'MSI structure validation failed.' }
 [ordered]@{event='release_verified';passed=$true;tag=$Tag;source_commit=$Commit;local_application_tests=$q.test_count;installed_layout_tests=$receipt.installed_layout.test_count;source_files=$source.Count;msi_sha256=$actual;gpu_tests_ran_on_github=$false;msi_installed=$false} | ConvertTo-Json -Compress
