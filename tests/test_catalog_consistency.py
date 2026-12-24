@@ -100,6 +100,8 @@ def registered_test_names_for(platform: str) -> set[str]:
     if platform == "windows":
         files.extend([ROOT / "cmake" / "Native.cmake", ROOT / "cmake" / "Prototype.cmake",
                       ROOT / "cmake" / "DirectML.cmake"])
+    if platform == "linux":
+        files.append(ROOT / "cmake" / "LinuxTensorRT.cmake")
     files.append(ROOT / "cmake" / "VulkanKernels.cmake")
     names: set[str] = set()
     for path in files:

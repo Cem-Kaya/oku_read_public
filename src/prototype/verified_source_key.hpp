@@ -1,6 +1,10 @@
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
 #include <bcrypt.h>
+#else
+#include <okuread/ocr/artifacts.hpp>
+#endif
 #include <array>
 #include <cstdint>
 #include <span>
@@ -19,9 +23,14 @@ inline Digest key(const Digest& source,std::span<const unsigned char> descriptor
  std::vector<unsigned char> b;const char tag[]="OKUSOURCEKEY1";
  b.insert(b.end(),tag,tag+sizeof(tag)-1);b.insert(b.end(),source.begin(),source.end());
  const auto n=std::uint64_t(descriptor.size());for(int i=0;i<8;++i)b.push_back(static_cast<unsigned char>(n>>(8*i)));
- b.insert(b.end(),descriptor.begin(),descriptor.end());Digest out{};
+ b.insert(b.end(),descriptor.begin(),descriptor.end());
+#ifndef _WIN32
+ return okuread::sha256(std::as_bytes(std::span(b)));
+#else
+ Digest out{};
  if(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,b.data(),static_cast<ULONG>(b.size()),out.data(),32)<0)throw std::runtime_error("Source key hash failed.");
  return out;
+#endif
 }
 #ifndef OKUREAD_SOURCE_KEY_CPU_ONLY
 void hash_image(gpu::Image,size_t,unsigned char*,cudaStream_t);

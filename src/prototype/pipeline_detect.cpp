@@ -577,8 +577,8 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
         // Deliberately conservative private candidate. Retain entire original
         // tiles, including overlap and subsequent capacity recursion.
         const int radius=static_cast<int>(verified::limit(L"OKUREAD_TEST_COARSE_RADIUS",64));
-        const unsigned milli=GetEnvironmentVariableW(L"OKUREAD_TEST_COARSE_THRESHOLD_MILLI",nullptr,0)?static_cast<unsigned>(verified::limit(L"OKUREAD_TEST_COARSE_THRESHOLD_MILLI",300)):50U;
-        const unsigned micro=GetEnvironmentVariableW(L"OKUREAD_TEST_COARSE_THRESHOLD_MICRO",nullptr,0)?static_cast<unsigned>(verified::limit(L"OKUREAD_TEST_COARSE_THRESHOLD_MICRO",300000)):milli*1000;
+        const unsigned milli=experiment_value(L"OKUREAD_TEST_COARSE_THRESHOLD_MILLI",nullptr,0)?static_cast<unsigned>(verified::limit(L"OKUREAD_TEST_COARSE_THRESHOLD_MILLI",300)):50U;
+        const unsigned micro=experiment_value(L"OKUREAD_TEST_COARSE_THRESHOLD_MICRO",nullptr,0)?static_cast<unsigned>(verified::limit(L"OKUREAD_TEST_COARSE_THRESHOLD_MICRO",300000)):milli*1000;
         const float threshold=static_cast<float>(micro)/1000000.F;
         std::erase_if(work,[&](const Work& item){
             const auto r=item.region.scaled;

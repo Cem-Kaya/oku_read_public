@@ -1,6 +1,6 @@
 # Release-gate install/uninstall test on disposable GitHub runners, never the
 # owner's installation. Setup may enumerate CUDA devices, but does no capture,
-# input, engine preparation, inference or application launch.
+# input, engine preparation, inference or application launch during setup. Validate generated text after setup.
 param(
     [Parameter(Mandatory)][string]$Msi,
     [Parameter(Mandatory)][string]$PackageManifest,
@@ -23,6 +23,7 @@ New-Item -ItemType Directory -Path $ReportDirectory -Force | Out-Null
 $package=Get-Content -LiteralPath $PackageManifest -Raw | ConvertFrom-Json
 . (Join-Path $PSScriptRoot 'directml_payload.ps1')
 Assert-DirectMLPayload $package
+if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ine $package.arch) { throw 'Requires a runner of matching native architecture.' }
 $source=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setup_manifest.hpp') -Raw
 $modelEntries=[regex]::Matches($source,'Asset(?: dictionary)?\{L"([^"]+)",L"[^"]*","([0-9a-f]{64})",(\d+)\}')
 if($modelEntries.Count -ne 11){throw 'Unexpected pinned model manifest.'}
@@ -47,6 +48,14 @@ try {
   $row.install_exit=Run-Msi $installArguments $installLog
   if($row.install_exit -ne 0){throw 'Unattended installation failed.'}
   foreach($entry in $package.payload){if((Get-FileHash -LiteralPath (Join-Path $application $entry.path) -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.sha256){throw 'Installed payload differs.'}}
+  # Validate that a non-NVIDIA machine can load the native worker and CRT.
+  & (Join-Path $application 'oku_read_snapshot_decoder.exe') --self-test
+  if ($LASTEXITCODE -ne 0) { throw 'Installed snapshot decoder self-test failed.' }
+  if ($package.cpu) {
+    & (Join-Path $application 'oku_read_cpu_worker.exe') --offscreen-self-test
+    if ($LASTEXITCODE -ne 0) { throw 'Installed CPU worker generated-text test failed.' }
+    $row.cpu_verified=$true
+  }
   $row.payload_files=@($package.payload).Count
   foreach($shortcutPath in $shortcuts){
    if(-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)){throw 'An installed shortcut is missing.'}
@@ -91,5 +100,5 @@ try {
  }
  [pscustomobject]@{event='unattended_installer';passed=$true;mode=$Mode;modes=$modes.Count;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Compress
 } finally {
- [pscustomobject]@{schema=1;mode=$Mode;expected_modes=$modes.Count;rows=$rows;passed=$rows.Count -eq $modes.Count -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
+ [pscustomobject]@{schema=1;arch=$package.arch;mode=$Mode;expected_modes=$modes.Count;rows=$rows;passed=$rows.Count -eq $modes.Count -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
 }

@@ -2,6 +2,7 @@
 // src/common/uct_tensorrt.cpp and uct_paddle_processing.cpp at
 // c0e33a22bcdd9e711a114d3c155134b36242534d. See pristine provenance/notices.
 // Whole-screen tiling, capacity recovery, privacy and source authority are new.
+#include <cinttypes>
 #include "pipeline_internal.hpp"
 
 namespace okuread::prototype {
@@ -10,7 +11,7 @@ int recognizer_pack_gap() {
     if(verified::flag(L"OKUREAD_TEST_RECOGNIZER_UNPACKED"))return -1;
     constexpr int fallback=PackPolicy::regular_gap;
     if(!on_isolated_test_desktop())return fallback;
-    wchar_t value[8]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_RECOGNIZER_PACK_GAP",value,8);
+    wchar_t value[8]{};const auto n=experiment_value(L"OKUREAD_TEST_RECOGNIZER_PACK_GAP",value,8);
     if(!n)return fallback;
     const std::wstring text(value,n<8?n:0);
     if(text.empty() || text.find_first_not_of(L"0123456789")!=text.npos || text.size()>3)throw std::invalid_argument("Private recognizer pack gap is invalid.");
@@ -19,7 +20,7 @@ int recognizer_pack_gap() {
 }
 int recognizer_pack_knob(const wchar_t* name,int fallback,int maximum) {
     if(!on_isolated_test_desktop())return fallback;
-    wchar_t value[8]{};const auto n=GetEnvironmentVariableW(name,value,8);
+    wchar_t value[8]{};const auto n=experiment_value(name,value,8);
     if(!n)return fallback;
     const std::wstring text(value,n<8?n:0);
     if(text.empty() || text.find_first_not_of(L"0123456789")!=text.npos || text.size()>4)throw std::invalid_argument("Private recognizer packing knob is invalid.");
@@ -51,7 +52,7 @@ RoutePolicy detector_route_policy() {
     if(!on_isolated_test_desktop())return policy;
     wchar_t value[8]{};
     const auto knob=[&](const wchar_t* name,int fallback,int low,int high){
-        const auto n=GetEnvironmentVariableW(name,value,8);if(!n)return fallback;
+        const auto n=experiment_value(name,value,8);if(!n)return fallback;
         const std::wstring text(value,n<8?n:0);
         if(text.empty() || text.find_first_not_of(L"0123456789")!=text.npos)throw std::invalid_argument("Private detector route knob is invalid.");
         const int x=std::stoi(text);if(x<low || x>high)throw std::invalid_argument("Private detector route knob is invalid.");
@@ -90,7 +91,7 @@ AnalyzeOptions AnalyzeOptions::from_env() {
     opts.retry_parity = verified::flag(L"OKUREAD_TEST_RETRY_PARITY");
     if(opts.retry_parity && verified::flag(L"OKUREAD_TEST_RETRY_DIAGNOSE")){
         opts.diagnosis_limit=20;
-        wchar_t value[16]{};const auto n=GetEnvironmentVariableW(L"OKUREAD_TEST_RETRY_DIAG_LIMIT",value,16);
+        wchar_t value[16]{};const auto n=experiment_value(L"OKUREAD_TEST_RETRY_DIAG_LIMIT",value,16);
         if(n){
             if(n>=16)throw std::invalid_argument("Private diagnosis limit is invalid.");
             const std::wstring text(value,n);size_t used{};const auto limit=std::stoul(text,&used);
@@ -206,7 +207,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
             total.peak_observed_bytes+=stats.peak_observed_bytes;
             total.binds+=stats.binds;total.shortcuts+=stats.shortcuts;
         }
-        std::fprintf(stderr,"{\"event\":\"graph_replay_stats\",\"captures\":%llu,\"replays\":%llu,\"plain\":%llu,\"releases\":%llu,\"refused\":%llu,\"reservation_bytes\":%zu,\"peak_observed_bytes\":%llu,\"binds\":%llu,\"shortcuts\":%llu}\n",
+        std::fprintf(stderr,"{\"event\":\"graph_replay_stats\",\"captures\":%" PRIu64 ",\"replays\":%" PRIu64 ",\"plain\":%" PRIu64 ",\"releases\":%" PRIu64 ",\"refused\":%" PRIu64 ",\"reservation_bytes\":%zu,\"peak_observed_bytes\":%" PRIu64 ",\"binds\":%" PRIu64 ",\"shortcuts\":%" PRIu64 "}\n",
             total.captures,total.replays,total.plain,total.releases,total.refused,replay_reservation_bytes(),
             total.peak_observed_bytes,total.binds,total.shortcuts);
     };
@@ -312,6 +313,7 @@ void okuread::prototype::Pipeline::test_request_warmup(const Cancel& stop) {
     check(cudaEventRecord(p.warmup_begin,p.stream.get()),"warmup_begin_record");
     const std::array<std::int64_t,4> shape{1,3,960,960};const auto binding=p.detector.bind(shape,true);
     check(cudaMemsetAsync(binding.input,0,3ULL*960*960*sizeof(float),p.stream.get()),"request_scratch_initialize");
+#ifdef _WIN32
     const auto mode=verified::limit(L"OKUREAD_TEST_CLOCK_LOAD",4);
     if(verified::flag(L"OKUREAD_TEST_CLOCK_EXPERIMENT")) {
         const auto began=std::chrono::steady_clock::now();
@@ -342,7 +344,7 @@ void okuread::prototype::Pipeline::test_request_warmup(const Cancel& stop) {
             if(period && (!stop || !stop()))Sleep(static_cast<DWORD>(period));
         }while(elapsed_ms(began)<bound && calls<100000 && (!stop || !stop()));
         }
-        wchar_t path[1024]{};const auto length=GetEnvironmentVariableW(L"OKUREAD_TEST_CLOCK_LOAD_TRACE",path,1024);
+        wchar_t path[1024]{};const auto length=experiment_value(L"OKUREAD_TEST_CLOCK_LOAD_TRACE",path,1024);
         if(length && length<1024){
             const std::wstring name(path);
             if(!installation::is_under_evidence(std::filesystem::path(name)))throw std::invalid_argument("Private clock trace path invalid.");
@@ -350,7 +352,9 @@ void okuread::prototype::Pipeline::test_request_warmup(const Cancel& stop) {
             if(!trace)throw std::runtime_error("Private clock trace write failed.");
         }
 
-    }else {
+    }else
+#endif
+    {
     for(unsigned i=0;i<count;++i)p.detector.enqueue(p.stream.get(),count-i-1);
     }
     check(cudaEventRecord(p.warmup_end,p.stream.get()),"warmup_end_record");

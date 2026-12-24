@@ -2,8 +2,12 @@
 // packets on stdout (matching the Windows worker -> snapshot decoder wire).
 // Fixture tool only: CPU BGRA file input is for offscreen testing and is not
 // the Omarchy Wayland/DMA-BUF capture interface (decision 0002).
+#ifdef OKUREAD_USE_TENSORRT
+#include "cuda_fixture.hpp"
+#else
 #include "ocr_pipeline.hpp"
-#ifndef OKUREAD_USE_CPU
+#endif
+#if !defined(OKUREAD_USE_CPU) && !defined(OKUREAD_USE_TENSORRT)
 #include "model_pins.hpp"
 #else
 #include <sys/resource.h>
@@ -94,10 +98,12 @@ int main(int argc, char** argv) {
 #ifdef OKUREAD_USE_CPU
     // Lower only this worker's scheduling priority. Never raise inherited nice.
     (void)::nice(5);
-#else
+#elif !defined(OKUREAD_USE_TENSORRT)
     using namespace okuread::vulkan;
 #endif
+#ifndef OKUREAD_USE_TENSORRT
     using namespace okuread::gpu_ocr;
+#endif
 
     // Pre-scan --session / --request best-effort so argument-parsing failures
     // still carry the caller's request token when supplied.
@@ -117,8 +123,12 @@ int main(int argc, char** argv) {
         }
     }
     try {
+#ifdef OKUREAD_USE_TENSORRT
+        std::filesystem::path models;
+#else
         OcrPipelineConfig cfg;
-#ifndef OKUREAD_USE_CPU
+#endif
+#if !defined(OKUREAD_USE_CPU) && !defined(OKUREAD_USE_TENSORRT)
         std::filesystem::path manifest_path;
         std::string manifest_sha256;
         std::string det_key = "det/medium";
@@ -135,7 +145,9 @@ int main(int argc, char** argv) {
                 if (i + 1 >= argc) throw std::invalid_argument(std::string("Missing value for ") + flag);
                 return argv[++i];
             };
-#ifdef OKUREAD_USE_CPU
+#ifdef OKUREAD_USE_TENSORRT
+            if (arg == "--models") models=next("--models");
+#elif defined(OKUREAD_USE_CPU)
             if (arg == "--models") {
                 const std::filesystem::path root(next("--models"));
                 cfg.detector=root/"det/medium/inference.onnx";
@@ -163,13 +175,15 @@ int main(int argc, char** argv) {
             else if (arg == "--session") session = parse_u64_strict(next("--session"), "--session");
             else if (arg == "--request") request = parse_u64_strict(next("--request"), "--request");
             else if (arg == "--no-normalize-labels") normalize_labels = false;
-#ifndef OKUREAD_USE_CPU
+#if !defined(OKUREAD_USE_CPU) && !defined(OKUREAD_USE_TENSORRT)
             else if (arg == "--fp32") cfg.fp16 = false;
 #endif
             else if (arg == "--self-decode-check") self_decode_check = true;
             else if (arg == "--backend") {
                 const auto b = next("--backend");
-#ifdef OKUREAD_USE_CPU
+#ifdef OKUREAD_USE_TENSORRT
+                if (b != "cuda") throw std::invalid_argument("Expected CUDA backend.");
+#elif defined(OKUREAD_USE_CPU)
                 if (b != "cpu") throw std::invalid_argument("This worker only supports CPU OCR.");
 #else
                 if (b == "vulkan-gpu") {
@@ -190,7 +204,12 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (bgra_path.empty() || cfg.dictionary.empty() ||
+#ifdef OKUREAD_USE_TENSORRT
+        const bool missing_models = models.empty() || models.filename()!="models" || !normalize_labels;
+#else
+        const bool missing_models = cfg.dictionary.empty();
+#endif
+        if (bgra_path.empty() || missing_models ||
             width < 1 || height < 1 || width > 16384 || height > 16384 ||
             (scale != 1 && scale != 2)) {
             throw std::invalid_argument(
@@ -204,7 +223,7 @@ int main(int argc, char** argv) {
         }
         const std::size_t expected_bytes = static_cast<std::size_t>(expected_bytes_u64);
 
-#ifndef OKUREAD_USE_CPU
+#if !defined(OKUREAD_USE_CPU) && !defined(OKUREAD_USE_TENSORRT)
         if (!cfg.allow_unpinned_models) {
             if (manifest_path.empty() || (!manifest_sha256.empty() && manifest_sha256 != kManifestSha256))
                 throw std::runtime_error("Use the pinned manifest or explicitly allow development models.");
@@ -232,13 +251,19 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Incomplete read from BGRA fixture.");
         }
 
+#ifdef OKUREAD_USE_TENSORRT
+        const auto result=analyze_cuda_fixture(models.parent_path(),pixels,width,height,scale);
+        const double elapsed=result.elapsed_ms;
+#else
         OcrPipeline pipeline(cfg);
         const auto result = pipeline.analyze_bgra(pixels, width, height, {}, scale, normalize_labels);
+        const double elapsed=result.timing.total_ms;
+#endif
         const std::vector<prototype::WorkerSnapshotPage> pages{
             {{desktop_x, desktop_y, width, height}, result.words}
         };
         const prototype::WorkerSnapshotMetrics metrics{
-            result.timing.total_ms,
+            elapsed,
             expected_bytes_u64,
             0.0,
             0.0,

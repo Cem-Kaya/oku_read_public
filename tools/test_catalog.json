@@ -73,6 +73,7 @@
     "ocr_policy",
     "linux_process_transport",
     "linux_cpu_worker",
+    "linux_cuda_worker",
     "cpu_ocr_kernels",
     "independence_guard",
     "independence_negative_fixtures",

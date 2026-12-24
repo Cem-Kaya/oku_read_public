@@ -1,6 +1,6 @@
 # Read-only MSI database validation. Never installs or executes a custom action.
 param([Parameter(Mandatory)][string]$Msi,[Parameter(Mandatory)][string]$Report,[Parameter(Mandatory)][string]$Version,
-      [Nullable[bool]]$ExpectedDirectML)
+      [Nullable[bool]]$ExpectedDirectML,[ValidateSet('x64','arm64')][string]$Arch='x64')
 $ErrorActionPreference='Stop'
 $installer=New-Object -ComObject WindowsInstaller.Installer
 $database=$installer.OpenDatabase([IO.Path]::GetFullPath($Msi),0)
@@ -11,6 +11,8 @@ function Read-Rows([string]$Query,[int]$Columns){
 }
 $script:checks=0
 function Check([bool]$Value,[string]$Message){$script:checks++;if(-not $Value){throw $Message}}
+$platform = ($database.SummaryInformation(0).Property(7) -split ';')[0]
+Check ($platform -eq $Arch) "MSI platform $platform differs from expected $Arch"
 $actions=@{};foreach($row in (Read-Rows 'SELECT `Action`,`Type`,`Source`,`Target` FROM `CustomAction`' 4)){$actions[$row[0]]=$row}
 foreach($name in 'CloseOkuRead','LaunchOkuRead','ScheduleModels','RollbackModels','InstallModels','CommitModels','RemoveModels'){
     Check ($actions.ContainsKey($name)) ('Missing action '+$name)
@@ -52,16 +54,18 @@ $runtimeComponents=@(Read-Rows 'SELECT `Component`,`Directory_` FROM `Component`
 $runtimeFiles=@(Read-Rows 'SELECT `FileName`,`FileSize`,`Component_` FROM `File`' 3 | Where-Object {
     $_[2] -in $runtimeComponents -and [long]$_[1] -gt 0
 } | ForEach-Object { ($_[0] -split '\|')[-1] })
+if ($Arch -eq 'x64') {
 foreach($target in 'ptx','sm75','sm86','sm89','sm120'){
     $builder="nvinfer_builder_resource_${target}_11.dll"
     Check (@($runtimeFiles | Where-Object { $_ -eq $builder }).Count -eq 1) ("Missing or duplicate TensorRT builder in runtime: "+$builder)
+}
 }
 # Verify target directories, sizes and unconditional default-feature membership.
 $hybrid = @($files | Where-Object {$_[0] -match '(^|\|)oku_read_directml_worker\.exe$'}).Count -gt 0
 if ($null -ne $ExpectedDirectML) { Check ($hybrid -eq $ExpectedDirectML) 'DirectML worker differs from the qualified package' }
 . (Join-Path $PSScriptRoot 'directml_payload.ps1')
-$assets = Get-MsiAssets $hybrid
-Add-NvrtcAssets $assets @($runtimeFiles | ForEach-Object { 'runtime/' + $_ })
+$assets = Get-MsiAssets $hybrid $Arch
+if ($Arch -eq 'x64') { Add-NvrtcAssets $assets @($runtimeFiles | ForEach-Object { 'runtime/' + $_ }) }
 $directories=@{}
 foreach ($row in (Read-Rows 'SELECT `Directory`,`Directory_Parent`,`DefaultDir` FROM `Directory`' 3)) { $directories[$row[0]]=$row }
 $componentFolders=@{}
@@ -86,7 +90,8 @@ Check ($assets.Count -eq 0) ('Missing assets '+($assets.Keys -join ', '))
 # a stale numeric VERSIONINFO silently leaves old binaries after an upgrade.
 $fileVersions=@(Read-Rows 'SELECT `FileName`,`Version` FROM `File`' 2)
 $programs=@('oku_read.exe','oku_read_worker.exe','oku_read_document.exe','oku_read_snapshot_decoder.exe','oku_read_setup_gpu.exe')
-if ($hybrid) { $programs+='oku_read_directml_worker.exe','oku_read_cpu_worker.exe','oku_read_vulkan_worker.exe' }
+if ($hybrid) { $programs+='oku_read_directml_worker.exe','oku_read_cpu_worker.exe' }
+if ($hybrid -and $Arch -eq 'x64') { $programs+='oku_read_vulkan_worker.exe' }
 foreach($name in $programs){
     $match=@($fileVersions | Where-Object {$_[0] -match ('(^|\|)'+[regex]::Escape($name)+'$')})
     Check ($match.Count -eq 1 -and $match[0][1] -eq ($Version+'.0')) ('Binary version differs from the release, so upgrades would keep the old file: '+$name)
@@ -166,7 +171,9 @@ Check ($uiOrder.SetWIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT -gt $uiOrder.ExecuteActi
 $result.checks=$script:checks
 $result.directml=$hybrid
 $result.cpu=$hybrid
-$result.vulkan=$hybrid
+$result.arch=$Arch
+$result.vulkan=$hybrid -and $Arch -eq 'x64'
+$result.tensorrt_rtx=$Arch -eq 'arm64'
 $result | ConvertTo-Json | Set-Content -LiteralPath $Report -Encoding utf8
 
 $result | ConvertTo-Json -Compress

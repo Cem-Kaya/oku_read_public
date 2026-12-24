@@ -1,4 +1,4 @@
-"""Offscreen CPU-only worker checks. No desktop or display server required."""
+"""Offscreen CPU and CUDA worker checks. No desktop or display server required."""
 from pathlib import Path
 import os
 import struct
@@ -23,18 +23,23 @@ def generated_page():
 
 
 def main():
-    worker, models = map(Path, sys.argv[1:])
+    worker, models = map(Path, sys.argv[1:3])
+    backend = sys.argv[3] if len(sys.argv)>3 else "cpu"
     assert not any(os.getenv(name) for name in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET"))
-    env = dict(os.environ, VK_DRIVER_FILES="/no-vulkan", CUDA_VISIBLE_DEVICES="")
+    env = dict(os.environ, VK_DRIVER_FILES="/no-vulkan")
+    if backend == "cpu":
+        env["CUDA_VISIBLE_DEVICES"] = ""
+    elif not (models / "det/medium/inference.onnx").is_file():
+        raise RuntimeError("Stage the pinned Medium models before running CUDA qualification.")
     with tempfile.TemporaryDirectory() as folder:
         page = Path(folder) / "test.bgra"
         page.write_bytes(generated_page())
 
         def invoke(root, kind):
-            args = [worker, "--backend", "cpu", "--models", root, "--bgra", page,
+            args = [worker, "--backend", backend, "--models", root, "--bgra", page,
                     "--width", "256", "--height", "96", "--session", "17", "--request", "4",
                     "--self-decode-check"]
-            result = subprocess.run(args, env=env, stdout=subprocess.PIPE, timeout=60)
+            result = subprocess.run(args, env=env, stdout=subprocess.PIPE, timeout=420 if backend == "cuda" else 60)
             wire = result.stdout
             assert struct.unpack_from("<IIIQQ", wire) == (0x3350524F, len(wire) - 12, kind, 17, 4)
             assert result.returncode == int(kind == 104)
@@ -45,7 +50,11 @@ def main():
             wire = invoke(models, 103)
             assert struct.unpack_from("<Iiiii", wire, 28) == (1, 0, 0, 256, 96)
             assert b"READ" in wire.upper(), "Missing expected generated text"
-            print("Verified CPU model execution and decoded READ without GPU drivers")
+            if backend == "cuda":
+                assert b"READ" in invoke(models, 103).upper()
+                print("Verified CUDA OCR and fresh-process plan reload")
+            else:
+                print("Verified CPU model execution and decoded READ without GPU drivers")
         else:
             print("Checked missing-model failure only. Stage the Medium models for recognition.")
 

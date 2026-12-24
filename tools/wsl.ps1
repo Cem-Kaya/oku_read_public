@@ -27,7 +27,7 @@ windows on the Windows desktop.
 .\tools\wsl.ps1 -Preset linux-clang-cpu -TestFilter verified
 #>
 param(
-    [ValidateSet('linux-cpu','linux-clang-cpu','linux-cuda','linux-vulkan')][string]$Preset = 'linux-cpu',
+    [ValidateSet('linux-cpu','linux-clang-cpu','linux-cuda','linux-dgx-spark','linux-vulkan')][string]$Preset = 'linux-cpu',
     [switch]$Setup,
     [switch]$Cuda,
     [switch]$Vulkan,

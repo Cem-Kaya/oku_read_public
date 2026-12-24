@@ -67,10 +67,15 @@ private:
     // A small change on screen leaves one or two rows to read. Run those in a
     // short batch once the model can keep both batch sizes ready.
     static int batch_rows(Engine& model,int rows) {
+#ifdef OKUREAD_TENSORRT_RTX
+        (void)model;(void)rows;
+        return gpu::recognition_batch;
+#else
         if(rows>gpu::short_batch)return gpu::recognition_batch;
         if(model.keeps_two_shapes())return gpu::short_batch;
         model.want_second_shape();
         return gpu::recognition_batch;
+#endif
     }
 
     // Profile only the enqueue interval. Reuse detector events after detection

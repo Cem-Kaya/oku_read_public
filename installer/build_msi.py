@@ -25,7 +25,7 @@ ET.register_namespace("", NS)
 REPO_ROOT = Path(__file__).resolve().parents[1]
 STORAGE = Path(os.environ.get("OKUREAD_WORK_DIR") or (REPO_ROOT / ".work"))
 sys.path.insert(0, str(REPO_ROOT / "tools"))
-from cuda_targets import builder_targets, installer_media, release_architectures  # noqa: E402
+from cuda_targets import InstallerMedia, builder_targets, installer_media, release_architectures  # noqa: E402
 from directml.stage_models import verify, verify_staged  # noqa: E402
 COMMON_PROGRAMS = ("oku_read.exe", "oku_read_document.exe", "oku_read_snapshot_decoder.exe")
 MSI_PROGRAMS = ("oku_read_worker.exe", "oku_read_setup_gpu.exe")
@@ -40,7 +40,7 @@ ONNX_ASSETS = {*CPU_GRAPHS, "onnxruntime.dll", "onnxruntime_providers_shared.dll
                "licenses/DirectML-LICENSE.txt", "licenses/DirectML-ThirdPartyNotices.txt",
                "licenses/onnxruntime-LICENSE.txt", "licenses/onnxruntime-ThirdPartyNotices.txt"}
 DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
-CUDA_IMPORTS = ("nvcuda", "cudart", "nvrtc", "nvinfer", "nvonnxparser", "cublas", "cudnn", "nvjitlink")
+CUDA_IMPORTS = ("tensorrt_", "nvcuda", "cudart", "nvrtc", "nvinfer", "nvonnxparser", "cublas", "cudnn", "nvjitlink")
 NCNN_MANIFEST = "models/ncnn/manifest.json"
 PRODUCT_LINKS = ("Privacy: https://okuread.okuflow.com/privacy/\n"
                  "License: https://okuread.okuflow.com/license/\n")
@@ -56,6 +56,8 @@ def check_layout(cache, version, *, portable=False, cuda_only=False, arch="x64")
         raise ValueError("Package only a Release build matching --version.")
     flags = dict(INSTALLED_LAYOUT=True, BUILD_INSTALLER=not portable, ENABLE_CUDA=not portable,
                  ENABLE_DIRECTML=not cuda_only, ENABLE_VULKAN=not cuda_only and arch == "x64")
+    if not portable:
+        flags["TENSORRT_RTX"] = arch == "arm64"
     for key, enabled in flags.items():
         values = ("ON", "TRUE", "YES", "Y", "1") if enabled else ("OFF", "FALSE", "NO", "N", "0")
         if settings.get("OKUREAD_" + key, "").upper() not in values:
@@ -292,7 +294,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.36")
+    p.add_argument("--version", default="0.2.37")
+    p.add_argument("--arch", choices=("x64","arm64"), default="x64")
     p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
     p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")
     p.add_argument("--pins", type=Path, default=None, help="Optional local-assets-v3.json pin file")
@@ -301,12 +304,19 @@ def main():
     a = p.parse_args()
     t_start = time.perf_counter()
     cache = (a.build / "CMakeCache.txt").read_text(encoding="utf-8")
-    check_layout(cache, a.version, cuda_only=a.cuda_only)
+    spark = a.arch == "arm64"
+    if spark and a.cuda_only:
+        p.error("The ARM64 MSI requires DirectML and CPU fallback.")
+    check_layout(cache, a.version, cuda_only=a.cuda_only, arch=a.arch)
     architectures = re.search(r"^CMAKE_CUDA_ARCHITECTURES:[^=]+=(.+)$", cache, re.MULTILINE)
-    shipping = release_architectures()
+    shipping = release_architectures(spark=spark)
     if not architectures or sorted(architectures[1].strip().split(";")) != sorted(shipping):
         raise ValueError(f"Package only the msvc-cuda-release CUDA targets {shipping}. Use msvc-prototype.")
-    media = installer_media(builder_targets(shipping))
+    if spark:
+        spark_pins = json.loads((REPO_ROOT / "installer/spark-arm64.json").read_text())
+        media = InstallerMedia("1", "2", {"tensorrt_rtx_1_8.dll": "2", "tensorrt_onnxparser_rtx_1_8.dll": "2"})
+    else:
+        media = installer_media(builder_targets(shipping))
     hybrid = not a.cuda_only
     out = local_output(a.output); out.mkdir(parents=True, exist_ok=False)
     staged = Payload(out)
@@ -319,15 +329,15 @@ def main():
                 pins_path = candidate
                 break
     pins = json.loads(pins_path.read_text())["files"] if pins_path else {}
-    staged.stage(a, hybrid, model_license_sha=pins.get("models/MODEL_LICENSES.txt"))
+    staged.stage(a, hybrid, arch=a.arch, model_license_sha=pins.get("models/MODEL_LICENSES.txt"))
     for name in MSI_PROGRAMS:
         copy(a.build / name, name)
     for name in media.tensorrt:
-        expected = pins.get("bin/" + name)
+        expected = spark_pins["runtime/" + name][1] if spark else pins.get("bin/" + name)
         if pins_path and not expected:
             raise ValueError(f"TensorRT pin missing for {name}. Regenerate the SDK manifest.")
         copy(a.sdk / "bin" / name, "runtime/" + name, expected)
-    cuda_bin = a.cuda / "bin" / "x64"
+    cuda_bin = a.cuda / "bin" / a.arch
     if not cuda_bin.is_dir():
         cuda_bin = a.cuda / "bin"
     for prefix in ("nvrtc64", "nvrtc-builtins64"):
@@ -335,14 +345,20 @@ def main():
         if not matches or any(not re.fullmatch(prefix + r"_[0-9_]+\.dll", dll.name) for dll in matches):
             raise ValueError(f"Expected versioned {prefix}_*.dll in {cuda_bin}")
         for dll in matches:
-            copy(dll, "runtime/" + dll.name)
+            copy(dll, "runtime/" + dll.name, spark_pins["runtime/" + dll.name][1] if spark else None)
     copy(a.dictionary, "setup/dictionary.bin", DICTIONARY_SHA)
     repo = Path(__file__).resolve().parents[1]
     copy(repo / "third_party/nvapi/LICENSE", "licenses/NVAPI-LICENSE.txt")
-    copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
+    if spark:
+        copy(a.sdk / "doc/Acknowledgements.txt", "licenses/TensorRT-RTX-Acknowledgements.txt")
+        copy(a.trt_license, "licenses/TensorRT-RTX-1.8-LICENSE.html")
+    else:
+        copy(a.trt_license, "licenses/TensorRT-11.4-LICENSE.html")
     copy(a.cuda / "LICENSE", "licenses/CUDA-LICENSE.txt")
     notice = payload / "licenses/NOTICE.txt"
     backend = "Supported NVIDIA RTX GPUs use CUDA first. " + OFFLINE_NOTICE if hybrid else ""
+    if spark:
+        backend = "RTX Spark uses CUDA and TensorRT for RTX. DirectML and CPU use the bundled Medium models.\n"
     notice.write_text("OkuRead\n"
                       "GPL-3.0-only with an NVIDIA linking exception or a separate commercial license.\n"
                       f"{PRODUCT_LINKS}\n"
@@ -355,7 +371,8 @@ def main():
     staged.record("licenses/NOTICE.txt")
     parser = ArticleText(); parser.feed(a.trt_license.read_text(encoding="utf-8"))
     vendor = "".join(parser.text)
-    if "license grant" not in vendor.lower() or "TensorRT SUPPLEMENT" not in vendor:
+    required_terms = "NVIDIA SOFTWARE LICENSE AGREEMENT" if spark else "TensorRT SUPPLEMENT"
+    if "license grant" not in vendor.lower() or required_terms not in vendor:
         raise ValueError("TensorRT license article is incomplete.")
     terms = (f"OkuRead setup\n\n{backend}This per-user installer downloads Medium and optional Tiny / Small models when CUDA assets are needed. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
              "CUDA model downloads require an internet connection during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
@@ -365,7 +382,8 @@ def main():
     license_rtf = out / "SetupLicense.rtf"
     license_rtf.write_text("{\\rtf1\\ansi\\deff0{\\fonttbl{\\f0 Segoe UI;}}\\f0\\fs22\n" + rtf_text(terms) + "}", encoding="ascii")
     t_staged = time.perf_counter()
-    audit = staged.audit(hybrid)
+    audit = staged.audit(hybrid, arch=a.arch)
+    imports(a.build / "oku_read_setup_actions.dll", a.arch)
     t_audited = time.perf_counter()
     runtime_hasher = hashlib.sha256()
     for row in sorted(identities, key=lambda r: r["path"]):
@@ -400,12 +418,12 @@ def main():
     for row in identities:
         ET.SubElement(group, "{" + NS + "}ComponentRef", Id="F" + hashlib.sha256(row["path"].encode()).hexdigest()[:24])
     files_wxs = out / "Payload.wxs"; ET.ElementTree(wix).write(files_wxs, encoding="utf-8", xml_declaration=True)
-    msi = out / ("OkuRead-" + a.version + "-x64.msi")
+    msi = out / ("OkuRead-" + a.version + "-" + a.arch + ".msi")
     cab_cache = None
     if not a.no_cab_cache:
         cab_cache = STORAGE / "cab-cache" / f"{a.compression}-{runtime_key}"
         cab_cache.mkdir(parents=True, exist_ok=True)
-    command = [str(a.wix), "build", "-arch", "x64", "-ext", str(a.ui_extension), "-d", "Version=" + a.version,
+    command = [str(a.wix), "build", "-arch", a.arch, "-ext", str(a.ui_extension), "-d", "Version=" + a.version,
                "-d", "CompressionLevel=" + a.compression,
                "-d", "ActionsDll=" + str(a.build / "oku_read_setup_actions.dll"), "-d", "LicenseRtf=" + str(license_rtf),
                "-d", "AppIcon=" + str(repo / "src/native/resources/okuread.ico"),
@@ -417,12 +435,12 @@ def main():
     with (out / "wix-build.log").open("w", encoding="utf-8") as log:
         completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     t_wix_end = time.perf_counter()
-    manifest = dict(schema=1, arch="x64", version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
+    manifest = dict(schema=1, arch=a.arch, version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
                     bundled_model_weights=hybrid, bundled_device_plans=False, payload=identities, imports=audit,
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)
     if hybrid:
-        manifest.update(directml=True, cpu=True, vulkan=True)
+        manifest.update(directml=True, cpu=True, vulkan=not spark, tensorrt_rtx=spark)
     # This manifest is published alongside the installer. Keep the local
     # output directory in the build log only.
     if completed.returncode == 0: manifest.update(msi=msi.name, msi_sha256=digest(msi), msi_bytes=msi.stat().st_size)

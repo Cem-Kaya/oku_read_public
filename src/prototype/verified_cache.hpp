@@ -5,7 +5,10 @@
 #include "verified_source_key.hpp"
 #include "isolated_desktop.hpp"
 #include "settled_frames.hpp"
+#include "ocr_platform.hpp"
+#ifdef _WIN32
 #include <bcrypt.h>
+#endif
 #include <array>
 #include <vector>
 #include <list>
@@ -21,12 +24,16 @@ inline void u64(Bytes& b,std::uint64_t v){for(int i=0;i<8;i++)b.push_back(static
 inline void append(Bytes& b,const void* p,size_t n){const auto* s=static_cast<const unsigned char*>(p);b.insert(b.end(),s,s+n);}
 inline void string(Bytes& b,const std::string& s){u64(b,s.size());append(b,s.data(),s.size());}
 inline Digest sha(std::span<const unsigned char> bytes){
+#ifndef _WIN32
+ return okuread::sha256(std::as_bytes(bytes));
+#else
  Digest result{};
  if(bytes.size()>ULONG_MAX || BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,const_cast<PUCHAR>(bytes.data()),static_cast<ULONG>(bytes.size()),result.data(),32)<0)throw std::runtime_error("Cache SHA256 failed.");
  return result;
+#endif
 }
-inline bool flag(const wchar_t* name){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return false;wchar_t v[8]{};return GetEnvironmentVariableW(name,v,8)==1 && v[0]==L'1';}
-inline size_t limit(const wchar_t* name,size_t fallback){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return fallback;wchar_t v[32]{};auto n=GetEnvironmentVariableW(name,v,32);if(!n||n>=32)return fallback;wchar_t* end{};auto x=wcstoull(v,&end,10);return *end?fallback:std::min<size_t>(x,fallback);}
+inline bool flag(const wchar_t* name){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return false;wchar_t v[8]{};return experiment_value(name,v,8)==1 && v[0]==L'1';}
+inline size_t limit(const wchar_t* name,size_t fallback){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return fallback;wchar_t v[32]{};auto n=experiment_value(name,v,32);if(!n||n>=32)return fallback;wchar_t* end{};auto x=wcstoull(v,&end,10);return *end?fallback:std::min<size_t>(x,fallback);}
 void hash_leaves(const void*,size_t,unsigned char*,cudaStream_t);
 // Leaf: SHA256("OKULEAF1" || LE64(total bytes) || LE64(index) ||
 // LE64(valid bytes) || contiguous valid bytes). 4096-byte leaves, no phantom
@@ -160,7 +167,7 @@ struct State {
  }
  void configure(size_t known_gpu_bytes,bool requested=false){
   enabled=requested&&!flag(L"OKUREAD_TEST_CACHE_BUDGET_REFUSE")&&fits_budget(known_gpu_bytes);
-  if(testing || owner_latency_run()){wchar_t v[8]{};if(GetEnvironmentVariableW(L"OKUREAD_TEST_VERIFIED_CACHE",v,8)==1 && v[0]==L'0')enabled=false;}
+  if(testing || owner_latency_run()){wchar_t v[8]{};if(experiment_value(L"OKUREAD_TEST_VERIFIED_CACHE",v,8)==1 && v[0]==L'0')enabled=false;}
   if(enabled)enabled=hasher.prepare();
   if(enabled)image_hasher.prepare();
  }
@@ -175,11 +182,11 @@ struct State {
   // Production uses spatial leaves only in the already measured large-work
   // proof path. The isolated-desktop override keeps a row-major A/B control.
   bool spatial=true;
-  if(testing || owner_latency_run()){wchar_t v[8]{};if(GetEnvironmentVariableW(L"OKUREAD_TEST_REGIONAL_PROOF",v,8)==1){
+  if(testing || owner_latency_run()){wchar_t v[8]{};if(experiment_value(L"OKUREAD_TEST_REGIONAL_PROOF",v,8)==1){
    if(v[0]==L'0')spatial=false;else if(v[0]==L'1')selected=true;
   }}
   const auto layout=spatial?ImageHasher::Layout::spatial32:ImageHasher::Layout::row_major;
-  if(testing || owner_latency_run()){wchar_t v[8]{};if(GetEnvironmentVariableW(L"OKUREAD_TEST_SOURCE_PROOF",v,8)==1){if(v[0]==L'0')selected=false;else if(v[0]==L'1')selected=true;}}
+  if(testing || owner_latency_run()){wchar_t v[8]{};if(experiment_value(L"OKUREAD_TEST_SOURCE_PROOF",v,8)==1){if(v[0]==L'0')selected=false;else if(v[0]==L'1')selected=true;}}
   if(!enabled || !image_hasher.ready() || !selected || !ImageHasher::admits(image,layout))return;
   const auto t=std::chrono::steady_clock::now();source_identity=image_hasher.run(image,authority,stream,source_transfers,layout);source_ms=elapsed_ms(t);source_bytes=n;source_ready=true;
  }

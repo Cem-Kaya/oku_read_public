@@ -5,6 +5,12 @@
 // Qt IO and publication are replaced by bounded native snapshots and OkuRead's
 // tested nonreplacing publisher. Retain third_party/okuflow/LICENSE notices.
 #include "engine.hpp"
+#include "ocr_platform.hpp"
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #include "isolated_desktop.hpp"
 #include "native_precision.hpp"
 #include "compact_medium.hpp"
@@ -15,6 +21,9 @@
 #include <okuread/ocr/resident_assets.hpp>
 #include <okuread/ocr/install_paths.hpp>
 #include <NvOnnxParser.h>
+#if defined(OKUREAD_TENSORRT_RTX) != defined(TRT_MAJOR_RTX)
+#error "The selected TensorRT SDK does not match the configured CUDA worker."
+#endif
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -30,7 +39,7 @@
 namespace okuread::prototype {
 namespace {
 bool bucket_experiment() {
-    static const bool enabled=[] {char value[4]{};return on_isolated_test_desktop() && GetEnvironmentVariableA("OKUREAD_TEST_RECOGNIZER_BUCKETS",value,4)==1 && value[0]=='1';}();
+    static const bool enabled=[] {char value[4]{};return on_isolated_test_desktop() && experiment_value("OKUREAD_TEST_RECOGNIZER_BUCKETS",value,4)==1 && value[0]=='1';}();
     return enabled;
 }
 constexpr std::uint64_t plan_limit=1024ULL*1024*1024;
@@ -68,7 +77,7 @@ constexpr ModelSpec kCompactMedium=[] {
 const ModelSpec& default_detector_spec() {
     static const ModelSpec* selected=[] {
         char buffer[16]{};
-        const auto length=on_isolated_test_desktop()?GetEnvironmentVariableA("OKUREAD_TEST_DETECTOR_TIER",buffer,16):0;
+        const auto length=on_isolated_test_desktop()?experiment_value("OKUREAD_TEST_DETECTOR_TIER",buffer,16):0;
         if(length>=sizeof(buffer))throw std::invalid_argument("Private detector tier exceeds its bound.");
         const std::string_view tier=length?std::string_view(buffer,length):std::string_view("medium");
         if(tier=="medium")return &kDetMedium;
@@ -81,7 +90,7 @@ const ModelSpec& default_detector_spec() {
 const ModelSpec& default_recognizer_spec() {
     static const ModelSpec* selected=[] {
         char buffer[16]{};
-        const auto length=on_isolated_test_desktop()?GetEnvironmentVariableA("OKUREAD_TEST_RECOGNIZER_TIER",buffer,16):0;
+        const auto length=on_isolated_test_desktop()?experiment_value("OKUREAD_TEST_RECOGNIZER_TIER",buffer,16):0;
         if(length>=sizeof(buffer))throw std::invalid_argument("Private recognizer tier exceeds its bound.");
         const std::string_view tier=length?std::string_view(buffer,length):std::string_view("medium");
         if(tier=="medium")return &kRecMedium;
@@ -108,7 +117,12 @@ nvinfer1::Dims4 input_profile(const ModelSpec& spec,nvinfer1::OptProfileSelector
     if(spec.is_detection())return {1,3,minimum?32:optimum?544:960,minimum?32:960};
     if(spec.compact)return {compact_retries::batch,3,48,compact_retries::input_width};
     if(bucket_experiment())return {minimum?1:32,3,48,minimum?256:optimum?512:1024};
+#ifdef OKUREAD_TENSORRT_RTX
+    // Dynamic N=1..8 can build but fail during RTX context creation.
+    return {8,3,48,1024};
+#else
     return {minimum?1:8,3,48,1024};
+#endif
 }
 
 ResidentAssets& model_bytes(){static ResidentAssets cache;return cache;}
@@ -131,13 +145,18 @@ class Logger final:public nvinfer1::ILogger {
 public:
     void log(Severity severity,const char* message) noexcept override {
         if(severity>Severity::kERROR)return;
+#ifndef _WIN32
+        std::fprintf(stderr,"TensorRT: %s\n",message?message:"unknown error");
+#else
         if(bucket_experiment())std::fprintf(stderr,"TensorRT bucket builder: %s\n",message?message:"unknown error");
+#endif
         try { std::lock_guard lock(mutex_);error_=message?message:"TensorRT operation failed."; } catch(...) { }
     }
     std::string error() { std::lock_guard lock(mutex_);return error_; }
     void clear() { std::lock_guard lock(mutex_);error_.clear(); }
 private:std::mutex mutex_;std::string error_;
 };
+#ifdef _WIN32
 struct Libraries {
     using Factory=void*(*)(void*,int);
     using ParserFactory=void*(*)(void*,void*,int);
@@ -152,7 +171,12 @@ struct Libraries {
         if(!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) ||
             !AddDllDirectory(bin.c_str()) || !AddDllDirectory(installation::cuda_bin(data).c_str()))
             throw std::runtime_error("Cannot configure the private GPU runtime search directories.");
+#ifdef OKUREAD_TENSORRT_RTX
+        static_assert(TRT_MAJOR_RTX==1 && TRT_MINOR_RTX==8);
+        const auto path=bin/"tensorrt_rtx_1_8.dll";
+#else
         const auto path=bin/"nvinfer_11.dll";
+#endif
         HeldVerifiedFile held_runtime(path,plan_limit);
         inference_digest=hex_digest(held_runtime.digest());
         verification_ms=elapsed_ms(phase);phase=std::chrono::steady_clock::now();
@@ -168,7 +192,12 @@ struct Libraries {
             const auto query=reinterpret_cast<Version>(GetProcAddress(infer,names[i]));
             if(!query)throw std::runtime_error("TensorRT runtime version cannot be established.");actual[i]=query();
         }
+#ifdef OKUREAD_TENSORRT_RTX
+        if(actual!=std::array<int,4>{TRT_MAJOR_RTX,TRT_MINOR_RTX,TRT_PATCH_RTX,TRT_BUILD_RTX})
+            throw std::runtime_error(worker_message::runtime_too_old);
+#else
         if(actual[0]!=11 || actual<std::array<int,4>{11,4,0,106})throw std::runtime_error(worker_message::runtime_too_old);
+#endif
         version=std::format("{}.{}.{}.{}",actual[0],actual[1],actual[2],actual[3]);
         runtime=reinterpret_cast<Factory>(GetProcAddress(infer,"createInferRuntime_INTERNAL"));
         if(!runtime)throw std::runtime_error("TensorRT runtime factory is unavailable.");
@@ -176,6 +205,11 @@ struct Libraries {
         loading_ms=elapsed_ms(phase);
     }
     void prepare_builder(int device) {
+#ifdef OKUREAD_TENSORRT_RTX
+        (void)device;
+        constexpr auto parser_name="tensorrt_onnxparser_rtx_1_8.dll";
+#else
+        constexpr auto parser_name="nvonnxparser_11.dll";
         // Called under build_mutex. The parser and factory are shared, but
         // every GPU architecture needs its own native TensorRT builder.
         cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"builder_device");
@@ -188,8 +222,9 @@ struct Libraries {
             if(!module)throw std::runtime_error(worker_message::preparation_unavailable);
             builder_resources.emplace(sm,module);
         }
+#endif
         if(builder && parse)return;
-        if(!parser)parser=LoadLibraryExW((bin/"nvonnxparser_11.dll").c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if(!parser)parser=LoadLibraryExW((bin/parser_name).c_str(),nullptr,LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR|LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
         if(!parser)throw std::runtime_error(worker_message::preparation_unavailable);
         builder=reinterpret_cast<Factory>(GetProcAddress(infer,"createInferBuilder_INTERNAL"));
         parse=reinterpret_cast<ParserFactory>(GetProcAddress(parser,"createNvOnnxParser_INTERNAL"));
@@ -198,6 +233,32 @@ struct Libraries {
     // Keep exact vendor modules and private search cookies loaded until process
     // exit, including any vendor-owned worker/tactic resources.
 };
+#else
+// The Linux worker links the native TensorRT SDK. Use the actual loaded
+// library in plan identity, including across updates of a system package.
+struct Libraries {
+    std::string version,inference_digest;
+    double verification_ms{},loading_ms{};
+    explicit Libraries(const std::filesystem::path&) {
+        const auto start=std::chrono::steady_clock::now();
+        if(getInferLibMajorVersion()!=11 || getInferLibMinorVersion()<4)
+            throw std::runtime_error(worker_message::runtime_too_old);
+        version=std::format("linux-{}.{}.{}.{}",getInferLibMajorVersion(),getInferLibMinorVersion(),
+                            getInferLibPatchVersion(),getInferLibBuildVersion());
+        Dl_info loaded{};
+        if(!dladdr(reinterpret_cast<void*>(&getInferLibVersion),&loaded) || !loaded.dli_fname)
+            throw std::runtime_error(worker_message::runtime_unavailable);
+        inference_digest=hex_digest(hash_file(std::filesystem::canonical(loaded.dli_fname),plan_limit).content);
+        verification_ms=elapsed_ms(start);
+    }
+    void prepare_builder(int) {}
+    static void* builder(Logger* logger,int) {return nvinfer1::createInferBuilder(*logger);}
+    static void* runtime(Logger* logger,int) {return nvinfer1::createInferRuntime(*logger);}
+    static void* parse(nvinfer1::INetworkDefinition* network,Logger* logger,int) {
+        return nvonnxparser::createParser(*network,*logger);
+    }
+};
+#endif
 Libraries& libraries(const std::filesystem::path& data) { static auto* instance=new Libraries(data);return *instance; }
 
 struct ProgressMonitor final:nvinfer1::IProgressMonitor {
@@ -226,6 +287,7 @@ constexpr unsigned default_builder_threads=8;
 // object to outlive it, so each cache has its own logger and builder instead
 // of a build's, which ends with its Engine. Kept for the process lifetime,
 // like the vendor modules.
+#ifndef OKUREAD_TENSORRT_RTX
 struct TimingCacheOwner {
     Logger logger;std::unique_ptr<nvinfer1::IBuilder> builder;std::unique_ptr<nvinfer1::IBuilderConfig> config;
     nvinfer1::ITimingCache* cache{};
@@ -243,6 +305,7 @@ nvinfer1::ITimingCache* timing_cache(Libraries& lib,int device) {
     }
     return owner->cache;
 }
+#endif
 std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::byte> model,const ModelSpec& spec,bool bf16,
     int device,cudaStream_t stream,const Cancel& stop,EnginePrecision precision=EnginePrecision::preferred) {
     using namespace nvinfer1;
@@ -283,8 +346,15 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     }
     config->setProgressMonitor(&progress);config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE,(bucket_experiment() && !detection && spec.is_medium()?1024ULL:256ULL)*1024*1024);
     config->setMaxAuxStreams(0);config->setBuilderOptimizationLevel(spec.plan().optimization_level);config->setProfileStream(stream);
+#ifdef OKUREAD_TENSORRT_RTX
+    if(!config->setNbComputeCapabilities(1) || !config->setComputeCapability(ComputeCapability::kCURRENT,0))
+        throw std::runtime_error("The RTX runtime cannot target this GPU.");
+    if(!detection && !spec.compact && !bucket_experiment())
+        network->getInput(0)->setDimensions(input_profile(spec,OptProfileSelector::kOPT));
+#else
     // Strict device verification. A refused cache only loses the reuse.
     if(build_tuning.timing_cache)if(auto* cache=timing_cache(lib,device))(void)config->setTimingCache(*cache,false);
+#endif
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
     const auto* name=network->getInput(0)->getName();
     const auto minimum=input_profile(spec,OptProfileSelector::kMIN);
@@ -323,7 +393,11 @@ Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelS
                      hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::ChannelGate::indices()}))),
                      hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::Attention::indices()}))))
         :detection?"N1-C3-HW32..960-opt544x960"
+#ifdef OKUREAD_TENSORRT_RTX
+        :!bucket_experiment()?"RTX-N8-C3-H48-W1024"
+#else
         :!bucket_experiment()?"N1..8-C3-H48-W1024"
+#endif
         :spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512";
     // Every change to this text makes each user prepare the model again. An
     // intended one also raises the version in plan_version.hpp.
@@ -376,10 +450,17 @@ std::optional<PlanBytes> cached(const std::filesystem::path& root,unsigned versi
         // quarantine subdirectory. Normal reading never rewrites/removes it.
         const auto quarantine=root/"quarantine";std::filesystem::create_directories(quarantine);bool moved=false;
         for(unsigned attempt=0;attempt<100 && !moved;++attempt) {
+#ifdef _WIN32
             const auto target=quarantine/(path.filename().wstring()+L"."+std::to_wstring(GetCurrentProcessId())+L"."+
                 std::to_wstring(GetTickCount64())+L"."+std::to_wstring(attempt)+L".refused");
             moved=MoveFileExW(path.c_str(),target.c_str(),0)!=FALSE;
             if(!moved && GetLastError()!=ERROR_ALREADY_EXISTS && GetLastError()!=ERROR_FILE_EXISTS)break;
+#else
+            const auto target=quarantine/(path.filename().string()+"."+std::to_string(getpid())+"."+
+                std::to_string(attempt)+".refused");
+            moved=renameat2(AT_FDCWD,path.c_str(),AT_FDCWD,target.c_str(),RENAME_NOREPLACE)==0;
+            if(!moved && errno!=EEXIST)break;
+#endif
         }
         if(!moved)throw std::runtime_error("A damaged prepared model could not be quarantined. No cache file was overwritten.");
       }
@@ -442,7 +523,7 @@ size_t volume(const nvinfer1::Dims& dimensions) {
 namespace {
 bool replay_test(const wchar_t* name) {
     static const bool private_test=on_isolated_test_desktop();if(!private_test)return false;
-    wchar_t value[4]{};return GetEnvironmentVariableW(name,value,4)==1 && value[0]==L'1';
+    wchar_t value[4]{};return experiment_value(name,value,4)==1 && value[0]==L'1';
 }
 // Extra execution contexts sharing the engine workspace. Each one
 // keeps its own captured graph, so alternating tile shapes stop re-capturing
@@ -456,13 +537,13 @@ bool replay_test(const wchar_t* name) {
 unsigned spare_shape_contexts(bool detection,bool proposal) {
     static const unsigned value=[] {
         wchar_t text[4]{};
-        if(on_isolated_test_desktop() && GetEnvironmentVariableW(L"OKUREAD_TEST_SHAPE_CONTEXTS",text,4)==1 && text[0]>=L'0' && text[0]<=L'7')
+        if(on_isolated_test_desktop() && experiment_value(L"OKUREAD_TEST_SHAPE_CONTEXTS",text,4)==1 && text[0]>=L'0' && text[0]<=L'7')
             return static_cast<unsigned>(text[0]-L'0');
         return 1U;
     }();
     static const wchar_t engines=[] {
         wchar_t text[4]{};
-        if(on_isolated_test_desktop() && GetEnvironmentVariableW(L"OKUREAD_TEST_SHAPE_CONTEXT_ENGINES",text,4)==1 && (text[0]==L'd' || text[0]==L'p'))return text[0];
+        if(on_isolated_test_desktop() && experiment_value(L"OKUREAD_TEST_SHAPE_CONTEXT_ENGINES",text,4)==1 && (text[0]==L'd' || text[0]==L'p'))return text[0];
         return L'b';
     }();
     if(!detection)return engines==L'b'?std::min(value,1U):0;
@@ -480,7 +561,7 @@ unsigned spare_shape_contexts(bool detection,bool proposal) {
 wchar_t spare_rule() {
     static const wchar_t value=[] {
         wchar_t text[4]{};
-        if(on_isolated_test_desktop() && GetEnvironmentVariableW(L"OKUREAD_TEST_SHAPE_CONTEXT_RULE",text,4)==1 && (text[0]==L's' || text[0]==L'r'))return text[0];
+        if(on_isolated_test_desktop() && experiment_value(L"OKUREAD_TEST_SHAPE_CONTEXT_RULE",text,4)==1 && (text[0]==L's' || text[0]==L'r'))return text[0];
         return L'a';
     }();
     return value;
@@ -870,9 +951,11 @@ Engine::~Engine()=default;
 void set_engine_build_tuning(const EngineBuildTuning& tuning) { std::lock_guard serial(build_mutex);build_tuning=tuning; }
 size_t engine_timing_cache_bytes() {
     std::lock_guard serial(build_mutex);size_t total{};
+#ifndef OKUREAD_TENSORRT_RTX
     for(const auto& [device,owner]:timing_caches())if(owner->cache) {
         const std::unique_ptr<nvinfer1::IHostMemory> blob(owner->cache->serialize());if(blob)total+=blob->size();
     }
+#endif
     return total;
 }
 TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {

@@ -131,12 +131,36 @@
       }
     },
     {
+      "name": "linux-dgx-spark",
+      "displayName": "Linux ARM64 DGX Spark CUDA and TensorRT worker",
+      "inherits": "linux-cuda",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CUDA_ARCHITECTURES": "121-real;121-virtual",
+        "OKUREAD_LINUX_TENSORRT": "ON"
+      }
+    },
+    {
       "name": "linux-vulkan",
       "displayName": "Linux CPU tests plus Vulkan compute kernels (GCC, vendor-neutral GPU)",
       "inherits": "linux-cpu",
       "binaryDir": "${sourceDir}/.work/build/${presetName}",
       "cacheVariables": {
         "OKUREAD_ENABLE_VULKAN": "ON"
+      }
+    },
+    {
+      "name": "msvc-spark",
+      "displayName": "Windows ARM64 RTX Spark, DirectML and CPU installer",
+      "inherits": "msvc-arm64",
+      "binaryDir": "${sourceDir}/.work/build/msvc-spark",
+      "cacheVariables": {
+        "OKUREAD_ENABLE_CUDA": "ON",
+        "OKUREAD_TENSORRT_RTX": "ON",
+        "OKUREAD_ENABLE_PROTOTYPE": "ON",
+        "OKUREAD_BUILD_INSTALLER": "ON",
+        "CMAKE_CUDA_FLAGS": "--use-local-env",
+        "CMAKE_CUDA_ARCHITECTURES": "121-real;121-virtual"
       }
     },
     {
@@ -153,6 +177,11 @@
     }
   ],
   "buildPresets": [
+    {
+      "name": "msvc-spark",
+      "configurePreset": "msvc-spark",
+      "targets": ["oku_read_shipping"]
+    },
     {
       "name": "msvc-cpu",
       "configurePreset": "msvc-cpu"
@@ -196,6 +225,10 @@
     {
       "name": "linux-cuda",
       "configurePreset": "linux-cuda"
+    },
+    {
+      "name": "linux-dgx-spark",
+      "configurePreset": "linux-dgx-spark"
     },
     {
       "name": "linux-vulkan",
@@ -400,6 +433,28 @@
       }
     },
     {
+      "name": "linux-dgx-spark",
+      "configurePreset": "linux-dgx-spark",
+      "environment": {
+        "DISPLAY": null,
+        "WAYLAND_DISPLAY": null,
+        "WAYLAND_SOCKET": null,
+        "XDG_RUNTIME_DIR": null
+      },
+      "filter": {
+        "include": {
+          "label": "^window-free$"
+        }
+      },
+      "output": {
+        "outputOnFailure": true
+      },
+      "execution": {
+        "jobs": 8,
+        "noTestsAction": "error"
+      }
+    },
+    {
       "name": "linux-vulkan",
       "configurePreset": "linux-vulkan",
       "environment": {
@@ -474,6 +529,24 @@
         {
           "type": "test",
           "name": "linux-cuda"
+        }
+      ]
+    },
+    {
+      "name": "linux-dgx-spark",
+      "displayName": "Linux CPU tests plus CUDA kernels (GCC, native GPU)",
+      "steps": [
+        {
+          "type": "configure",
+          "name": "linux-dgx-spark"
+        },
+        {
+          "type": "build",
+          "name": "linux-dgx-spark"
+        },
+        {
+          "type": "test",
+          "name": "linux-dgx-spark"
         }
       ]
     },

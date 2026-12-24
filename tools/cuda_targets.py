@@ -17,9 +17,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 PRESET = "msvc-cuda-release"
 
 
-def release_architectures(root: pathlib.Path = ROOT) -> list[str]:
+def release_architectures(root: pathlib.Path = ROOT, *, spark: bool = False) -> list[str]:
     presets = json.loads((root / "CMakePresets.json").read_text(encoding="utf-8"))["configurePresets"]
-    release = next(p for p in presets if p["name"] == PRESET)
+    release = next(p for p in presets if p["name"] == ("msvc-spark" if spark else PRESET))
     targets = release["cacheVariables"]["CMAKE_CUDA_ARCHITECTURES"].split(";")
     if not all(re.fullmatch(r"[1-9][0-9]*-(real|virtual)", t) for t in targets):
         raise ValueError(f"{PRESET} CUDA targets must be <sm>-real or <sm>-virtual: {targets}")
@@ -76,6 +76,8 @@ def installer_media(builders: list[str], root: pathlib.Path = ROOT) -> Installer
 
 def check(root: pathlib.Path = ROOT, cmake_sms: str | None = None) -> list[str]:
     problems = []
+    if release_architectures(root, spark=True) != ["121-real", "121-virtual"]:
+        problems.append("Windows ARM64 must target RTX Spark SM121 with PTX")
     builders = builder_targets(release_architectures(root))
     if cmake_sms is not None:
         native_sms = ",".join(target.removeprefix("sm") for target in builders if target != "ptx")

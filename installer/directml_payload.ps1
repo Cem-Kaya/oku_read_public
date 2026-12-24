@@ -1,7 +1,11 @@
 # Shared by the read-only MSI and release audits. Use the staging pins, but
 # independently require the complete shipping file set.
-function Get-PinnedDirectMLAssets {
+function Get-PinnedDirectMLAssets([string]$TargetArch='x64') {
     $pins = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tools/directml/payload.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($TargetArch -eq 'arm64') {
+        $arm = Get-Content -LiteralPath (Join-Path $PSScriptRoot '../tools/directml/arm64.json') -Raw | ConvertFrom-Json -AsHashtable
+        foreach ($dll in 'DirectML.dll','onnxruntime.dll','onnxruntime_providers_shared.dll') { $pins[$dll] = $arm[$dll] }
+    }
     $assets = @{}
     foreach ($path in 'onnxruntime.dll','DirectML.dll','onnxruntime_providers_shared.dll',
                       'models/det/medium/inference.onnx','models/rec/medium/inference.onnx',
@@ -16,15 +20,34 @@ function Get-PinnedDirectMLAssets {
     return $assets
 }
 
-function Get-MsiAssets([bool]$Hybrid) {
-    $pins = Get-PinnedDirectMLAssets
+function Get-MsiAssets([bool]$Hybrid, [ValidateSet('x64','arm64')][string]$TargetArch='x64') {
+    $pins = Get-PinnedDirectMLAssets $TargetArch
     $assets = @{'setup/dictionary.bin'=$pins['models/rec/medium/dictionary.bin']}
     foreach ($path in 'oku_read.exe','oku_read_worker.exe','oku_read_setup_gpu.exe',
                       'oku_read_document.exe','oku_read_snapshot_decoder.exe',
-                      'msvcp140.dll','msvcp140_atomic_wait.dll','vcruntime140.dll','vcruntime140_1.dll',
+                      'msvcp140.dll','msvcp140_atomic_wait.dll','vcruntime140.dll',
                       'licenses/OkuFlow-LICENSE.txt','licenses/NVAPI-LICENSE.txt','licenses/NOTICE.txt',
                       'licenses/Visual-Cpp-LICENSE.rtf','licenses/Medium-model-LICENSE.txt',
-                      'licenses/CUDA-LICENSE.txt','licenses/TensorRT-11.4-LICENSE.html',
+                      'licenses/CUDA-LICENSE.txt') {
+        $assets[$path] = @{}
+    }
+    if ($TargetArch -eq 'arm64') {
+        if (!$Hybrid) { throw 'ARM64 requires DirectML and CPU workers.' }
+        $assets += $pins
+        foreach ($path in 'oku_read_cpu_worker.exe','oku_read_directml_worker.exe','msvcp140_1.dll',
+                          'licenses/TensorRT-RTX-1.8-LICENSE.html','licenses/TensorRT-RTX-Acknowledgements.txt') {
+            $assets[$path] = @{}
+        }
+        $spark = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'spark-arm64.json') -Raw | ConvertFrom-Json -AsHashtable
+        foreach ($path in 'runtime/tensorrt_rtx_1_8.dll','runtime/tensorrt_onnxparser_rtx_1_8.dll',
+                          'runtime/nvrtc64_130_0.dll','runtime/nvrtc-builtins64_135.dll') {
+            $pin = $spark[$path]
+            if ($pin.Count -ne 2 -or $pin[0] -le 0 -or $pin[1] -cnotmatch '^[a-f0-9]{64}$') { throw "Invalid ARM64 pin for $path" }
+            $assets[$path] = @{bytes=$pin[0];sha256=$pin[1]}
+        }
+        return $assets
+    }
+    foreach ($path in 'vcruntime140_1.dll','licenses/TensorRT-11.4-LICENSE.html',
                       'runtime/nvinfer_11.dll','runtime/nvonnxparser_11.dll') {
         $assets[$path] = @{}
     }
@@ -71,17 +94,19 @@ function Add-NvrtcAssets($Assets, $Paths) {
 }
 
 function Assert-DirectMLPayload($Package) {
-    if ($Package.arch -cne 'x64') { throw 'Expected the x64 MSI payload.' }
+    if ($Package.arch -cnotin 'x64','arm64') { throw 'Unknown MSI architecture.' }
+    $spark = $Package.arch -ceq 'arm64'
     if ($null -ne $Package.directml -and $Package.directml -isnot [bool]) { throw 'Invalid DirectML package marker.' }
     $hybrid = $Package.directml -eq $true
     if ($Package.bundled_model_weights -isnot [bool] -or $Package.bundled_model_weights -ne $hybrid) { throw 'Unexpected bundled model policy.' }
-    foreach ($marker in 'cpu','vulkan') {
-        if (($null -ne $Package.$marker -and $Package.$marker -isnot [bool]) -or (($Package.$marker -eq $true) -ne $hybrid)) {
+    $markers = @{cpu=$hybrid; vulkan=($hybrid -and !$spark); tensorrt_rtx=$spark}
+    foreach ($marker in $markers.Keys) {
+        if (($null -ne $Package.$marker -and $Package.$marker -isnot [bool]) -or (($Package.$marker -eq $true) -ne $markers[$marker])) {
             throw "Invalid $marker package marker."
         }
     }
-    $expected = Get-MsiAssets $hybrid
-    Add-NvrtcAssets $expected $Package.payload.path
+    $expected = Get-MsiAssets $hybrid $Package.arch
+    if (!$spark) { Add-NvrtcAssets $expected $Package.payload.path }
     $payload = @{}
     foreach ($entry in $Package.payload) {
         $path = $entry.path
@@ -103,7 +128,7 @@ function Assert-DirectMLPayload($Package) {
             if ($vulkan -and 'vulkan-1.dll' -notin $dependencies) { throw 'Missing system Vulkan import.' }
             $directml = $hybrid -and $path -in 'oku_read_directml_worker.exe','DirectML.dll','onnxruntime.dll','onnxruntime_providers_shared.dll'
             if ($path -notmatch '^runtime/' -and $path -notin 'oku_read_worker.exe','oku_read_setup_gpu.exe' -and
-                $dependencies -match '^(nvcuda|cudart|nvrtc|nvinfer|nvonnxparser|cublas|cudnn|nvjitlink)') {
+                $dependencies -match '^(tensorrt_|nvcuda|cudart|nvrtc|nvinfer|nvonnxparser|cublas|cudnn|nvjitlink)') {
                 throw "Unexpected CUDA imports in $path"
             }
             foreach ($dep in $dependencies) {

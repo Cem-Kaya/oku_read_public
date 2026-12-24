@@ -181,11 +181,17 @@ inline std::filesystem::path tensorrt_bin(const std::filesystem::path& developme
 #ifdef OKUREAD_INSTALLED_LAYOUT
     (void)development_data;return module_directory()/L"runtime";
 #else
+#ifdef OKUREAD_TENSORRT_RTX
+    (void)development_data;
+    if(const auto root=env_path(L"TENSORRT_RTX_ROOT");!root.empty())return root/L"bin";
+    throw std::runtime_error("Set TENSORRT_RTX_ROOT to the TensorRT for RTX SDK folder.");
+#else
     if(const auto root=env_path(L"TENSORRT_ROOT");!root.empty())return root/L"bin";
     if(const auto root=env_path(L"OKUREAD_TENSORRT_DIR");!root.empty())return root/L"bin";
     const auto local=development_data/L"sdks/tensorrt/bin";
     if(std::filesystem::is_directory(local))return local;
     throw std::runtime_error("TensorRT runtime directory not found. Set TENSORRT_ROOT to your global TensorRT SDK folder.");
+#endif
 #endif
 }
 inline std::filesystem::path cuda_bin(const std::filesystem::path& development_data){
@@ -195,7 +201,11 @@ inline std::filesystem::path cuda_bin(const std::filesystem::path& development_d
     const auto pick=[](const std::filesystem::path& root)->std::filesystem::path{
         if(root.empty())return {};
         // CUDA 13.x places runtime/NVRTC DLLs in bin/x64; CUDA 12.x places them in bin.
+#ifdef _M_ARM64
+        if(std::filesystem::is_directory(root/L"bin/arm64"))return root/L"bin/arm64";
+#else
         if(std::filesystem::is_directory(root/L"bin/x64"))return root/L"bin/x64";
+#endif
         if(std::filesystem::is_directory(root/L"bin"))return root/L"bin";
         return {};
     };

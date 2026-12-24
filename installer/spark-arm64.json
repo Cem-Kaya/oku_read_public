@@ -1,0 +1,18 @@
+{
+  "runtime/nvrtc-builtins64_135.dll": [
+    7409264,
+    "5899c48f2b5baa652290db3c81b3592c99faa39b3456703b1c09ec4e170985bb"
+  ],
+  "runtime/nvrtc64_130_0.dll": [
+    102937712,
+    "e968e8f4d421b828cf4b2b4b0386532c873da9a1c69c9b961b7d2c0952c8c3a2"
+  ],
+  "runtime/tensorrt_onnxparser_rtx_1_8.dll": [
+    2452080,
+    "18d6b211bc00921643747b5ef2a5e2304e3e9e6a3b4a423acae9079eeb39b8a3"
+  ],
+  "runtime/tensorrt_rtx_1_8.dll": [
+    193797744,
+    "20bc92bb4076597730d7cc2709d9eb19940011c9a98adee015ff4dd34044fe99"
+  ]
+}

@@ -59,6 +59,25 @@ OcrPipelineConfig verified_config() {
 }
 
 #ifdef OKUREAD_USE_CPU
+// The installed worker can exercise its CPU runtime, models and decoder even
+// on CI machines without a display or Graphics Capture support.
+bool offscreen_cpu_test() {
+    constexpr int width=256,height=96;
+    constexpr unsigned glyphs[][7]={{30,17,17,30,20,18,17},{31,16,16,30,16,16,31},
+                                     {14,17,17,31,17,17,17},{30,17,17,17,17,17,30}};
+    std::vector<std::uint8_t> pixels(width*height*4,255);
+    for(int letter=0;letter<4;++letter)for(int y=0;y<42;++y)for(int x=0;x<30;++x) {
+        if(glyphs[letter][y/6] & (16u>>(x/6))) {
+            const auto pos=4*((24+y)*width+48+36*letter+x);
+            pixels[pos]=pixels[pos+1]=pixels[pos+2]=0;
+        }
+    }
+    OcrPipeline pipeline(verified_config());
+    const auto page=pipeline.analyze_bgra(pixels,width,height);
+    for(const auto& word:page.words)if(word.text=="READ")return true;
+    return false;
+}
+
 struct Runtime {
     OcrPipeline pipeline;
     cpu::Capture capture;
@@ -385,6 +404,10 @@ int serve(const Screens& screens) {
 
 int wmain(int argc, wchar_t** argv) {
     try {
+#ifdef OKUREAD_USE_CPU
+        if(argc==2 && std::wstring_view(argv[1])==L"--offscreen-self-test")
+            return offscreen_cpu_test()?0:1;
+#endif
         if(argc==2 && std::wstring_view(argv[1])==L"--probe") {
             winrt::init_apartment(winrt::apartment_type::multi_threaded);
             (void)verified_config();

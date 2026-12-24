@@ -2,22 +2,24 @@
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'directml_payload.ps1')
 
-function New-TestManifest([bool]$Hybrid) {
-    $expected = Get-MsiAssets $Hybrid
+function New-TestManifest([bool]$Hybrid, [string]$Arch="x64") {
+    $expected = Get-MsiAssets $Hybrid $Arch
+    if ($Arch -eq "x64") {
     $expected['runtime/nvrtc64_130_0.dll'] = @{}
     $expected['runtime/nvrtc-builtins64_134.dll'] = @{}
+    }
     $imports = @{}
     $payload = foreach ($path in $expected.Keys) {
         $pin = $expected[$path]
         if ($path -match '\.(exe|dll)$') { $imports[$path] = @('kernel32.dll') }
         @{path=$path; bytes=($pin.bytes ?? 1); sha256=($pin.sha256 ?? ('a' * 64))}
     }
-    $manifest = @{arch='x64'; imports=$imports; payload=$payload; bundled_model_weights=$Hybrid}
+    $manifest = @{arch=$Arch; imports=$imports; payload=$payload; bundled_model_weights=$Hybrid}
     if ($Hybrid) {
         $imports['oku_read_cpu_worker.exe'] = @('onnxruntime.dll')
         $imports['oku_read_directml_worker.exe'] = @('onnxruntime.dll','directml.dll')
         $imports['oku_read_vulkan_worker.exe'] = @('vulkan-1.dll','vcomp140.dll')
-        $manifest += @{cpu=$true; directml=$true; vulkan=$true}
+        $manifest += @{cpu=$true; directml=$true; vulkan=($Arch -eq "x64"); tensorrt_rtx=($Arch -eq "arm64")}
     }
     return $manifest | ConvertTo-Json -Depth 6 | ConvertFrom-Json
 }
@@ -28,6 +30,15 @@ function Assert-Rejected($Package, [string]$Case) {
     throw "Accepted invalid manifest for $Case"
 }
 
+Assert-DirectMLPayload (New-TestManifest $true 'arm64')
+foreach ($name in 'runtime/nvrtc64_130_0.dll','runtime/tensorrt_rtx_1_8.dll','onnxruntime.dll','DirectML.dll') {
+    $arm = New-TestManifest $true 'arm64'
+    ($arm.payload | Where-Object path -eq $name).sha256 = '0' * 64
+    Assert-Rejected $arm "changed ARM64 $name"
+}
+$arm = New-TestManifest $true 'arm64'
+$arm.arch = 'x64'
+Assert-Rejected $arm 'ARM64 payload marked x64'
 Assert-DirectMLPayload (New-TestManifest $false)
 Assert-DirectMLPayload (New-TestManifest $true)
 foreach ($name in 'oku_read_cpu_worker.exe','oku_read_directml_worker.exe','oku_read_vulkan_worker.exe',

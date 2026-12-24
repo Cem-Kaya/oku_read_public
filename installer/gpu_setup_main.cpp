@@ -48,7 +48,7 @@ void custom_kernel_smoke(Stream& stream) {
     require(result.eligible==0 && result.invalid_probability==0 && result.above_threshold==0,"OkuRead's CUDA kernels failed the compatibility check.");
 }
 void engine_smoke(Engine& engine,bool detector,Stream& stream) {
-    const std::array<std::int64_t,4> shape{1,3,detector?32:48,detector?32:1024};
+    const std::array<std::int64_t,4> shape{detector?1:8,3,detector?32:48,detector?32:1024};
     const auto binding=engine.bind(shape);const auto count=static_cast<size_t>(shape[0]*shape[1]*shape[2]*shape[3]);
     check(cudaMemsetAsync(binding.input,0,count*sizeof(float),stream.get()),"setup_clear_input");engine.enqueue(stream.get());stream.wait();
     // Only generated numeric outputs; no screenshot, capture or recognized text.

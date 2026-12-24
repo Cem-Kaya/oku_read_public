@@ -24,7 +24,7 @@ repository permission.
 
 `Publish qualified installer` accepts an existing version tag and draft release.
 It runs Release CPU validation at that tag in parallel with verifying the
-draft's hybrid MSI, x64 and ARM64 ZIPs, checksums and manifests, then
+draft's x64 and ARM64 MSIs and ZIPs, checksums and manifests, then
 runs parallel unattended MSI (`quiet` and `skip`, `/qn`) and running-upgrade
 (`fresh-launch`, `quiet-upgrade`, `cancel-upgrade`) shards. Publication requires
 complete passing local application qualification with zero skipped tests, clean
@@ -60,18 +60,19 @@ Re-run setup with `OKUREAD_EXTRA_MODELS=1`, or use Repair after saving On,
 to fetch the optional models.
 
 To prepare a release, finish local application and installed-layout qualification,
-build the installed-layout MSI, and bind its hashes and qualified source files
+build both installed-layout MSIs, and bind their hashes and qualified source files
 in the release manifest. Commit that exact source, push its version tag, and
-upload the eight assets to a draft release. Dispatch `Publish qualified installer`
+upload the ten assets to a draft release. Dispatch `Publish qualified installer`
 with the tag. The release workflow also performs real unattended (`/qn`) quiet
 and skip-extra-models installation/uninstallation across parallel shards on
-disposable Windows runners, verifies all payload/model hashes and retains the
+native Windows x64 and ARM64 runners. Each checks installed hashes, decodes a
+fixture and recognizes generated text with the CPU worker. CI retains the
 MSI logs. No GPU preparation or capture is required for this gate; parallel
 running-app transaction shards (`fresh-launch`, `quiet-upgrade`, `cancel-upgrade`)
 launch the idle tray. A failed gate leaves the release in draft. Keep failed
 local runs; do not replace their evidence with a later passing report.
 
-Signing is separate from checksums: the current MSI is unsigned. No GitHub
+Signing is separate from checksums: both MSIs are unsigned. No GitHub
 artifact attestation is claimed for a binary built and GPU-qualified locally.
 
 The owner-selected icon is embedded in every shipping executable and is used
@@ -79,6 +80,34 @@ by the main window, reading document, notification area and MSI shortcut/Apps
 entry. Resource checks compare every embedded frame to the ICO without running
 the inspected executables. Qualification binds PNG/ICO source assets as binary
 bytes; line-ending normalization applies only to text sources.
+
+## Spark and Windows on Arm
+
+Keep the x64 installer on standard TensorRT. Build the native Windows ARM64
+installer with the MSVC ARM64 target environment, the Windows CUDA 13.5
+cross-compiler, its ARM64 libraries and the TensorRT for RTX 1.8.2.18 ARM64
+SDK. Set `CUDA_PATH` and `TENSORRT_RTX_ROOT` for that build process. Configure
+`msvc-spark`, then build `oku_read_shipping`. The preset selects SM 12.1
+and PTX. Use the [MSI packaging command](../installer/README.md#msi) with
+`--arch arm64`, the ARM64 build and CRT, the RTX SDK and its license, and a
+separate output folder. Run `verify_msi.ps1 -Arch arm64`. Rename this
+package's manifest to `package-arm64-manifest.json` for publication. The x64
+manifest retains its original name. Verify the native machine types, CUDA
+images and extracted payload independently for each installer.
+
+Both Windows installers include offline DirectML and CPU models. Only the
+x64 packages include Vulkan. A Windows ARM64 system without a suitable
+NVIDIA driver skips CUDA setup. A native ARM64 installer run on a hosted
+Windows runner does not validate Spark graphics or CUDA hardware.
+
+On Linux DGX Spark use native CUDA and standard TensorRT 11.4 with the
+ONNX parser and builder resources. Configure and build `linux-dgx-spark`.
+Stage the pinned Medium files under `<OKUREAD_CUDA_ASSETS>/models` with a
+writable engine cache alongside that folder. Add a non-system SDK's library
+directory to `LD_LIBRARY_PATH` for manual runs. The Linux worker currently
+accepts generated BGRA files and produces a reading document. It does not
+provide live desktop capture. The same worker can be exercised on an x64
+NVIDIA development machine with `linux-cuda` and `-DOKUREAD_LINUX_TENSORRT=ON`.
 
 ## Portable Windows releases
 
@@ -92,10 +121,10 @@ Keep the original build outputs. In a separate draft directory, copy each ZIP
 with its corresponding manifest renamed to `portable-x64-manifest.json` or
 `portable-arm64-manifest.json`. Append the two ZIP digests and two renamed
 manifest digests to the MSI release `SHA256SUMS` using two spaces between
-each lowercase hash and filename. The combined list has seven entries.
+each lowercase hash and filename. The combined list has nine entries.
 The release gate independently reopens the archives, checks the payloads
 and verifies their machine types and imports before publication. The
-running-upgrade test uses the previous 0.2.35 installer.
+running-upgrade test uses the previous 0.2.36 x64 installer.
 The packager checks architecture and imports and verifies each archived
 entry against the staged file hashes. Compare the ZIP digest against a
 trusted release record before extraction. Check a clean extraction with

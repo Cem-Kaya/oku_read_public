@@ -11,7 +11,7 @@ or [report a problem](https://github.com/Cem-Kaya/oku_read_public/issues).
 
 [Website](https://okuread.okuflow.com/) · [Privacy](https://okuread.okuflow.com/privacy/) · [License](https://okuread.okuflow.com/license/)
 
-The WinGet package is submitted as **CemKaya.OkuRead**. Follow the
+The WinGet package is submitted as **OkuFlow.OkuRead**. Follow the
 [community submission](https://github.com/microsoft/winget-pkgs/pull/470112)
 for its review and availability in the WinGet catalog.
 
@@ -23,14 +23,15 @@ in Windows to check your system type.
 | Package | When to use it | Available OCR engines |
 | --- | --- | --- |
 | x64 MSI | Install or upgrade on an Intel or AMD PC. Recommended for NVIDIA RTX. | CUDA with TensorRT, DirectML, Vulkan, CPU |
+| ARM64 MSI | Install on Windows on Arm, including Snapdragon PCs. RTX Spark acceleration is experimental. | CUDA with TensorRT for RTX on RTX Spark, DirectML, CPU |
 | x64 portable ZIP | Run from an extracted folder on an Intel or AMD PC. | DirectML, Vulkan, CPU |
-| ARM64 portable ZIP | Run on Windows on Arm. This build still needs testing on an Arm device. | DirectML, CPU |
+| ARM64 portable ZIP | Run from an extracted folder on Windows on Arm. | DirectML, CPU |
 
 For a ZIP, extract the entire archive into a new folder and start
 `oku_read.exe`. Keep its files together. Quit any running copy of OkuRead
 first. Portable and installed copies use settings in the same Windows profile.
 
-The MSI installs for the current user. All three packages include offline
+Both MSIs install for the current user. All four packages include offline
 Medium models. On compatible NVIDIA systems, setup also downloads and
 verifies CUDA models, including optional Tiny and Small models by default.
 The first CUDA read prepares missing TensorRT engines locally.
@@ -72,8 +73,10 @@ retain their own license terms, which are included in the installation.
   OkuRead reports the failure and preserves the last completed snapshot.
 - Starting with 0.2.33, the installer includes the native TensorRT files
   for RTX 20, 30, 40 and 50 series GPUs, including the RTX 5070 Ti.
-  GPU tests so far cover the RTX 4090. Other GPU families and native ARM64
-  still need device testing.
+  GPU testing covers the RTX 4090. The ARM64 installer includes CUDA 13.5
+  and TensorRT for RTX 1.8 components for RTX Spark. Physical testing on
+  RTX Spark, Qualcomm GPUs and other GPU families is still needed.
+  Linux DGX Spark uses a separate offscreen worker for development.
 
 ## Use
 

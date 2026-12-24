@@ -80,12 +80,14 @@ class DirectMLPackageTests(unittest.TestCase):
     def test_layout(self):
         base = ("CMAKE_PROJECT_VERSION:STATIC=1.2.3\nCMAKE_BUILD_TYPE:STRING=Release\n"
                 "OKUREAD_INSTALLED_LAYOUT:BOOL=ON\n")
-        for mode in ("hybrid", "cuda", "x64", "arm64"):
-            msi = mode in ("hybrid", "cuda")
+        for mode in ("hybrid", "cuda", "x64", "arm64", "spark"):
+            msi = mode in ("hybrid", "cuda", "spark")
             flags = dict(BUILD_INSTALLER=msi, ENABLE_CUDA=msi, ENABLE_DIRECTML=mode != "cuda",
                          ENABLE_VULKAN=mode in ("hybrid", "x64"))
+            if msi:
+                flags["TENSORRT_RTX"] = mode == "spark"
             cache = base + "".join(f"OKUREAD_{key}:BOOL={'ON' if flag else 'OFF'}\n" for key, flag in flags.items())
-            kwargs = dict(portable=not msi, cuda_only=mode == "cuda", arch="x64" if msi else mode)
+            kwargs = dict(portable=not msi, cuda_only=mode == "cuda", arch="arm64" if mode in ("arm64", "spark") else "x64")
             build_msi.check_layout(cache, "1.2.3", **kwargs)
             for key in ("INSTALLED_LAYOUT", *flags):
                 with self.subTest(mode=mode, key=key), self.assertRaises(ValueError):
