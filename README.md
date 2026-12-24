@@ -11,9 +11,17 @@ or [report a problem](https://github.com/Cem-Kaya/oku_read_public/issues).
 
 [Website](https://okuread.okuflow.com/) · [Privacy](https://okuread.okuflow.com/privacy/) · [License](https://okuread.okuflow.com/license/)
 
-The WinGet package is submitted as **OkuFlow.OkuRead**. Follow the
-[community submission](https://github.com/microsoft/winget-pkgs/pull/470112)
-for its review and availability in the WinGet catalog.
+Install from the WinGet community catalog with
+`winget install --exact --id OkuFlow.OkuRead --source winget`.
+[Catalog releases](https://github.com/microsoft/winget-pkgs/tree/master/manifests/o/OkuFlow/OkuRead)
+can lag behind GitHub and may differ by architecture.
+
+Starting with 0.2.38, the installed app asks WinGet about updates at
+launch when running without administrator privileges. If a newer MSI is available for this architecture, choose **Yes**
+to install and restart, or **No** to keep reading. The yellow download
+arrow next to **Report an issue** lets you return to the offer. Use Tab
+or Alt+N to reach **Install OkuRead update**. High contrast uses Windows
+colors. Portable copies do not check for updates.
 
 ## Install
 
@@ -145,8 +153,8 @@ For a reading check, keep one snapshot unchanged for at least 60 seconds.
 
 ## Privacy
 
-Screen capture and OCR processing stay on the computer. The application runtime
-makes no network requests and does not save captured images, recognized text or
+Screen capture and OCR processing stay on the computer. WinGet may
+go online to check for updates. OkuRead does not save images, recognized text or
 product logs by default. CPU mode briefly holds a copy of the captured image
 in system memory. Setup downloads models for CUDA when needed. Report an issue opens
 your browser, which sends the drafted details to GitHub. Its picture stays on the

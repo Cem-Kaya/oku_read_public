@@ -1,8 +1,8 @@
 # OkuRead privacy policy
 
-Cem Kaya · 24 December 2026
+Cem Kaya · 25 December 2026
 
-OkuRead reads your screen on your PC. The app runs offline and sends no
+OkuRead reads your screen on your PC. OCR runs offline and sends no
 screen images, recognized text or usage data to the developer.
 
 ## What OkuRead can see
@@ -28,6 +28,16 @@ other apps capture the text in screenshots, recordings or screen shares.
 It resets when you quit. The separate screenshot testing mode shows an
 indicator. Neither option saves a picture. OkuRead excludes its own windows
 before each read.
+
+## Windows updates
+
+Starting with version 0.2.38, the installed Windows app asks WinGet once
+at launch whether an update is available. WinGet may contact Microsoft's
+community catalog. If you choose Yes, WinGet downloads the matching
+installer from GitHub. These services can see your IP address and request
+details. OkuRead gives WinGet the package ID, installer options, architecture
+and, on approval, the version to install. No screen images, recognized
+text or reading history go to WinGet. Portable copies skip the check.
 
 ## When setup goes online
 

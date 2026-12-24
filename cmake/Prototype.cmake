@@ -147,7 +147,7 @@ if(OKUREAD_BUILD_TESTS)
 
   # Only generated, private-app scenarios belong to the isolated-ui selection.
   # Scheduled across CTest-allocated private desktops (1 per active journey).
-  foreach(scenario snapshot document close_paths hotkey_toggle refresh_timeout pause_ready auto_retained auto_stops settings_persist settings_shortcuts settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225 report_issue)
+  foreach(scenario snapshot document close_paths hotkey_toggle refresh_timeout pause_ready auto_retained auto_stops settings_persist settings_shortcuts settings_screenshots preparation_lifecycle preparation_cancel virtual_desktop_manual theme_contrast reflow_225 report_issue update_offer)
     add_test(NAME native_runtime_${scenario} COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_SOURCE_DIR}/tools/prototype/native_runtime_test.py" --directory "$<TARGET_FILE_DIR:oku_read>" --case ${scenario})
     set_tests_properties(native_runtime_${scenario} PROPERTIES LABELS "headless;isolated-ui" SKIP_RETURN_CODE 77 TIMEOUT 90 RESOURCE_GROUPS "desktops:1")
   endforeach()

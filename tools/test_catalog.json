@@ -55,7 +55,8 @@
     "virtual_desktop_manual",
     "theme_contrast",
     "reflow_225",
-    "report_issue"
+    "report_issue",
+    "update_offer"
   ],
   "linux_window_free": [
     "core",

@@ -27,10 +27,13 @@ static_assert(report_url_limit == issue_report::maximum_url_length);
 
 constexpr int question_with_id = 1301, question_without_id = 1302, question_heading_id = 1303, question_body_id = 1304;
 
-struct ReportQuestion
+struct Question
 {
     Application &app;
-    ReportChoice choice{ReportChoice::cancel};
+    const wchar_t *title, *heading_text, *message;
+    const wchar_t *first_label, *second_label, *cancel_label, *first_help, *second_help, *cancel_help;
+    const wchar_t *open_property;
+    int choice{IDCANCEL};
     HWND window{}, heading{}, body{}, with{}, without{}, cancel{};
 };
 
@@ -42,7 +45,7 @@ struct alignas(DWORD) QuestionTemplate
     WORD menu{}, type{}, title{};
 };
 
-void describe(const ReportQuestion &question, HWND control, const wchar_t *help) noexcept
+void describe(const Question &question, HWND control, const wchar_t *help) noexcept
 {
     if (!question.app.names || !control)
         return;
@@ -50,7 +53,7 @@ void describe(const ReportQuestion &question, HWND control, const wchar_t *help)
         (void)question.app.names->SetHwndPropStr(control, static_cast<DWORD>(OBJID_CLIENT), CHILDID_SELF, property, help);
 }
 
-void forget(const ReportQuestion &question) noexcept
+void forget(const Question &question) noexcept
 {
     if (!question.app.names)
         return;
@@ -68,25 +71,25 @@ void forget(const ReportQuestion &question) noexcept
     return text;
 }
 
-void build_question(ReportQuestion &q)
+void build_question(Question &q)
 {
     auto &app = q.app;
     const auto dialog = q.window;
     const auto &style = app.style;
-    SetWindowTextW(dialog, report_title);
+    SetWindowTextW(dialog, q.title);
     caption_theme(dialog, style.palette);
     const auto instance = GetModuleHandleW(nullptr);
     const auto child = [&](const wchar_t *type, const wchar_t *text, DWORD flags, int id) {
         const auto made = CreateWindowExW(0, type, text, WS_CHILD | WS_VISIBLE | flags, 0, 0, 1, 1, dialog,
                                           reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), instance, nullptr);
-        demand(made != nullptr, "Report question control failed.");
+        demand(made != nullptr, "Question control failed.");
         SendMessageW(made, WM_SETFONT, reinterpret_cast<WPARAM>(app.font), FALSE);
         return made;
     };
 
     MONITORINFO monitor{sizeof(monitor)};
     demand(GetMonitorInfoW(MonitorFromWindow(app.root, MONITOR_DEFAULTTONEAREST), &monitor) != FALSE,
-           "Report question work area unavailable.");
+           "Question work area unavailable.");
     const auto work = app.usable_work(monitor.rcWork);
     RECT frame{0, 0, 100, 100};
     AdjustWindowRectExForDpi(&frame, static_cast<DWORD>(GetWindowLongPtrW(dialog, GWL_STYLE)), FALSE,
@@ -97,26 +100,27 @@ void build_question(ReportQuestion &q)
     const auto dc = GetDC(dialog);
     int line{}, content{}, heading_height{}, body_height{}, total{};
     std::array<int, 3> button_heights{};
-    const std::array<const wchar_t *, 3> labels{report_with_label, report_without_label, report_cancel_label};
+    const std::array<const wchar_t *, 3> labels{q.first_label, q.second_label, q.cancel_label};
     {
         GdiPick picked(dc, app.font);
         line = text_extent(dc, L"M").cy;
         // About 30 lines of the strip's text wide, never wider than the work area.
         content = std::max(1, std::min(line * 30, work.width - chrome_width - 2 * pad));
-        body_height = text_extent(dc, report_body, content).cy;
+        body_height = text_extent(dc, q.message, content).cy;
         for (std::size_t i = 0; i < labels.size(); ++i)
-            button_heights[i] = button_height(dc, style, plain(labels[i]), content, false);
+            if (labels[i])
+                button_heights[i] = button_height(dc, style, plain(labels[i]), content, false);
         {
             GdiPick bold(dc, app.brand_font ? app.brand_font : app.font);
-            heading_height = text_extent(dc, report_heading, content).cy;
+            heading_height = text_extent(dc, q.heading_text, content).cy;
         }
     }
     ReleaseDC(dialog, dc);
-    const int buttons = button_heights[0] + button_heights[1] + button_heights[2] + 2 * gap;
+    const int buttons = button_heights[0] + button_heights[1] + button_heights[2] + (q.second_label ? 2 : 1) * gap;
     total = pad + heading_height + gap + body_height + 2 * gap + buttons + pad;
     const int room = std::max(1, work.height - chrome_height);
     // Very large text on a small display: the explanation scrolls in a
-    // read-only box (still in the tab order) and the three choices stay whole.
+    // read-only box (still in the tab order) and the choices stay whole.
     const bool scrolls = total > room;
     if (scrolls)
     {
@@ -124,21 +128,23 @@ void build_question(ReportQuestion &q)
         total = pad + heading_height + gap + body_height + 2 * gap + buttons + pad;
     }
 
-    q.heading = child(L"STATIC", report_heading, SS_LEFT | SS_NOPREFIX, question_heading_id);
+    q.heading = child(L"STATIC", q.heading_text, SS_LEFT | SS_NOPREFIX, question_heading_id);
     SendMessageW(q.heading, WM_SETFONT, reinterpret_cast<WPARAM>(app.brand_font ? app.brand_font : app.font), FALSE);
-    q.body = scrolls ? child(L"EDIT", report_body, WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
+    q.body = scrolls ? child(L"EDIT", q.message, WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
                              question_body_id)
-                     : child(L"STATIC", report_body, SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, question_body_id);
-    q.with = child(L"BUTTON", report_with_label, WS_TABSTOP | WS_GROUP | BS_PUSHBUTTON | BS_MULTILINE, question_with_id);
-    q.without = child(L"BUTTON", report_without_label, WS_TABSTOP | BS_PUSHBUTTON | BS_MULTILINE, question_without_id);
-    q.cancel = child(L"BUTTON", report_cancel_label, WS_TABSTOP | BS_DEFPUSHBUTTON | BS_MULTILINE, IDCANCEL);
+                     : child(L"STATIC", q.message, SS_LEFT | SS_NOPREFIX | SS_EDITCONTROL, question_body_id);
+    q.with = child(L"BUTTON", q.first_label, WS_TABSTOP | WS_GROUP | BS_PUSHBUTTON | BS_MULTILINE, question_with_id);
+    if (q.second_label)
+        q.without = child(L"BUTTON", q.second_label, WS_TABSTOP | BS_PUSHBUTTON | BS_MULTILINE, question_without_id);
+    q.cancel = child(L"BUTTON", q.cancel_label, WS_TABSTOP | BS_DEFPUSHBUTTON | BS_MULTILINE, IDCANCEL);
     paint_as(q.with, ControlKind::push, style);
-    paint_as(q.without, ControlKind::push, style);
+    if (q.without)
+        paint_as(q.without, ControlKind::push, style);
     paint_as(q.cancel, ControlKind::primary, style); // The default: the one Enter chooses.
-    describe(q, q.with, report_with_help);
-    describe(q, q.without, report_without_help);
+    describe(q, q.with, q.first_help);
+    describe(q, q.without, q.second_help);
     // Some screen readers only announce the initially focused button.
-    const auto help = std::wstring(report_cancel_help) + L" " + report_body;
+    const auto help = std::wstring(q.cancel_help) + L" " + q.message;
     describe(q, q.cancel, help.c_str());
 
     int y = pad;
@@ -149,6 +155,8 @@ void build_question(ReportQuestion &q)
     const std::array<HWND, 3> choices{q.with, q.without, q.cancel};
     for (std::size_t i = 0; i < choices.size(); ++i)
     {
+        if (!choices[i])
+            continue;
         MoveWindow(choices[i], pad, y, content, button_heights[i], FALSE);
         y += button_heights[i] + gap;
     }
@@ -162,24 +170,24 @@ void build_question(ReportQuestion &q)
 
 INT_PTR CALLBACK question_procedure(HWND dialog, UINT message, WPARAM wp, LPARAM lp) noexcept
 {
-    auto *q = reinterpret_cast<ReportQuestion *>(GetWindowLongPtrW(dialog, DWLP_USER));
+    auto *q = reinterpret_cast<Question *>(GetWindowLongPtrW(dialog, DWLP_USER));
     try
     {
         switch (message)
         {
         case WM_INITDIALOG: {
-            q = reinterpret_cast<ReportQuestion *>(lp);
+            q = reinterpret_cast<Question *>(lp);
             SetWindowLongPtrW(dialog, DWLP_USER, lp);
             q->window = dialog;
             q->app.report_dialog = dialog;
             // Excluded before its first show, like every OkuRead window, so the
-            // question never reaches a read or the report's own pictures.
+            // question never reaches a read or the report pictures.
             DWORD actual{};
             if (!SetWindowDisplayAffinity(dialog, WDA_EXCLUDEFROMCAPTURE) || !GetWindowDisplayAffinity(dialog, &actual) ||
                 actual != WDA_EXCLUDEFROMCAPTURE)
                 okuread::native_app::capture_exposure().note(okuread::native_app::CaptureExposure::transition);
             build_question(*q);
-            SetPropW(q->app.root, L"OkuRead.App.ReportOpen", reinterpret_cast<HANDLE>(1));
+            SetPropW(q->app.root, q->open_property, reinterpret_cast<HANDLE>(1));
             SetFocus(q->cancel);
             return FALSE;
         }
@@ -189,15 +197,15 @@ INT_PTR CALLBACK question_procedure(HWND dialog, UINT message, WPARAM wp, LPARAM
             switch (LOWORD(wp))
             {
             case question_with_id:
-                q->choice = ReportChoice::with_screenshots;
+                q->choice = question_with_id;
                 EndDialog(dialog, 1);
                 return TRUE;
             case question_without_id:
-                q->choice = ReportChoice::without_screenshots;
+                q->choice = question_without_id;
                 EndDialog(dialog, 1);
                 return TRUE;
             case IDCANCEL:
-                q->choice = ReportChoice::cancel;
+                q->choice = IDCANCEL;
                 EndDialog(dialog, 1);
                 return TRUE;
             default:
@@ -227,7 +235,7 @@ INT_PTR CALLBACK question_procedure(HWND dialog, UINT message, WPARAM wp, LPARAM
             {
                 q->app.report_dialog = nullptr;
                 forget(*q);
-                SetPropW(q->app.root, L"OkuRead.App.ReportOpen", nullptr);
+                SetPropW(q->app.root, q->open_property, nullptr);
             }
             break;
         default:
@@ -237,7 +245,7 @@ INT_PTR CALLBACK question_procedure(HWND dialog, UINT message, WPARAM wp, LPARAM
     catch (...)
     {
         if (q)
-            q->choice = ReportChoice::cancel;
+            q->choice = IDCANCEL;
         EndDialog(dialog, 0);
         return TRUE;
     }
@@ -246,23 +254,35 @@ INT_PTR CALLBACK question_procedure(HWND dialog, UINT message, WPARAM wp, LPARAM
 
 // Modal: the strip is disabled while the question is open. Returns nullopt if
 // the question could not be shown.
-[[nodiscard]] std::optional<ReportChoice> ask(Application &app)
+[[nodiscard]] std::optional<int> ask(Question question)
 {
     QuestionTemplate form;
     form.header.style = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME;
-    ReportQuestion question{app};
+    auto &app = question.app;
     const auto result = DialogBoxIndirectParamW(GetModuleHandleW(nullptr), &form.header, app.root, question_procedure,
                                                 reinterpret_cast<LPARAM>(&question));
     // Whatever happened to the question window, it may have been composed
     // without exclusion (system menu, refusal): the next barrier flushes.
     okuread::native_app::capture_exposure().note(okuread::native_app::CaptureExposure::transition);
     if (app.root)
-        SetPropW(app.root, L"OkuRead.App.ReportOpen", nullptr);
+        SetPropW(app.root, question.open_property, nullptr);
     if (result == IDCANCEL)
-        return ReportChoice::cancel;
+        return IDCANCEL;
     if (result <= 0)
         return std::nullopt;
     return question.choice;
+}
+
+[[nodiscard]] std::optional<ReportChoice> ask_report(Application &app)
+{
+    const auto answer = ask({app, report_title, report_heading, report_body, report_with_label, report_without_label,
+                             report_cancel_label, report_with_help, report_without_help, report_cancel_help,
+                             L"OkuRead.App.ReportOpen"});
+    if (!answer)
+        return {};
+    if (*answer == question_with_id)
+        return ReportChoice::with_screenshots;
+    return *answer == question_without_id ? ReportChoice::without_screenshots : ReportChoice::cancel;
 }
 
 [[nodiscard]] bool real_runtime(const Application &app) noexcept
@@ -409,9 +429,103 @@ void report_screenshots(Application &app)
 }
 } // namespace
 
+void Application::offer_update(updates::Version version)
+{
+    if (available_update || closing || !root)
+        return;
+    available_update = version;
+    update_pending = true;
+    ask_update();
+}
+
+void Application::ask_update(bool manual)
+{
+    if (!available_update || updating || update_question || !root || closing)
+        return;
+    if (!IsWindowVisible(root) || IsIconic(root))
+        return;
+    // An automatic question waits for the current read or another dialog.
+    // A manual retry never starts a second automatic prompt.
+    if (reporting || busy || publishing || clearing_view || closing_overlay || desktop_changing ||
+        flyout.opened() || preparation.opened())
+    {
+        if (update_pending)
+            SetTimer(root, updates::retry_timer, 500, nullptr);
+        else
+            announce(L"Finish the current task, then choose Install update again");
+        return;
+    }
+    KillTimer(root, updates::retry_timer);
+    const auto version = updates::display(*available_update);
+    if (!IsWindowVisible(update_button))
+    {
+        const auto label = L"I&nstall OkuRead update " + version;
+        SetWindowTextW(update_button, label.c_str());
+        ShowWindow(update_button, SW_SHOWNA);
+        layout_toolbar();
+        NotifyWinEvent(EVENT_OBJECT_SHOW, update_button, OBJID_CLIENT, CHILDID_SELF);
+    }
+    // A late catalog response must not take focus from a snapshot or its
+    // reading document. The arrow works now. Show controls retries later.
+    if (!manual && workflow.overlay_open())
+        return;
+    update_pending = false;
+    const auto heading = L"Install OkuRead " + version + L" now?";
+    const auto body = L"When WinGet finishes downloading, OkuRead will close your current reading and restart in the notification area. Open OkuRead from Start to show the controls again.\r\n\r\n"
+                      L"The installer is unsigned. If SmartScreen appears, check that the file is OkuRead " + version +
+                      L" before choosing More info and Run anyway. If unsure, cancel.\r\n\r\n"
+                      L"Choose No to keep reading. Use the download arrow beside Report an issue to update later.";
+    update_question = true;
+    const auto answer = ask({*this, L"OkuRead update available", heading.c_str(), body.c_str(), L"&Yes, install with WinGet",
+                             nullptr, L"&No, remind me next launch", L"Download and install this version with WinGet.",
+                             nullptr, L"Keep this version and leave Install update available.", L"OkuRead.App.UpdateOpen"});
+    update_question = false;
+    if (!root || closing || desktop_changing)
+        return;
+    if (IsWindowVisible(root) && GetActiveWindow() == root)
+        SetFocus(update_button);
+    if (answer != question_with_id)
+    {
+        announce(L"OkuRead " + version + L" available \u00b7 Choose Install update to install it later");
+        return;
+    }
+    bool receives{};
+    if (private_desktop || !prototype::desktop_receives_input(GetThreadDesktop(GetCurrentThreadId()), receives) || !receives)
+    {
+        announce(L"WinGet unavailable on this desktop \u00b7 Nothing installed");
+        return;
+    }
+    updating = true;
+    if (GetFocus() == update_button)
+        SetFocus(resting_focus());
+    EnableWindow(update_button, FALSE);
+    announce(L"WinGet is updating OkuRead \u00b7 OkuRead will restart");
+    if (!updater.install(root, *available_update))
+        update_finished(false);
+}
+
+void Application::update_finished(bool success)
+{
+    if (!updating || closing)
+        return;
+    updating = false;
+    if (success)
+    {
+        ShowWindow(update_button, SW_HIDE);
+        available_update.reset();
+        layout_toolbar();
+        announce(L"WinGet finished \u00b7 Restart OkuRead to use the update");
+    }
+    else
+    {
+        EnableWindow(update_button, TRUE);
+        announce(L"WinGet could not update OkuRead \u00b7 Choose Install update to try again");
+    }
+}
+
 void Application::report_issue()
 {
-    if (reporting || !root || closing || closing_overlay || clearing_view || desktop_changing)
+    if (reporting || update_question || !root || closing || closing_overlay || clearing_view || desktop_changing)
         return;
     struct Holding
     {
@@ -433,7 +547,7 @@ void Application::report_issue()
     }
     // Auto refresh skips its ticks while `reporting` holds (automatic_start_allowed).
     close_settings(false);
-    const auto choice = ask(*this);
+    const auto choice = ask_report(*this);
     if (closing || !root || desktop_changing || !IsWindowVisible(root))
         return;
     SetPropW(root, L"OkuRead.App.ReportChoice",

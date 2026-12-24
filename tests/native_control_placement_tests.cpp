@@ -1,5 +1,6 @@
 #include "control_placement.hpp"
 #include "toolbar_layout.hpp"
+#include "update_policy.hpp"
 #include <cstdio>
 
 using namespace okuread::reading_fixture;
@@ -62,8 +63,28 @@ int main()
         strip.status_height = [](int width) { return ((730 + width - 1) / width) * 40; };
         strip.tiles.widths = {155, 168, 173, 241, 158, 63};
         strip.tiles.height = [](std::size_t, int) { return 58; };
+        using namespace okuread::native_ui::updates;
+        const Version current{0, 2, 9};
+        const std::string url = "https://github.com/Cem-Kaya/oku_read_public/releases/download/v";
+        const std::string x64 = url + "0.2.10/OkuRead-0.2.10-x64.msi";
+        const std::string arm = url + "1.0.0/OkuRead-1.0.0-arm64.msi";
+        check(offer("OkuRead\r\n  URL: " + x64 + "\r\n", current, "x64") == Version{0, 2, 10});
+        check(offer(arm, current, "arm64") == Version{1, 0, 0});
+        check(!offer(x64, current, "arm64") && !offer(arm, current, "x64"));
+        for (const auto bad : {"", "0.2.9", "0.2.8", "0.2.010", "0.2.10-beta", "0.2.10.0", "0.2", "0.2.65536",
+                               "0.2.10 --force", "0.2.-1", "99999999999.1.0"})
+            check(!offer(url + bad + "/OkuRead-" + bad + "-x64.msi", current, "x64"));
+        check(!offer("No applicable installer found", current));
+        check(!offer(x64 + "\n" + arm, current, "x64"));
+        check(!offer(url + "0.3.0/OkuRead-0.2.10-x64.msi", current, "x64"));
+        check(!offer(x64 + ".exe", current, "x64"));
+        check(upgrade({1, 0, 42}) == L"upgrade --id OkuFlow.OkuRead --exact --source winget --disable-interactivity"
+                                       L" --scope user --architecture " + std::wstring(architecture.begin(), architecture.end()) +
+                                       L" --silent --version 1.0.42");
+        for (const bool updating : {false, true})
         for (int width = 240; width <= 1080; ++width)
         {
+            strip.update = updating;
             strip.available_width = width;
             const auto layout = strip_layout(strip);
             const LayoutRect bounds{0, 0, width, layout.height};
@@ -76,6 +97,13 @@ int main()
             for (std::size_t i = 0; i < std::size(items); ++i)
             {
                 check(bounds.contains(items[i]));
+                if (updating)
+                {
+                    check(bounds.contains(layout.update) && layout.update.width >= strip.close_floor);
+                    check(layout.update.right() + strip.gap == layout.report.x && !layout.update.overlaps(items[i]));
+                }
+                else
+                    check(layout.update.width == 0);
                 for (std::size_t j = 0; j < i; ++j)
                     check(!items[i].overlaps(items[j]));
             }

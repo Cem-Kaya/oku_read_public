@@ -161,10 +161,10 @@ jobs:
           New-Item -ItemType Directory -Path "$root\previous", "$root\build\launch-probe" -Force | Out-Null
           cl /nologo /std:c++latest /EHsc /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX /DOKUREAD_LAUNCH_PROBE /Iinclude /Isrc/native installer/custom_actions.cpp /Fo"$rootCmake/build/launch-probe/" /Fe"$rootCmake/build/launch-probe/probe.exe" /link msi.lib user32.lib advapi32.lib shell32.lib ole32.lib userenv.lib winhttp.lib bcrypt.lib
           if ($LASTEXITCODE) { throw 'Launch probe build failed.' }
-          $prevTag = 'v0.2.36'
-          $prevMsiName = 'OkuRead-0.2.36-x64.msi'
+          $prevTag = 'v0.2.37'
+          $prevMsiName = 'OkuRead-0.2.37-x64.msi'
           gh release download $prevTag --repo $env:GITHUB_REPOSITORY --dir "$root\previous" --pattern $prevMsiName
-          if ($LASTEXITCODE) { throw 'The previous published installer (v0.2.36) is required.' }
+          if ($LASTEXITCODE) { throw 'The previous published installer (v0.2.37) is required.' }
           $version = $env:RELEASE_TAG.Substring(1)
           & installer/test_running_upgrade.ps1 -Msi "$root\release\OkuRead-$version-x64.msi" -PreviousMsi "$root\previous\$prevMsiName" -PackageManifest "$root\release\package-manifest.json" -ReportDirectory "$env:RUNNER_TEMP\running-upgrade\${{ matrix.scenario }}" -LaunchProbe "$rootCmake/build/launch-probe/probe.exe" -Scenario '${{ matrix.scenario }}'
       - name: Retain upgrade shard results

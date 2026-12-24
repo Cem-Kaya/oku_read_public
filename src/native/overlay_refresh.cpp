@@ -56,6 +56,11 @@ void Application::auto_stopped()
 
 void Application::set_auto_refresh(bool enabled)
 {
+    if (enabled && capture_blocked && !check_idle_exclusion())
+    {
+        SendMessageW(auto_button, BM_SETCHECK, BST_UNCHECKED, 0);
+        return;
+    }
     if (enabled == auto_refresh.enabled())
         return;
     if (enabled)
@@ -180,7 +185,7 @@ bool Application::automatic_start_allowed() const noexcept
 {
     return auto_refresh.enabled() && !auto_refresh.paused() && !flyout.opened() &&
            !workflow.paused() && !busy && !workflow.active_request() && !publishing &&
-           !clearing_view && !closing_overlay && !closing && !channel_failed && !reporting;
+           !clearing_view && !closing_overlay && !closing && !channel_failed && !reporting && !update_question;
 }
 
 void Application::auto_tick()
@@ -352,12 +357,14 @@ void Application::refresh_request()
     }
     if (!refreshable || publishing || clearing_view || closing_overlay || closing || channel_failed)
         return;
+    if (capture_blocked && !check_idle_exclusion())
+        return;
     // Report an issue's question or capture is open: no read starts under it,
     // so its pictures and the exclusion it holds stay as the person agreed.
-    if (reporting)
+    if (reporting || update_question)
     {
         if (!auto_request)
-            announce(L"Report an issue is open \u00b7 Close it to read");
+            announce(update_question ? L"Close the update question to read" : L"Report an issue is open \u00b7 Close it to read");
         return;
     }
     if (workflow.paused() && workflow.snapshot())

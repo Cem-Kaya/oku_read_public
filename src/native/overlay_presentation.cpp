@@ -66,8 +66,12 @@ bool Application::hide_presentation(Presentation &shown) noexcept
     });
 }
 
-bool Application::capture_policy(DWORD policy) noexcept
+bool Application::capture_policy(DWORD policy, DWORD *failure) noexcept
 {
+    const auto remember = [failure](DWORD error) {
+        if (failure && !*failure)
+            *failure = error ? error : ERROR_GEN_FAILURE;
+    };
     auto &exposure = okuread::native_app::capture_exposure();
     if (policy != WDA_EXCLUDEFROMCAPTURE)
         exposure.note(exposure.policy);
@@ -77,17 +81,25 @@ bool Application::capture_policy(DWORD policy) noexcept
         DWORD actual{};
         if (!GetWindowDisplayAffinity(window, &actual))
         {
+            remember(GetLastError());
             exposure.note(exposure.policy_query);
             return false;
         }
         if (actual == policy)
             return true;
         exposure.note(exposure.transition);
-        const bool applied = SetWindowDisplayAffinity(window, policy) && GetWindowDisplayAffinity(window, &actual) && actual == policy;
+        const bool verified = SetWindowDisplayAffinity(window, policy) && GetWindowDisplayAffinity(window, &actual);
+        if (!verified || actual != policy)
+            remember(verified ? ERROR_INVALID_DATA : GetLastError());
         exposure.note(exposure.transition);
-        return applied;
+        return verified && actual == policy;
     };
     bool safe = apply(root);
+    if (private_desktop && policy == WDA_EXCLUDEFROMCAPTURE && GetPropW(root, L"OkuRead.Test.RefuseExclusion"))
+    {
+        remember(ERROR_NOT_SUPPORTED);
+        safe = false;
+    }
     safe = apply(hints) && safe;
     const auto all = [&](const Presentation &shown) {
         for (const auto &line : shown.surfaces)

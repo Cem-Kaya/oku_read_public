@@ -1348,6 +1348,49 @@ def _case_reflow_or_theme(h: Harness):
     ipc.event('native_toolbar_view', passed=True, case=h.case, private_desktop=True, capture_used=False)
 
 
+def _case_update_offer(h: Harness):
+    """Use a synthetic offer. A private desktop can never invoke WinGet."""
+    u = h.user
+    button = u.GetDlgItem(h.root, 1016)
+    assert button and not u.IsWindowVisible(button)
+    starts = h.prop(h.root, 'OkuRead.App.ReadStarts')
+
+    def question():
+        h.wait(lambda: h.prop(h.root, 'OkuRead.App.UpdateOpen'))
+        dialog = h.wait(lambda: [win for win, *_ in h.windows(h.app.pid, '#32770') if u.IsWindowVisible(win)])[0]
+        no = u.GetDlgItem(dialog, 2)
+        h.wait(lambda: h.focused() == no)
+        assert 'No' in h.text_of(no)
+        assert 'Yes' in h.text_of(u.GetDlgItem(dialog, 1301))
+        assert not u.GetDlgItem(dialog, 1302)
+        assert '1.2.345' in h.text_of(u.GetDlgItem(dialog, 1303))
+        assert 'SmartScreen' in h.text_of(u.GetDlgItem(dialog, 1304))
+        policy = w.DWORD()
+        assert u.GetWindowDisplayAffinity(dialog, c.byref(policy)) and policy.value == 0x11
+        return dialog, no
+
+    assert u.PostMessageW(h.root, 0x8000 + 203, 0, 0)
+    dialog, no = question()
+    assert u.IsWindowVisible(button) and '1.2.345' in h.text_of(button)
+    assert u.PostMessageW(h.root, 0x0111, 1005, 0)
+    assert u.PostMessageW(no, 0x0100, 0x0d, 0)
+    h.wait(lambda: not u.IsWindow(dialog) and h.focused() == button)
+    assert h.prop(h.root, 'OkuRead.App.ReadStarts') == starts
+    assert u.IsWindowVisible(button) and u.IsWindowEnabled(button)
+    # Another notification in this launch must not repeat the question.
+    u.SendMessageW(h.root, 0x8000 + 203, 0, 0)
+    assert not h.prop(h.root, 'OkuRead.App.UpdateOpen')
+    assert u.PostMessageW(button, 0x0100, 0x0d, 0)
+    dialog, no = question()
+    assert u.PostMessageW(dialog, 0x0111, 1301, 0)
+    h.wait(lambda: not u.IsWindow(dialog) and 'Nothing installed' in h.status_text())
+    assert u.IsWindowVisible(button) and u.IsWindowEnabled(button)
+    h.read()
+    h.ready()
+    ipc.event('native_update_offer', passed=True, case=h.case, private_desktop=True,
+              capture_used=False, winget_started=False)
+
+
 def _case_report_issue(h: Harness):
     """Report an issue on the private desktop: the question only. The private
     app never captures, copies or opens a browser (decision 0027)."""
@@ -1412,9 +1455,25 @@ def _case_report_issue(h: Harness):
     assert not h.prop(h.root, 'OkuRead.App.ReportCaptures') and not u.IsWindowVisible(h.root)
     u.SendMessageW(h.root, 0x8000 + 167, 1, 0)
     h.wait(lambda: u.IsWindowVisible(h.root))
+    # An unavailable display-affinity service must leave empty controls
+    # usable on desktop arrival. Refresh retries without starting capture.
+    assert u.SetPropW(h.root, 'OkuRead.Test.RefuseExclusion', 1)
+    u.SendMessageW(h.root, 0x8000 + 167, 0, 0)
+    u.SendMessageW(h.root, 0x8000 + 167, 1, 0)
+    h.wait(lambda: 'Reading is off' in h.status_text())
+    assert h.prop(h.root, 'OkuRead.App.CaptureBlocked') and h.prop(h.root, 'OkuRead.App.ExclusionError') == 50
+    assert u.IsWindowVisible(h.root)
+    u.SendMessageW(h.root, 0x0111, 1005, 0)
+    assert h.prop(h.root, 'OkuRead.App.ReadStarts') == starts and 'Reading is off' in h.status_text()
+    u.SetPropW(h.root, 'OkuRead.Test.RefuseExclusion', 0)
     # Reads work again once the question is gone.
     h.read()
     h.ready()
+    assert not h.prop(h.root, 'OkuRead.App.CaptureBlocked') and not h.prop(h.root, 'OkuRead.App.ExclusionError')
+    # A late result must expose the arrow without interrupting this snapshot.
+    assert u.PostMessageW(h.root, 0x8000 + 203, 0, 0)
+    h.wait(lambda: u.IsWindowVisible(u.GetDlgItem(h.root, 1016)))
+    assert not h.prop(h.root, 'OkuRead.App.UpdateOpen') and h.prop(h.root, 'OkuReadLines.Generation')
     ipc.event('native_report_issue', passed=True, case=h.case, private_desktop=True, capture_used=False,
               clipboard_used=False, browser_opened=False)
 
@@ -1437,6 +1496,7 @@ CASES = {
     'theme_contrast': _case_reflow_or_theme,
     'reflow_225': _case_reflow_or_theme,
     'report_issue': _case_report_issue,
+    'update_offer': _case_update_offer,
 }
 
 
@@ -1453,9 +1513,9 @@ def run(directory: Path, case: str) -> int:
                    else 'protocol')
         h.oracle = h.expected(fixture) if fixture in ('protocol', 'retained') else None
         h.command = [str(directory / 'oku_read.exe'), '--private-app', '--private-worker', fixture]
-        if case == 'reflow_225':
+        if case in ('reflow_225', 'update_offer'):
             h.command += ['--control-scale', '225']
-        if case == 'theme_contrast':
+        if case in ('theme_contrast', 'update_offer'):
             h.command += ['--private-high-contrast']
         if case == 'preparation_cancel':
             h.command += ['--private-auto-interval-ms', '1500']

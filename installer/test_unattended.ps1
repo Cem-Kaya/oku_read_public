@@ -36,6 +36,59 @@ function Run-Msi([string[]]$Arguments,[string]$Log){
  try {if(-not $process.WaitForExit(1320000)){$process.Kill();throw 'Unattended MSI exceeded its independent deadline.'};return $process.ExitCode}
  finally{$process.Dispose()}
 }
+# Smoke-test the same no-argument entry point a package validator uses. Run
+# only on a disposable native Windows runner, never on a developer desktop.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class OkuReadLaunchCheck {
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr FindWindow(string className, string title);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr h, out uint process);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern IntPtr GetProp(IntPtr h, string name);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)]
+    public static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")]
+    public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+}
+"@
+function Test-InstalledLaunch {
+ $exe=Join-Path $application 'oku_read.exe'
+ $stderr=Join-Path $ReportDirectory ($mode+'-startup.log')
+ $app=Start-Process -FilePath $exe -WorkingDirectory $application -PassThru -RedirectStandardError $stderr
+ try {
+  $null=$app.Handle
+  $deadline=[DateTime]::UtcNow.AddSeconds(30)
+  do {
+   Start-Sleep -Milliseconds 150
+   $app.Refresh()
+   if($app.HasExited){throw "Installed OkuRead exited during startup with code $($app.ExitCode)."}
+   $window=[OkuReadLaunchCheck]::FindWindow('OkuReadSourceLinesControl-v1',$null)
+   [uint32]$ownerId=0
+   $null=[OkuReadLaunchCheck]::GetWindowThreadProcessId($window,[ref]$ownerId)
+   $ready=$ownerId -eq $app.Id -and [OkuReadLaunchCheck]::GetProp($window,'OkuReadLines.Ready') -ne [IntPtr]::Zero
+  } while(!$ready -and [DateTime]::UtcNow -lt $deadline)
+  if(!$ready){throw 'Installed OkuRead did not show its ready controls.'}
+  $row.capture_blocked=[OkuReadLaunchCheck]::GetProp($window,'OkuRead.App.CaptureBlocked') -ne [IntPtr]::Zero
+  $row.exclusion_error=[OkuReadLaunchCheck]::GetProp($window,'OkuRead.App.ExclusionError').ToInt64()
+  Write-Host "Installed startup capture_blocked=$($row.capture_blocked) exclusion_error=$($row.exclusion_error)"
+  if($app.WaitForExit(11000)){throw "OkuRead stopped during idle startup with code $($app.ExitCode)."}
+  if([OkuReadLaunchCheck]::GetProp($window,'OkuRead.App.ReadStarts') -ne [IntPtr]::Zero){throw 'Startup began a read.'}
+  $null=[OkuReadLaunchCheck]::GetWindowThreadProcessId($window,[ref]$ownerId)
+  if($ownerId -ne $app.Id){throw 'Installed controls disappeared.'}
+  $quit=[OkuReadLaunchCheck]::RegisterWindowMessage('OkuRead.RequestExit.v1')
+  if(!$quit -or ![OkuReadLaunchCheck]::PostMessage($window,$quit,[IntPtr]::Zero,[IntPtr]::Zero) -or
+     !$app.WaitForExit(15000) -or $app.ExitCode -ne 0){throw 'Installed OkuRead did not exit cleanly.'}
+ } finally {
+  if(!$app.HasExited){$app.Kill()}
+  $app.WaitForExit()
+  $app.Dispose()
+  if(Test-Path -LiteralPath $stderr){Get-Content -LiteralPath $stderr -Tail 10 | Write-Host}
+ }
+}
+
 $modes = if($Mode -eq 'all'){@('quiet','skip')}else{@($Mode)}
 try {
  foreach($mode in $modes){
@@ -91,6 +144,8 @@ try {
   $startupKey=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
   try {if($startupKey -and $null -ne $startupKey.GetValue('OkuRead',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)){throw 'Installer enabled startup.'}}
   finally {if($startupKey){$startupKey.Dispose()}}
+  Test-InstalledLaunch
+  $row.app_launched=$true
   $row.uninstall_exit=Run-Msi @('/x',$Msi,$switch) (Join-Path $ReportDirectory ($mode+'-uninstall.log'))
   if($row.uninstall_exit -ne 0 -or (Test-Path -LiteralPath (Join-Path $application 'oku_read.exe')) -or (Test-Path -LiteralPath (Join-Path $assets 'active.txt'))){throw 'Unattended uninstall failed.'}
   foreach($entry in $package.payload){if(Test-Path -LiteralPath (Join-Path $application $entry.path)){throw "Uninstall left a payload file behind: $($entry.path)"}}
@@ -100,5 +155,5 @@ try {
  }
  [pscustomobject]@{event='unattended_installer';passed=$true;mode=$Mode;modes=$modes.Count;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Compress
 } finally {
- [pscustomobject]@{schema=1;arch=$package.arch;mode=$Mode;expected_modes=$modes.Count;rows=$rows;passed=$rows.Count -eq $modes.Count -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=$false;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
+ [pscustomobject]@{schema=1;arch=$package.arch;mode=$Mode;expected_modes=$modes.Count;rows=$rows;passed=$rows.Count -eq $modes.Count -and @($rows | Where-Object { -not $_.passed }).Count -eq 0;app_launched=@($rows | Where-Object app_launched).Count -gt 0;capture_used=$false;gpu_tests_ran=$false} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $ReportDirectory 'result.json') -Encoding UTF8
 }

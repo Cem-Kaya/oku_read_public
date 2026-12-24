@@ -35,6 +35,7 @@ enum class ControlKind : UINT_PTR
     primary_tile,
     toggle_tile,
     icon_button,
+    download,
     compact,
     compact_primary,
     compact_toggle,

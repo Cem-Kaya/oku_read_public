@@ -381,3 +381,11 @@ A live read of OkuFlow `main` also agrees: `scripts/uct/pins.json` blob
 `197d8deebfc7b3e85ccefd96d3ae0e5788f50028`, retained in the same evidence
 directory as `live-upstream-main-pins.json`. All four optional sizes and
 SHA-256 values agree with phase 2 and the installer manifest.
+
+## Windows updates (2026-12-25)
+
+Reviewed OkuFlow main at `b5b944e5cf8cdc46c6247428390a111faea1bccd`,
+`src/app/app_update.cpp` and `src/launcher/update_helper.cpp`, for
+installer detection, WinGet invocation and numeric version comparison.
+OkuRead uses its own native controls and MSI restart path (decision 0032).
+No source was imported.

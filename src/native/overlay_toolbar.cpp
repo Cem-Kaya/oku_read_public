@@ -127,6 +127,12 @@ void Application::shortcut_hints(unsigned available)
         set(item.control, HelpText_Property_GUID, control_help(*item.label, chord, enabled, HelpFor::help_text));
         set(item.control, AcceleratorKey_Property_GUID, enabled ? chord : L"");
     }
+    if (update_button)
+    {
+        const auto help = L"Review the available OkuRead update. WinGet installs it only if you choose Yes.";
+        set(update_button, PROPID_ACC_DESCRIPTION, help);
+        set(update_button, HelpText_Property_GUID, help);
+    }
     // Report an issue has no global shortcut: its help says what it asks first.
     if (report_button)
     {
@@ -154,8 +160,9 @@ void Application::create_hints()
         return;
     }
     const auto tools = keyed_controls(*this);
-    std::array<HWND, std::tuple_size_v<decltype(tools)> + 1> hinted{};
+    std::array<HWND, std::tuple_size_v<decltype(tools)> + 2> hinted{};
     std::transform(tools.begin(), tools.end(), hinted.begin(), [](const KeyedControl &item) { return item.control; });
+    hinted[tools.size()] = update_button;
     hinted.back() = report_button;
     for (const auto control : hinted)
     {
@@ -497,6 +504,8 @@ void Application::place_toolbar_controls()
     place(brand_label, toolbar.brand);
     place(pause_button, toolbar.pause);
     place(minimize_button, toolbar.minimize);
+    if (available_update && (GetWindowLongPtrW(update_button, GWL_STYLE) & WS_VISIBLE))
+        place(update_button, toolbar.update);
     if (report_button)
         place(report_button, toolbar.report);
     if (testing_label && !testing_notice().empty())
@@ -564,6 +573,7 @@ void Application::layout_toolbar()
         in.close_size = std::max(style.scale(28), in.brand_height + style.scale(4));
         in.close_floor = style.scale(28);
         in.report = report_button != nullptr;
+        in.update = available_update.has_value() && (GetWindowLongPtrW(update_button, GWL_STYLE) & WS_VISIBLE);
         const auto status_value = control_text(status);
         const auto longest = L"Ready \u00b7 " + std::to_wstring(snapshot_limits::recognized_words) + L" words";
         const auto base_width = text_extent(dc, longest).cx;
@@ -641,7 +651,7 @@ void Application::rescale_controls(int dpi)
     const auto previous_brand = brand_font;
     if (next_brand)
         brand_font = next_brand;
-    for (const auto child : {status, testing_label, refresh, pause_button, more_button, minimize_button, report_button, close, auto_button, targets, show_button})
+    for (const auto child : {status, testing_label, refresh, pause_button, more_button, minimize_button, update_button, report_button, close, auto_button, targets, show_button})
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), FALSE);
     SendMessageW(brand_label, WM_SETFONT, reinterpret_cast<WPARAM>(brand_font ? brand_font : font), FALSE);
     hint_style();

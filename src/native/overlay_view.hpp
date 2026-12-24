@@ -19,6 +19,7 @@
 #include "settings_flyout.hpp"
 #include "preparation_window.hpp"
 #include "app_icon.hpp"
+#include "update.hpp"
 #include "refresh_stream.hpp"
 #include "refresh_deadline.hpp"
 #include "native_workflow.hpp"
@@ -59,7 +60,7 @@ using native::text_id;
 inline constexpr wchar_t control_class[] = L"OkuReadSourceLinesControl-v1";
 inline constexpr unsigned close_id = 1002, targets_id = 1003, status_id = 1004, refresh_id = 1005;
 inline constexpr unsigned document_id = 1006, more_id = 1007, quit_id = quit_control_id, auto_refresh_id = 1009,
-                          show_text_id = 1010, pause_id = 1013, minimize_id = 1014, report_id = 1015;
+                          show_text_id = 1010, pause_id = 1013, minimize_id = 1014, report_id = 1015, update_id = 1016;
 
 struct CoverageNumbers
 {
@@ -143,6 +144,13 @@ struct Application
     // browser; the private desktop and fixtures never do (decision 0027).
     bool reporting{}, report_allowed{};
     HWND report_dialog{};
+    HWND update_button{};
+    updates::Client updater;
+    std::optional<updates::Version> available_update;
+    bool update_pending{}, updating{}, update_question{};
+    void offer_update(updates::Version version);
+    void ask_update(bool manual = false);
+    void update_finished(bool success);
     std::uint64_t last_read_request{};
     HWND hints{};
     std::wstring hint_text;
@@ -282,7 +290,9 @@ struct Application
     void hide() noexcept;
     bool hide_text() noexcept;
     bool hide_presentation(Presentation &shown) noexcept;
-    bool capture_policy(DWORD policy) noexcept;
+    bool capture_policy(DWORD policy, DWORD *failure = nullptr) noexcept;
+    bool capture_blocked{};
+    bool check_idle_exclusion();
     void show_text();
     void set_show_text(bool enabled);
     void publication_properties();

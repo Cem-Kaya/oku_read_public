@@ -294,7 +294,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.37")
+    p.add_argument("--version", default="0.2.38")
     p.add_argument("--arch", choices=("x64","arm64"), default="x64")
     p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
     p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")
@@ -375,7 +375,7 @@ def main():
     if "license grant" not in vendor.lower() or required_terms not in vendor:
         raise ValueError("TensorRT license article is incomplete.")
     terms = (f"OkuRead setup\n\n{backend}This per-user installer downloads Medium and optional Tiny / Small models when CUDA assets are needed. The first requested read prepares engines offline for this computer's supported NVIDIA GPUs. "
-             "CUDA model downloads require an internet connection during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR.\n\n"
+             "CUDA model downloads require an internet connection during setup. OkuRead does not download models at runtime. Setup does not capture your screen or start OCR. At launch, OkuRead asks WinGet about updates. WinGet may go online and installs only if you choose Yes.\n\n"
              f"{PRODUCT_LINKS}\n"
              "Included NVIDIA components are subject to the following NVIDIA agreement and the CUDA terms installed in licenses. "
              "Other included component notices are installed in licenses.\n\n" + vendor)
@@ -435,7 +435,7 @@ def main():
     with (out / "wix-build.log").open("w", encoding="utf-8") as log:
         completed = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=False)
     t_wix_end = time.perf_counter()
-    manifest = dict(schema=1, arch=a.arch, version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True,
+    manifest = dict(schema=1, arch=a.arch, version=a.version, compression=a.compression, installed_layout=True, runtime_offline=True, update_provider="winget",
                     bundled_model_weights=hybrid, bundled_device_plans=False, payload=identities, imports=audit,
                     custom_actions_sha256=digest(a.build / "oku_read_setup_actions.dll"),
                     wix_exit=completed.returncode, msi_installed=False)

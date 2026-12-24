@@ -176,3 +176,18 @@ it is omitted only during nested old-product removal, whose processes were
 already drained by the new package before InstallFiles. RemoveExistingProducts
 remains after InstallExecute inside rollback coverage. Old packages without a
 close action are covered by the new package's early close.
+
+## WinGet and installed launch
+
+The quiet and skip shards launch the installed reader with no arguments
+after checking that setup left no application running. Both architectures
+must reach ready, stay idle for 11 seconds without starting a read, and
+exit normally on request. Each disposable runner retains startup stderr.
+
+After publication, use the final per-user MSI product codes, architectures
+and SHA-256 values to submit `OkuFlow.OkuRead` to microsoft/winget-pkgs.
+Run `winget validate` on the manifest directory. Check catalog availability
+separately for each architecture with `winget show --exact --id OkuFlow.OkuRead
+--source winget --scope user --architecture x64` or `--architecture arm64`.
+Confirm the installer URL in the output. A successful command can still
+report that there is no applicable installer. See [decision 0032](decisions/0032-winget-updates.md).

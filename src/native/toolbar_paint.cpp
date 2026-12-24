@@ -277,7 +277,7 @@ void paint_face(HWND control, HDC dc, const RECT &area, ControlKind kind, const 
     auto border = p.high_contrast ? p.border : (kind == ControlKind::combo || kind == ControlKind::push || compact ? p.border : p.edge);
     int border_w = line;
     auto text = enabled ? p.control_text : p.disabled;
-    if (tile || kind == ControlKind::icon_button)
+    if (tile || (kind == ControlKind::icon_button || kind == ControlKind::download))
     {
         fill = on ? p.selected : p.window;
         border = p.high_contrast ? p.border : fill;
@@ -327,6 +327,13 @@ void paint_face(HWND control, HDC dc, const RECT &area, ControlKind kind, const 
         fill = p.window;
         border = p.high_contrast ? p.disabled : p.window;
     }
+    if (kind == ControlKind::download && enabled && !p.high_contrast)
+    {
+        // Keep the yellow glyph legible even on a white strip.
+        fill = pressed ? Rgb{0x10, 0x18, 0x22} : hot ? dark_palette.hot : dark_palette.window;
+        border = fill;
+        text = Rgb{0xff, 0xdf, 0x43};
+    }
     if (kind == ControlKind::primary_tile && enabled)
         text = p.high_contrast ? p.control_text : p.accent;
     FillRect(dc, &area, style.window);
@@ -335,13 +342,13 @@ void paint_face(HWND control, HDC dc, const RECT &area, ControlKind kind, const 
     SetTextColor(dc, colorref(text));
     GdiPick picked_font(dc, style.font);
     const UINT prefix = (SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEACCEL) ? DT_HIDEPREFIX : 0;
-    if (tile || kind == ControlKind::icon_button)
+    if (tile || (kind == ControlKind::icon_button || kind == ControlKind::download))
     {
         const auto label = control_text(control);
         const auto glyph = control_icon(control);
         const int icon_size = std::max<int>(style.scale(24), text_extent(dc, L"M").cy * 5 / 4);
         RECT icon{area.left, area.top + style.scale(12), area.right, area.top + style.scale(12) + icon_size};
-        if (kind == ControlKind::icon_button)
+        if ((kind == ControlKind::icon_button || kind == ControlKind::download))
             icon = area;
         {
             GdiPick picked_icon(dc, style.icon);

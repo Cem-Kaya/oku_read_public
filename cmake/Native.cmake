@@ -45,6 +45,7 @@ add_executable(oku_read WIN32
   src/native/overlay_presentation.cpp
   src/native/overlay_toolbar.cpp
   src/native/overlay_report.cpp
+  src/native/update.cpp
   src/native/report_issue.cpp
   src/native/report_capture.cpp
   src/native/settings_flyout.cpp
@@ -52,7 +53,7 @@ add_executable(oku_read WIN32
   tools/prototype/runtime.manifest)
 okuread_app_resources(oku_read)
 target_include_directories(oku_read PRIVATE src/native src/prototype src/reading)
-target_link_libraries(oku_read PRIVATE oku_read_core oku_read_overlay_surface oku_read_ui_paint ole32 oleaut32 oleacc uiautomationcore windowsapp gdi32 comctl32 dwmapi shell32 wtsapi32 advapi32
+target_link_libraries(oku_read PRIVATE oku_read_core oku_read_overlay_surface oku_read_ui_paint ole32 oleaut32 oleacc uiautomationcore windowsapp gdi32 comctl32 dwmapi shell32 wtsapi32 advapi32 msi
   d3d11 dxgi windowscodecs)
 if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
   # native_app_main.cpp defines COM GUIDs via <initguid.h>; keep it outside the PCH.

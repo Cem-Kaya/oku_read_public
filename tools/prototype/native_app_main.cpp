@@ -149,6 +149,10 @@ struct Runtime {
     void new_reader(){const auto next=std::make_shared<Document>(root,config.isolated,document_default_points,module_directory());next->place(document_place);reader.store(next);}
     void ready(HWND window){
         root=window;
+#if defined(OKUREAD_INSTALLED_LAYOUT) && defined(OKUREAD_WIN_GET_UPDATES)
+        if(!config.isolated && config.fixture.empty() && !config.screenshots && !config.diagnostics)
+            app->updater.check(root);
+#endif
         const auto text_scale=static_cast<int>(reinterpret_cast<UINT_PTR>(GetPropW(root,L"OkuReadLines.ControlScalePercent")));
         document_default_points=std::clamp(MulDiv(document_default_size,text_scale,100),document_min_size,document_max_size);
         document_points=document_default_points;
@@ -158,7 +162,7 @@ struct Runtime {
         okuread::reading_fixture::native::menu_exposure_hook.store(+[]() noexcept{capture_exposure().note(CaptureExposure::menu);});
         pacer=std::make_unique<CompositionPacer>([]{return SUCCEEDED(DwmFlush());});
         broker=std::make_unique<Broker>(root,module_directory(),config.fixture,config.budget,std::chrono::milliseconds(config.timeout),
-            [this]{const auto view=reader.load();return view && view->hide_and_wait();},config.keep_models,!config.startup && (config.fixture.empty() || config.preload),
+            [this]{const auto view=reader.load();return view && view->hide_and_wait();},config.keep_models,!app->capture_blocked && !config.startup && (config.fixture.empty() || config.preload),
             [this]{
                 // Private fault injection cannot be enabled on the input
                 // desktop. Product requests always execute the real barrier.
@@ -463,6 +467,24 @@ struct Runtime {
         SetPropW(root,L"OkuRead.Test.HintShown",reinterpret_cast<HANDLE>(1));
     }
     bool message(UINT message,WPARAM wp,LPARAM lp){
+        namespace updates = okuread::native_ui::updates;
+        if(message==updates::ready_message){
+            if(auto version=app->updater.take_offer())app->offer_update(*version);
+            return true;
+        }
+        if(message==updates::finished_message){
+            if(auto result=app->updater.take_result())app->update_finished(*result);
+            return true;
+        }
+        if(message==WM_TIMER && wp==updates::retry_timer){
+            KillTimer(root,updates::retry_timer);
+            if(app->update_pending)app->ask_update();
+            return true;
+        }
+        if(config.isolated && message==WM_APP+203){
+            app->offer_update({1,2,345});
+            return true;
+        }
         if(request_exit && message==request_exit){app->close_overlay(true);return true;}
         if(message==document_exposure_message){capture_exposure().note(CaptureExposure::document_menu);return true;} // Extra flushes only.
         if(!config.isolated && message==okuread::native_ui::desktop_depart_message){
@@ -764,7 +786,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR,int){
         // Only the real runtime may capture, copy or open a browser for a report.
         app.report_allowed=!config.isolated && config.fixture.empty() && !okuread::prototype::on_isolated_test_desktop();
         result=app.run(false);
-    }catch(...){result=2;}
+    }catch(...){
+        okuread::reading_fixture::native::report_failure();
+        result=2;
+    }
     if(result && !config.isolated)MessageBoxW(nullptr,L"OkuRead closed after an interface error. Capture and OCR have stopped. Reopen OkuRead to try again.",L"OkuRead",MB_OK|MB_ICONERROR|MB_TOPMOST);
     OleUninitialize();return result;
 }

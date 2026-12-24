@@ -39,7 +39,7 @@ struct ToolbarLayout
 {
     std::vector<LayoutRect> commands, switches;
     LayoutRect status, models, brand, pause, minimize;
-    LayoutRect report; // Header button left of Minimize; empty when the strip has none.
+    LayoutRect update, report; // Header button left of Minimize; empty when the strip has none.
     int width{}, height{};
     bool brand_alone{}; // The strip is too narrow for the name beside its header buttons.
 };
@@ -142,7 +142,7 @@ struct StripInput
     // buttons give up size down to this before the brand loses a letter.
     int close_floor{};
     // Report an issue (decision 0027) is a third header button, left of Minimize.
-    bool report{};
+    bool report{}, update{};
 };
 // The compact Opus 1 strip: close lives in the draggable header; all six
 // labelled actions share a row when they fit and reflow in reading order.
@@ -150,7 +150,7 @@ struct StripInput
 {
     if (in.tiles.widths.size() != 6 || in.available_width <= 2 * in.padding)
         throw std::runtime_error("Strip has no usable width.");
-    const int buttons = in.report ? 3 : 2;
+    const int buttons = 2 + int(in.report) + int(in.update);
     int natural = 5 * in.gap;
     for (const auto width : in.tiles.widths) natural += width;
     const int content = std::min(std::max(natural, in.brand_width + buttons*in.close_size + buttons*in.gap),
@@ -180,6 +180,8 @@ struct StripInput
     out.minimize = {out.commands[2].x-in.gap-close,button_y,close,close};
     if (in.report)
         out.report = {out.minimize.x-in.gap-close,button_y,close,close};
+    if (in.update)
+        out.update = {(in.report ? out.report.x : out.minimize.x)-in.gap-close,button_y,close,close};
     if (brand_alone)
     {
         y += close + in.gap;

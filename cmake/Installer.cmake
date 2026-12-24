@@ -1,4 +1,5 @@
-# Setup alone downloads pinned assets. The application and worker remain offline.
+# Only MSI builds delegate package lookup and upgrades to Windows Package Manager.
+target_compile_definitions(oku_read PRIVATE OKUREAD_WIN_GET_UPDATES=1)
 add_library(oku_read_setup_actions SHARED installer/custom_actions.cpp)
 target_include_directories(oku_read_setup_actions PRIVATE include src/native)
 target_link_libraries(oku_read_setup_actions PRIVATE oku_read_warnings msi user32 advapi32 shell32 ole32 userenv winhttp bcrypt)

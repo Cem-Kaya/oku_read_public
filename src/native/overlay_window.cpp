@@ -185,7 +185,14 @@ void Application::enter_virtual_desktop()
     desktop_changing = false;
     SetPropW(root, L"OkuRead.App.DesktopChanging", nullptr);
     pause_auto(AutoRefreshPolicy::Pause::desktop, false);
-    demand(capture_policy(screenshots ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE), "Virtual desktop capture policy failed.");
+    if (screenshots)
+        demand(capture_policy(WDA_NONE), "Virtual desktop screenshot policy failed.");
+    else if (!check_idle_exclusion())
+    {
+        desktop_manual_refresh = false;
+        ShowWindow(root, SW_SHOWNOACTIVATE);
+        return;
+    }
     if (desktop_controls_visible)
         ShowWindow(root, SW_SHOWNOACTIVATE);
     const bool requested = desktop_manual_refresh;
@@ -258,7 +265,7 @@ okuread::prototype::AutoHideFacts Application::auto_hide_facts() const
     const auto state = workflow.state();
     facts.settled = snapshot && snapshot->visual_available && !publishing && !clearing_view &&
                     (state == WorkflowState::ready || (state == WorkflowState::busy && busy && auto_request));
-    facts.settings_open = flyout.opened() || reporting; // Report an issue's question counts as a popup.
+    facts.settings_open = flyout.opened() || reporting || update_question; // Report an issue's question counts as a popup.
     facts.setup_open = preparation.opened();
     if (private_desktop)
     {
@@ -337,6 +344,8 @@ void Application::auto_hide_tick()
 // it is visible), and Show controls too when the strip was already visible.
 void Application::strip_shown()
 {
+    if (update_pending)
+        PostMessageW(root, WM_TIMER, updates::retry_timer, 0);
     if (controls_auto_hidden)
     {
         controls_auto_hidden = false;
@@ -387,6 +396,25 @@ bool Application::share_screenshots(bool enabled)
     if (hooks.capture_changed)
         hooks.capture_changed();
     return screenshots == enabled;
+}
+
+// A session without a composited desktop may reject display affinity. It can
+// still host the empty controls, but no read may run until exclusion succeeds.
+bool Application::check_idle_exclusion()
+{
+    DWORD failure{};
+    capture_blocked = !capture_policy(WDA_EXCLUDEFROMCAPTURE, &failure);
+    SetPropW(root, L"OkuRead.App.CaptureBlocked", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(capture_blocked)));
+    SetPropW(root, L"OkuRead.App.ExclusionError", reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(failure)));
+    if (capture_blocked)
+    {
+        if (auto_refresh.enabled())
+            set_auto_refresh(false);
+        if (hooks.automatic_hint_allowed)
+            hooks.automatic_hint_allowed(false);
+        announce(L"Windows cannot exclude OkuRead from capture \u00b7 Reading is off. Refresh to try again.");
+    }
+    return !capture_blocked;
 }
 
 void Application::screenshots_allowed(bool allowed)
@@ -498,6 +526,7 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
             return 0;
         case WM_COMMAND:
             if (LOWORD(wp) == minimize_id) { self->minimize_controls(); return 0; }
+            if (LOWORD(wp) == update_id) { self->ask_update(true); return 0; }
             if (LOWORD(wp) == report_id) { self->report_issue(); return 0; }
             if (LOWORD(wp) == refresh_id) { self->refresh_request(); return 0; }
             if (LOWORD(wp) == pause_id) { self->toggle_pause(); return 0; }
@@ -644,7 +673,8 @@ LRESULT CALLBACK Application::procedure(HWND window, UINT message, WPARAM wp, LP
             self->close_overlay();
             return 0;
         case WM_DESTROY:
-            PostQuitMessage(0);
+            if (!self->closing)
+                PostQuitMessage(0);
             return 0;
         case WM_NCDESTROY:
             self->root = nullptr;
@@ -769,7 +799,7 @@ void Application::dispatch_message(MSG &message)
         return;
     }
     if (message.message == WM_KEYDOWN && message.wParam == VK_RETURN &&
-        (GetFocus() == more_button || GetFocus() == pause_button || GetFocus() == report_button ||
+        (GetFocus() == more_button || GetFocus() == pause_button || GetFocus() == report_button || GetFocus() == update_button ||
          GetFocus() == minimize_button || GetFocus() == close))
     {
         SendMessageW(GetFocus(), BM_CLICK, 0, 0);
@@ -859,6 +889,8 @@ int Application::run(bool reserved)
     more_button = button(labels::settings.text, more_id);
     minimize_button = button(labels::minimize.text, minimize_id);
     report_button = button(labels::report_issue.text, report_id);
+    update_button = button(L"I&nstall update", update_id);
+    ShowWindow(update_button, SW_HIDE);
     pause_button = button(labels::pause.text, pause_id);
     auto_button = button(labels::auto_refresh.text, auto_refresh_id, BS_AUTOCHECKBOX);
     show_button = button(labels::show_text.text, show_text_id, BS_AUTOCHECKBOX);
@@ -866,19 +898,19 @@ int Application::run(bool reserved)
     testing_label = CreateWindowExW(0, L"STATIC", testing_notice().c_str(), WS_CHILD | SS_LEFT | SS_NOPREFIX, 0, 0, 1, 1, root, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(1012)), GetModuleHandleW(nullptr), nullptr);
     ShowWindow(testing_label, testing_notice().empty() ? SW_HIDE : SW_SHOW);
     demand(status && targets && close && (!refreshable || refresh) &&
-               pause_button && more_button && minimize_button && report_button && auto_button && show_button && brand_label && testing_label,
+               pause_button && more_button && minimize_button && update_button && report_button && auto_button && show_button && brand_label && testing_label,
            "Native application controls failed.");
     SendMessageW(targets, BM_SETCHECK, BST_CHECKED, 0);
     SendMessageW(show_button, BM_SETCHECK, BST_CHECKED, 0);
     HWND previous = HWND_TOP;
     // Tab order: the six actions, then the header buttons from left to right.
-    for (const auto child : {brand_label, status, pause_button, refresh, auto_button, targets, show_button, more_button, report_button, minimize_button, close})
+    for (const auto child : {brand_label, status, pause_button, refresh, auto_button, targets, show_button, more_button, update_button, report_button, minimize_button, close})
     {
         SetWindowPos(child, previous, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         previous = child;
     }
     auto_refresh.interval(std::chrono::milliseconds(test_auto_interval_ms ? test_auto_interval_ms : preferences.interval_ms), steady_now());
-    for (const auto child : {status, targets, close, pause_button, more_button, minimize_button, report_button, auto_button, show_button, testing_label})
+    for (const auto child : {status, targets, close, pause_button, more_button, minimize_button, update_button, report_button, auto_button, show_button, testing_label})
         SendMessageW(child, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     if (refresh)
         SendMessageW(refresh, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
@@ -890,6 +922,7 @@ int Application::run(bool reserved)
     set_control_icon(more_button, L'\xE713');
     set_control_icon(close, L'\xE711');
     set_control_icon(minimize_button, L'\xE921');
+    set_control_icon(update_button, L'\xE896'); // Segoe MDL2 Assets "Download".
     set_control_icon(report_button, L'\xEBE8'); // Segoe MDL2 Assets "Bug".
     compact_label(auto_button, L"&Auto");
     compact_label(more_button, L"");
@@ -898,6 +931,7 @@ int Application::run(bool reserved)
         paint_as(child, ControlKind::compact, style);
     paint_as(close, ControlKind::icon_button, style);
     paint_as(minimize_button, ControlKind::icon_button, style);
+    paint_as(update_button, ControlKind::download, style);
     paint_as(report_button, ControlKind::icon_button, style);
     for (const auto child : {auto_button, targets, show_button})
         paint_as(child, ControlKind::compact_toggle, style);
@@ -921,7 +955,9 @@ int Application::run(bool reserved)
     SystemParametersInfoW(SPI_GETKEYBOARDCUES, 0, &cues, 0);
     if (!cues)
         SendMessageW(root, WM_CHANGEUISTATE, MAKEWPARAM(UIS_SET, UISF_HIDEACCEL), 0);
-    demand(SetWindowDisplayAffinity(root, screenshots ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE) != FALSE, "Native batch control screenshot policy failed.");
+    const bool empty_strip = !screenshots && view->source.lines.empty();
+    if (!empty_strip)
+        demand(SetWindowDisplayAffinity(root, screenshots ? WDA_NONE : WDA_EXCLUDEFROMCAPTURE) != FALSE, "Native batch control screenshot policy failed.");
     build_surfaces();
     native::diagnostic_stage(8);
     exclusions();
@@ -943,9 +979,17 @@ int Application::run(bool reserved)
     SetPropW(root, L"OkuReadLines.UncertainWords",
              reinterpret_cast<HANDLE>(static_cast<UINT_PTR>(view->coverage.uncertain)));
     native::diagnostic_stage(9);
-    screenshots_allowed(screenshots);
+    if (empty_strip)
+        check_idle_exclusion();
+    else
+        screenshots_allowed(screenshots);
     if (hooks.ready)
         hooks.ready(root);
+    if (capture_blocked)
+    {
+        start_hidden = false;
+        check_idle_exclusion();
+    }
     if (!start_hidden)
     {
         ShowWindow(root, SW_SHOWNORMAL);

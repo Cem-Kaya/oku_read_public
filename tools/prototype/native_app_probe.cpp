@@ -285,7 +285,12 @@ int wmain(int argc,wchar_t** argv){
         const bool toolbar_scrolls=GetScrollInfo(controls,SB_VERT,&toolbar_scroll) && toolbar_scroll.nMax>0 && static_cast<unsigned>(toolbar_scroll.nMax+1)>toolbar_scroll.nPage;
         const auto reads_before_focus=GetPropW(controls,L"OkuRead.App.ReadStarts");
         require(!GetDlgItem(controls,1006) && !GetDlgItem(controls,1011),"Advanced controls remain on the main strip.");
-        const std::array<std::pair<int,const wchar_t*>,9> labels{{{1013,GetPropW(controls,L"OkuRead.App.Paused")?L"Resume":L"Pause"},{1005,L"Refresh"},{1009,L"Auto refresh"},{1003,L"Click through"},{1010,L"Show text"},{1007,L"Settings"},{1015,L"Report an issue"},{1014,L"Minimize controls"},{1002,L"Close overlay"}}};
+        std::vector<std::pair<int,const wchar_t*>> labels{{1013,GetPropW(controls,L"OkuRead.App.Paused")?L"Resume":L"Pause"},{1005,L"Refresh"},{1009,L"Auto refresh"},{1003,L"Click through"},{1010,L"Show text"},{1007,L"Settings"},{1015,L"Report an issue"},{1014,L"Minimize controls"},{1002,L"Close overlay"}};
+        const bool update_visible=IsWindowVisible(GetDlgItem(controls,1016))!=FALSE;
+        if(update_visible){
+            labels.insert(labels.begin()+6,{1016,L"Install OkuRead update 1.2.345"});
+            require(reinterpret_cast<UINT_PTR>(GetPropW(GetDlgItem(controls,1016),L"OkuRead.Icon"))==0xE896,"Update icon differs.");
+        }
         if(!settings_check && !settings_keys && !settings_option && toggle!=1108 && toggle!=1110 && toggle!=1117 && toggle!=1115 && toggle!=1150 && !GetPropW(controls,L"OkuRead.App.ControlsMinimized")){
         if(!busy){HWND previous{};for(const auto& [id,label]:labels){(void)label;const auto next=GetNextDlgTabItem(controls,previous,FALSE);require(next==GetDlgItem(controls,id),"Keyboard tab order differs from the visual action order.");previous=next;}require(GetNextDlgTabItem(controls,previous,FALSE)==GetDlgItem(controls,1013),"Keyboard tab order does not wrap.");}
         for(const auto& [id,label]:labels){const auto hwnd=GetDlgItem(controls,id);require(hwnd!=nullptr,"Application action missing.");const auto value=element(client.get(),hwnd);require(name(value.get())==label,"Action name differs.");
@@ -330,7 +335,9 @@ int wmain(int argc,wchar_t** argv){
             }
         };
         if(geometry){
-            rects_sound(controls,{1004,1005,1013,1007,1015,1014,1002,1009,1003,1010},true);
+            std::vector<int> ids{1004};
+            for(const auto& action:labels)ids.push_back(action.first);
+            rects_sound(controls,ids,true);
             require(GetPropW(controls,L"OkuRead.App.ToolbarFits")!=nullptr,"Toolbar did not fit its work area.");
             require((GetWindowLongPtrW(controls,GWL_STYLE)&WS_CAPTION)==0,"Selected strip still has a second native title bar.");
             const std::array<std::pair<int,wchar_t>,6> icons{{{1005,L'\xE72C'},{1013,GetPropW(controls,L"OkuRead.App.Paused")?L'\xE768':L'\xE769'},{1007,L'\xE713'},{1015,L'\xEBE8'},{1014,L'\xE921'},{1002,L'\xE711'}}};
