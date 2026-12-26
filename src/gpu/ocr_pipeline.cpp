@@ -5,6 +5,9 @@
 #include "../directml/model_pins.hpp"
 #endif
 #include "candidate_merge.hpp"
+#include "large_type.hpp"
+#include "recognition_schedule.hpp"
+#include "recognition_trials.hpp"
 #include "recognition_words.hpp"
 #include <okuread/display/geometry.hpp>
 #include <okuread/ocr/artifacts.hpp>
@@ -224,12 +227,18 @@ ManifestEntry extract_manifest_entry(const JsonValue::Object& root, std::string_
     return entry;
 }
 
+// An absent optional model needs no pin.
+bool pinned(const NcnnModelFiles& files) noexcept {
+    return files.param.empty() || (is_valid_sha256_hex(files.param_sha256) && is_valid_sha256_hex(files.bin_sha256));
+}
+
 void validate_model_pins(const OcrPipelineConfig& config) {
     if (!config.allow_unpinned_models) {
         if (!is_valid_sha256_hex(config.det_param_sha256) ||
             !is_valid_sha256_hex(config.det_bin_sha256) ||
             !is_valid_sha256_hex(config.rec_param_sha256) ||
             !is_valid_sha256_hex(config.rec_bin_sha256) ||
+            !pinned(config.small_recognizer) || !pinned(config.tiny_detector) ||
             !is_valid_sha256_hex(config.dictionary_sha256)) {
             throw std::invalid_argument(
                 "Model and dictionary SHA-256 digests are required (supply a manifest or explicit digests, "
@@ -352,6 +361,61 @@ std::uint64_t handle_bits(const Buffer& buffer) noexcept {
 }
 
 #endif
+// Input width of a row whose labels end at this column. DirectML compiles a
+// graph for every shape, which costs more than blank columns.
+int row_width([[maybe_unused]] int columns) noexcept {
+#ifdef OKUREAD_USE_DIRECTML
+    return prototype::gpu::pack_width;
+#else
+    return columns <= 256 ? 256 : columns <= 512 ? 512 : prototype::gpu::pack_width;
+#endif
+}
+
+// The tiles of one pass over a page, and the least size of their detector
+// tensors. White fills the rest of a tile.
+struct TileGrid {
+    std::vector<AxisTile> columns, rows;
+    Size tensor;
+};
+
+// Every detector shape on DirectML needs a compiled graph with several hundred
+// MiB. native_tiles may widen a tile by 32 pixels to end it between two labels,
+// or use more and smaller ones, so give them all one size there. A new page
+// then never waits for another graph.
+Size detector_tensor([[maybe_unused]] Size page) {
+#ifdef OKUREAD_USE_DIRECTML
+    const auto side = [](int length) {
+        const auto tiles = tile_axis(length);
+        return tiles.size() < 2 ? tiles.front().padded : std::min(960, tiles.front().padded + 32);
+    };
+    return {side(page.width), side(page.height)};
+#else
+    return {};
+#endif
+}
+
+// Tiles of a page at double scale. A large screen on DirectML reuses the graph
+// for its own scale, with more tiles if they must be smaller.
+TileGrid double_scale(Size page) {
+    const Size enlarged{page.width * 2, page.height * 2};
+#ifdef OKUREAD_USE_DIRECTML
+    if (tile_axis(page.width).size() > 1 && tile_axis(page.height).size() > 1) {
+        const auto tensor = detector_tensor(page);
+        const auto tiles = [](int length, int side) {
+            return tile_axis(length, (length - 48 + side - 49) / (side - 48));
+        };
+        return {tiles(enlarged.width, tensor.width), tiles(enlarged.height, tensor.height), tensor};
+    }
+#endif
+    return {tile_axis(enlarged.width), tile_axis(enlarged.height), {}};
+}
+
+#ifdef OKUREAD_USE_DIRECTML
+// Rows of a recognizer call. Fewer rows run in the graph for four too: blank
+// rows cost less than compiling and keeping another graph.
+constexpr int kRecognizerRows = 4;
+#endif
+
 // Grow-only scratch for one page. Freed with the page, so no pixels or
 // tensors of a finished snapshot stay allocated.
 void ensure(const Context& ctx, Buffer& buffer, std::size_t bytes) {
@@ -397,6 +461,14 @@ std::shared_ptr<NcnnRuntime> create_runtime(const OcrPipelineConfig& config) {
     return runtime;
 }
 
+std::unique_ptr<InferenceEngine> load_extra(const NcnnModelFiles& files, const OcrPipelineConfig& config,
+                                            const std::shared_ptr<NcnnRuntime>& runtime) {
+    if (files.param.empty()) return nullptr;
+    return std::make_unique<InferenceEngine>(files.param, files.bin, vulkan::NcEngineOptions{
+        config.inference_backend, config.fp16, config.cpu_threads, files.param_sha256, files.bin_sha256,
+        files.param_bytes, files.bin_bytes, runtime});
+}
+
 std::uint64_t max_storage_range(const Context& ctx) {
     VkPhysicalDeviceProperties properties{};
     vkGetPhysicalDeviceProperties(ctx.physical_device(), &properties);
@@ -422,20 +494,33 @@ OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
     : max_buffer_range_(1ULL << 30), ctx_(config.threads), kernels_(ctx_),
       detector_(ctx_, config.detector, cpu::kDetectorPin, true),
       recognizer_(ctx_, config.recognizer, cpu::kRecognizerPin, false),
+      small_recognizer_(std::make_unique<Engine>(ctx_, config.small_recognizer, cpu::kSmallRecognizerPin, false)),
+      tiny_detector_(std::make_unique<Engine>(ctx_, config.tiny_detector, cpu::kTinyDetectorPin, true)),
       dictionary_(load_verified_dictionary(config.dictionary)) {}
 #elif defined(OKUREAD_USE_DIRECTML)
 OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
     : budget_mib_(config.budget_mib), max_buffer_range_(1ULL << 30), ctx_(Engine::supports_fp16), kernels_(ctx_),
       detector_(ctx_.device(), ctx_.queue(), config.detector, kDetectorPin, true),
       recognizer_(ctx_.device(), ctx_.queue(), config.recognizer, kRecognizerPin, false),
+      small_recognizer_(std::make_unique<Engine>(ctx_.device(), ctx_.queue(), config.small_recognizer,
+                                                 kSmallRecognizerPin, false)),
+      tiny_detector_(std::make_unique<Engine>(ctx_.device(), ctx_.queue(), config.tiny_detector, kTinyDetectorPin, true)),
       dictionary_(load_verified_dictionary(config.dictionary)) {}
 
 void OcrPipeline::prepare_screen(int width, int height) {
-    // All regular tiles of a screen have the same padded size. Overflow
-    // splits and larger batches are compiled lazily, without preloading pixels.
-    const auto tile = tile_screen({width, height}, 2).front().scaled;
-    detector_.prepare(1, tile.height, tile.width);
-    recognizer_.prepare(1, 48, 256);
+    // Compile what an ordinary page of this screen needs. Other detector
+    // shapes and larger batches wait for a page that asks for them.
+    const auto tiles = tile_screen({width, height}, 2);
+    Size tensor{tiles.front().scaled.width, tiles.front().scaled.height};
+    if (tiles.size() >= 4) {
+        const auto native = tile_screen({width, height}, 1).front().scaled;
+        tiny_detector_->prepare(1, native.height, native.width);
+        tensor = detector_tensor({width, height});
+    }
+    detector_.prepare(1, tensor.height, tensor.width);
+    const int rows = Engine::batch_size(kRecognizerRows, false, budget_mib_);
+    recognizer_.prepare(rows, 48, prototype::gpu::pack_width);
+    small_recognizer_->prepare(rows, 48, prototype::gpu::pack_width);
 }
 
 bool OcrPipeline::trim_to_budget() noexcept {
@@ -443,7 +528,7 @@ bool OcrPipeline::trim_to_budget() noexcept {
     do {
         const auto used = ctx_.resident_bytes();
         if (used && used <= limit) return true;
-    } while (Engine::evict_oldest(detector_, recognizer_));
+    } while (Engine::evict_oldest(std::array{&detector_, &recognizer_, small_recognizer_.get(), tiny_detector_.get()}));
     return false;
 }
 
@@ -452,7 +537,9 @@ void load_ncnn_manifest(const std::filesystem::path& manifest_path,
                         std::string_view det_key,
                         std::string_view rec_key,
                         OcrPipelineConfig& config,
-                        std::string_view expected_manifest_sha256) {
+                        std::string_view expected_manifest_sha256,
+                        std::string_view small_rec_key,
+                        std::string_view tiny_det_key) {
     constexpr std::uint64_t kMaxManifestBytes = 1024ULL * 1024ULL;
     const auto file = read_verified(manifest_path, kMaxManifestBytes);
     if (!expected_manifest_sha256.empty()) {
@@ -483,6 +570,14 @@ void load_ncnn_manifest(const std::filesystem::path& manifest_path,
     config.rec_bin_sha256 = rec.bin_sha256;
     config.rec_param_bytes = rec.param_bytes;
     config.rec_bin_bytes = rec.bin_bytes;
+    const auto extra = [&](std::string_view key, NcnnModelFiles& files) {
+        if (key.empty()) return;
+        const auto entry = extract_manifest_entry(root, key);
+        files = {base / key / "model.ncnn.param", base / key / "model.ncnn.bin",
+                 entry.param_sha256, entry.bin_sha256, entry.param_bytes, entry.bin_bytes};
+    };
+    extra(small_rec_key, config.small_recognizer);
+    extra(tiny_det_key, config.tiny_detector);
 }
 
 OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
@@ -497,6 +592,8 @@ OcrPipeline::OcrPipeline(const OcrPipelineConfig& config)
                   {config.inference_backend, config.fp16, config.cpu_threads,
                    config.rec_param_sha256, config.rec_bin_sha256,
                    config.rec_param_bytes, config.rec_bin_bytes, runtime_}),
+      small_recognizer_(load_extra(config.small_recognizer, config, runtime_)),
+      tiny_detector_(load_extra(config.tiny_detector, config, runtime_)),
       dictionary_(load_verified_dictionary(config.dictionary, config.dictionary_sha256)) {
     max_buffer_range_ = max_storage_range(ctx_);
 }
@@ -585,8 +682,15 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
     struct ReleaseScratch {
         InferenceEngine& detector;
         InferenceEngine& recognizer;
-        ~ReleaseScratch() { detector.release_scratch(); recognizer.release_scratch(); }
-    } release{detector_, recognizer_};
+        const std::unique_ptr<InferenceEngine>& small;
+        const std::unique_ptr<InferenceEngine>& tiny;
+        ~ReleaseScratch() {
+            detector.release_scratch();
+            recognizer.release_scratch();
+            if (small) small->release_scratch();
+            if (tiny) tiny->release_scratch();
+        }
+    } release{detector_, recognizer_, small_recognizer_, tiny_detector_};
 #endif
     Page page{pixels, width, height, scale, normalize_labels, cancelled,
               kernels_.upload_privacy(privacy), {}, {}, {}};
@@ -597,153 +701,222 @@ OcrPageResult OcrPipeline::analyze_locked(const Buffer& pixels, int width, int h
     detect(page);
     recognize(page);
     throw_if_cancelled(cancelled);
-    // Color is advisory. Never confer replacement or flat-paper authority.
-    // For a masked page skip the pass entirely so rounding a tilted box cannot
-    // accidentally sample a protected pixel.
-    if (privacy.empty()) {
-        std::vector<Rect> boxes;
-        std::vector<prototype::Word*> selected;
-        for (auto& word : page.result.words) {
-            if (word.needs_verification || word.from_curve ||
-                std::abs(word.quad[3] - word.quad[1]) > 2 || boxes.size() == 65535) continue;
-            const auto b = prototype::bounds(word.quad.data());
-            if (!(b.left >= 0 && b.top >= 0 && b.right <= width && b.bottom <= height)) continue;
-            const int x = static_cast<int>(std::ceil(b.left)), y = static_cast<int>(std::ceil(b.top));
-            const int w = static_cast<int>(b.right) - x, h = static_cast<int>(b.bottom) - y;
-            if (w < 4 || h < 4) continue;
-            boxes.push_back({x, y, w, h});
-            selected.push_back(&word);
+    // Color and ink height are advisory. Never confer replacement or
+    // flat-paper authority. No sample may come from a protected pixel, so
+    // skip a word within a pixel of a mask.
+    std::vector<WordFrame> frames;
+    std::vector<prototype::Word*> selected;
+    for (auto& word : page.result.words) {
+        if (word.needs_verification || word.from_curve || frames.size() == 65535) continue;
+        const auto b = prototype::bounds(word.quad.data());
+        if (std::ranges::any_of(page.masks, [&](const auto& mask) {
+                return b.right + 1 > static_cast<float>(mask.x) && b.bottom + 1 > static_cast<float>(mask.y) &&
+                       b.left - 1 < static_cast<float>(mask.x + mask.width) && b.top - 1 < static_cast<float>(mask.y + mask.height);
+            })) continue;
+        const auto frame = word_frame(word.quad);
+        if (!frame.valid()) continue;
+        frames.push_back(frame);
+        selected.push_back(&word);
+    }
+    const auto inks = kernels_.measure_words(pixels, width, height, frames);
+    for (std::size_t i = 0; i < inks.size(); ++i) {
+        if (!inks[i].valid()) continue;
+        auto& dst = selected[i]->colors;
+        for (int c = 0; c < 3; ++c) {
+            dst.foreground[c] = (inks[i].ink >> (16 - c * 8)) & 255u;
+            dst.background[c] = (inks[i].paper >> (16 - c * 8)) & 255u;
         }
-        const auto colors = kernels_.palettes(pixels, width, height, boxes);
-        for (std::size_t i = 0; i < colors.size(); ++i) {
-            if (!colors[i].valid()) continue;
-            auto& dst = selected[i]->colors;
-            for (int c = 0; c < 3; ++c) {
-                dst.foreground[c] = (colors[i].ink >> (16 - c * 8)) & 255u;
-                dst.background[c] = (colors[i].paper >> (16 - c * 8)) & 255u;
-            }
-            dst.valid = 1;
-        }
+        dst.valid = 1;
+        fit_height(selected[i]->quad, ink_rows(inks[i], frames[i].rows), frames[i].rows);
     }
     return std::move(page.result);
 }
 
-void OcrPipeline::detect(Page& page) const {
-    // Use the shared tile_screen layout (src/display/geometry.cpp), passing
-    // tile.valid as the sampling ROI and tile.scaled as the padded tensor size.
-    struct Tile {
-        prototype::gpu::Region roi;
-        int out_w{};
-        int out_h{};
-        int depth{};
-        std::vector<DetectQuad> quads;
-        std::optional<std::array<std::size_t, 2>> split; // overflow: read these instead, in order
-    };
+// One detector input: a tile of the page at scale / divisor, or a sheet with
+// close-up patches of single labels.
+struct OcrPipeline::Tile {
+    prototype::gpu::Region roi;
+    int scale{1}, divisor{1};
+    int out_w{}, out_h{};
+    int depth{};
+    std::vector<prototype::large_type::Recheck> patches;
+    // Results, in pixels of the tile.
+    std::vector<DetectQuad> quads;
+    std::vector<Rect> regions;
+    std::optional<std::array<std::size_t, 2>> split; // overflow: read these instead, in order
+};
+
+// Runs count tiles of one batch, then hands their maps to post while the
+// shared buffers still hold them. Returns how many tiles it read: tiles of one
+// shape only on some backends, and never more than the pace of this GPU allows.
+std::size_t OcrPipeline::read_tiles(Page& page, InferenceEngine& model, Pacer& pace, DetectorBuffers& buffers,
+                                    std::span<Tile> tiles,
+                                    const std::function<void(std::span<const DetectPostJob>)>& post) const {
     auto& timing = page.result.timing;
-    std::deque<Tile> tiles; // stable references while splits are appended
-    for (const auto& tile : tile_screen({page.width, page.height}, static_cast<unsigned>(page.scale))) {
-        tiles.push_back({{tile.valid.x, tile.valid.y, tile.valid.width, tile.valid.height},
-                         tile.scaled.width, tile.scaled.height, 0, {}, {}});
+    std::size_t count = 0;
+    double units = 0.0;
+    while (count < tiles.size() && count < kMaxDetectorBatch) {
+        const auto& tile = tiles[count];
+#ifdef OKUREAD_USE_ORT
+        if (tile.out_h != tiles[0].out_h || tile.out_w != tiles[0].out_w) break;
+#endif
+        const double next = units + static_cast<double>(tile.out_w) * tile.out_h;
+        if (count > 0 && !pace.allows(next)) break;
+        units = next;
+        ++count;
     }
-    const std::size_t roots = tiles.size();
-    page.result.detector_tiles = static_cast<int>(roots);
 
-    DetectScratch scratch;
+    throw_if_cancelled(page.cancelled);
+    const auto t_pre = std::chrono::steady_clock::now();
 #ifdef OKUREAD_USE_ORT
-    Buffer input_batch, map_batch;
-    const auto budget = ctx_.batch_budget(budget_mib_);
+    count = InferenceEngine::batch_size(static_cast<int>(count), true, ctx_.batch_budget(budget_mib_));
+    const int w = tiles[0].out_w, h = tiles[0].out_h;
+    const std::size_t map_bytes = sizeof(float) * static_cast<std::size_t>(w) * h;
+    units = static_cast<double>(count) * w * h;
+    // Compile outside the pacing sample. The page timer still includes
+    // cold compilation, but it must not throttle later GPU submissions.
+    model.prepare(static_cast<int>(count), h, w);
+    throw_if_cancelled(page.cancelled);
+    ensure(ctx_, buffers.inputs[0], count * 3 * map_bytes);
+    ensure(ctx_, buffers.maps[0], count * map_bytes);
+#endif
+    std::vector<DetectInput> dispatches, inputs;
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& tile = tiles[i];
+        DetectInput whole{{tile.roi.x, tile.roi.y, tile.roi.width, tile.roi.height},
+                          tile.scale, tile.divisor, tile.out_w, tile.out_h};
+#ifdef OKUREAD_USE_ORT
+        whole.out_tensor = &buffers.inputs[0];
+        whole.tensor_offset = i * 3 * map_bytes;
 #else
-    std::array<Buffer, kMaxDetectorBatch> inputs, maps;
+        ensure(ctx_, buffers.inputs[i], static_cast<std::size_t>(3) * tile.out_w * tile.out_h * sizeof(float));
+        whole.out_tensor = &buffers.inputs[i];
 #endif
-    // Splits are appended while this runs, so they form later batches.
-    for (std::size_t first = 0; first < tiles.size();) {
-        std::size_t count = 0;
-        double units = 0.0;
-        while (first + count < tiles.size() && count < kMaxDetectorBatch) {
-            const auto& tile = tiles[first + count];
-#ifdef OKUREAD_USE_ORT
-            if (tile.out_h != tiles[first].out_h || tile.out_w != tiles[first].out_w) break;
-#endif
-            const double next = units + static_cast<double>(tile.out_w) * tile.out_h;
-            if (count > 0 && !detector_pace_.allows(next)) break;
-            units = next;
-            ++count;
+        inputs.push_back(whole);
+        if (tile.patches.empty()) {
+            dispatches.push_back(whole);
+            continue;
         }
+        whole.outside = DetectInput::Outside::clear;
+        dispatches.push_back(whole);
+        for (const auto& patch : tile.patches) {
+            const auto& from = patch.source;
+            auto part = whole;
+            part.roi = {from.x * tile.scale, from.y * tile.scale, from.width * tile.scale, from.height * tile.scale};
+            part.out_w = patch.sheet.width;
+            part.out_h = patch.sheet.height;
+            part.tensor_w = tile.out_w;
+            part.tensor_h = tile.out_h;
+            part.x = patch.sheet.x;
+            part.y = patch.sheet.y;
+            part.outside = DetectInput::Outside::edge;
+            dispatches.push_back(part);
+        }
+    }
+    InferenceBatch batch;
+    kernels_.normalize_detect_batch(page.pixels, page.width, page.height, page.privacy, dispatches, &batch);
+    timing.det_pre_ms += elapsed_ms(t_pre);
 
-        throw_if_cancelled(page.cancelled);
-        const auto t_pre = std::chrono::steady_clock::now();
+    throw_if_cancelled(page.cancelled);
+    const auto t_inf = std::chrono::steady_clock::now();
+    std::vector<DetectPostJob> jobs(count);
 #ifdef OKUREAD_USE_ORT
-        count = Engine::batch_size(static_cast<int>(count), true, budget);
-        const int w = tiles[first].out_w, h = tiles[first].out_h;
-        const std::size_t map_bytes = sizeof(float) * static_cast<std::size_t>(w) * h;
-        units = static_cast<double>(count) * w * h;
-        // Compile outside the pacing sample. The page timer still includes
-        // cold compilation, but it must not throttle later GPU submissions.
-        detector_.prepare(static_cast<int>(count), h, w);
-        throw_if_cancelled(page.cancelled);
-        ensure(ctx_, input_batch, count * 3 * map_bytes);
-        ensure(ctx_, map_batch, count * map_bytes);
-#endif
-        std::vector<DetectInput> dispatches;
+    model.run(buffers.inputs[0].handle(), buffers.maps[0].handle(), static_cast<int>(count), h, w);
+    for (std::size_t i = 0; i < count; ++i)
+        jobs[i] = {&buffers.maps[0], w, h, w, h, i * map_bytes};
+#else
+    const GpuOutputSink sink = [&](std::size_t i, int h, int w) -> GpuTensor {
+        const std::size_t bytes = align_slot(static_cast<std::size_t>(h) * static_cast<std::size_t>(w) * sizeof(float));
+        ensure(ctx_, buffers.maps[i], bytes);
+        jobs[i] = {&buffers.maps[i], w, h, tiles[i].out_w, tiles[i].out_h};
+        return {handle_bits(buffers.maps[i]), 0, bytes};
+    };
+    if (runtime_) {
+        std::vector<GpuInput> graphs;
+        for (const auto& d : inputs) {
+            graphs.push_back({{handle_bits(*d.out_tensor), 0, static_cast<std::size_t>(d.out_tensor->size())}, d.out_h, d.out_w});
+        }
+        model.run_detector_gpu(graphs, sink);
+    } else {
         for (std::size_t i = 0; i < count; ++i) {
-            const auto& tile = tiles[first + i];
-#ifdef OKUREAD_USE_ORT
-            dispatches.push_back({{tile.roi.x, tile.roi.y, tile.roi.width, tile.roi.height},
-                                  page.scale, 1, w, h, &input_batch, i * 3 * map_bytes});
-#else
-            ensure(ctx_, inputs[i], static_cast<std::size_t>(3) * tile.out_w * tile.out_h * sizeof(float));
-            dispatches.push_back({{tile.roi.x, tile.roi.y, tile.roi.width, tile.roi.height},
-                                  page.scale, 1, tile.out_w, tile.out_h, &inputs[i]});
-#endif
+            const auto& d = inputs[i];
+            std::vector<float> host(static_cast<std::size_t>(3) * d.out_w * d.out_h);
+            d.out_tensor->download(host.data(), host.size() * sizeof(float));
+            const DetectorOutput out = model.run_detector(host, d.out_h, d.out_w);
+            (void)sink(i, out.height, out.width);
+            buffers.maps[i].upload(out.map.data(), out.map.size() * sizeof(float));
         }
-        InferenceBatch batch;
-        kernels_.normalize_detect_batch(page.pixels, page.width, page.height, page.privacy, dispatches, &batch);
-        timing.det_pre_ms += elapsed_ms(t_pre);
+    }
+#endif
+    timing.det_infer_ms += elapsed_ms(t_inf);
+    ++page.result.detector_batches;
 
-        throw_if_cancelled(page.cancelled);
-        const auto t_inf = std::chrono::steady_clock::now();
-        std::vector<DetectPostJob> jobs(count);
-#ifdef OKUREAD_USE_ORT
-        detector_.run(input_batch.handle(), map_batch.handle(), static_cast<int>(count), h, w);
-        for (std::size_t i = 0; i < count; ++i)
-            jobs[i] = {&map_batch, w, h, w, h, i * map_bytes};
-#else
-        const GpuOutputSink sink = [&](std::size_t i, int h, int w) -> GpuTensor {
-            const std::size_t bytes = align_slot(static_cast<std::size_t>(h) * static_cast<std::size_t>(w) * sizeof(float));
-            ensure(ctx_, maps[i], bytes);
-            jobs[i] = {&maps[i], w, h, tiles[first + i].out_w, tiles[first + i].out_h};
-            return {handle_bits(maps[i]), 0, bytes};
-        };
-        if (runtime_) {
-            std::vector<GpuInput> graphs;
-            for (const auto& d : dispatches) {
-                graphs.push_back({{handle_bits(*d.out_tensor), 0, static_cast<std::size_t>(d.out_tensor->size())}, d.out_h, d.out_w});
-            }
-            detector_.run_detector_gpu(graphs, sink);
-        } else {
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto& d = dispatches[i];
-                std::vector<float> host(static_cast<std::size_t>(3) * d.out_w * d.out_h);
-                inputs[i].download(host.data(), host.size() * sizeof(float));
-                const DetectorOutput out = detector_.run_detector(host, d.out_h, d.out_w);
-                (void)sink(i, out.height, out.width);
-                maps[i].upload(out.map.data(), out.map.size() * sizeof(float));
-            }
-        }
-#endif
-        const double inference_ms = elapsed_ms(t_inf);
-        timing.det_infer_ms += inference_ms;
+    throw_if_cancelled(page.cancelled);
+    const auto t_post = std::chrono::steady_clock::now();
+    post(jobs);
+    batch.readback_complete();
+    // Pace from submission through the actual readback fence, excluding
+    // graph compilation. Individual stage timings are CPU intervals.
+    pace.observe(units, elapsed_ms(t_inf));
+    timing.det_post_ms += elapsed_ms(t_post);
+    return count;
+}
+
+// Where the Tiny detector sees text, in source pixels. Empty when it cannot
+// tell: the caller then reads the page at double scale.
+std::vector<prototype::gpu::Region> OcrPipeline::propose(Page& page, DetectorBuffers& buffers) const {
+    constexpr float threshold = 0.1f;
+    constexpr int capacity = 8192;
+    std::vector<Tile> tiles;
+    for (const auto& tile : tile_screen({page.width, page.height}, 1)) {
+        tiles.push_back({{tile.valid.x, tile.valid.y, tile.valid.width, tile.valid.height},
+                         1, 1, tile.scaled.width, tile.scaled.height});
+    }
+    std::vector<prototype::gpu::Region> found;
+    for (std::size_t first = 0; first < tiles.size();) {
+        bool usable = true;
+        first += read_tiles(page, *tiny_detector_, tiny_pace_, buffers, std::span(tiles).subspan(first),
+            [&](std::span<const DetectPostJob> maps) {
+                std::vector<DetectPostJob> jobs(maps.begin(), maps.end());
+                for (std::size_t i = 0; i < jobs.size(); ++i) {
+                    const auto& tile = tiles[first + i];
+                    usable = usable && jobs[i].map_w == tile.out_w && jobs[i].map_h == tile.out_h;
+                    jobs[i].source_w = tile.roi.width;
+                    jobs[i].source_h = tile.roi.height;
+                }
+                if (!usable) return;
+                const auto parts = kernels_.propose_batch(jobs, threshold, capacity, &buffers.scratch);
+                for (std::size_t i = 0; i < parts.size(); ++i) {
+                    usable = usable && !parts[i].overflow && !parts[i].invalid_probability;
+                    const auto& roi = tiles[first + i].roi;
+                    for (const auto& r : parts[i].boxes) found.push_back({roi.x + r.x, roi.y + r.y, r.width, r.height});
+                }
+            });
+        if (!usable || found.size() > capacity) return {};
+    }
+    // The GPU emits regions in no fixed order.
+    std::ranges::sort(found, {}, [](const auto& r) { return std::array{r.y, r.x, r.height, r.width}; });
+    return found;
+}
+
+// Detects all tiles, reading a tile with too many lines in two halves. New
+// tiles are appended. False: labels that Tiny found are missing at this scale,
+// so the page needs a larger one.
+bool OcrPipeline::read_layout(Page& page, DetectorBuffers& buffers, std::deque<Tile>& tiles,
+                              prototype::large_type::NativeTrial* trial) const {
+    const Size size{page.width, page.height};
+    for (std::size_t first = 0; first < tiles.size();) {
+        // Pages that fail the trial nearly always show it in their first tile.
+        const std::size_t limit = trial && first == 0 ? 1 : kMaxDetectorBatch;
+        std::vector<Tile> batch;
+        for (std::size_t i = first; i < tiles.size() && batch.size() < limit; ++i) batch.push_back(std::move(tiles[i]));
+        std::vector<DetectPostResult> found;
+        const auto count = read_tiles(page, detector_, detector_pace_, buffers, batch,
+            [&](std::span<const DetectPostJob> maps) {
+                found = kernels_.detect_post_batch(maps, prototype::gpu::detection_capacity, &buffers.scratch);
+            });
+        for (std::size_t i = 0; i < batch.size(); ++i) tiles[first + i] = std::move(batch[i]);
         page.result.detector_calls += static_cast<int>(count);
-        ++page.result.detector_batches;
-
-        throw_if_cancelled(page.cancelled);
-        const auto t_post = std::chrono::steady_clock::now();
-        auto found = kernels_.detect_post_batch(jobs, prototype::gpu::detection_capacity, &scratch);
-        batch.readback_complete();
-        // Pace from submission through the actual readback fence, excluding
-        // graph compilation. Individual stage timings are CPU intervals.
-        detector_pace_.observe(units, elapsed_ms(t_inf));
-        timing.det_post_ms += elapsed_ms(t_post);
 
         for (std::size_t i = 0; i < count; ++i) {
             auto& tile = tiles[first + i];
@@ -752,6 +925,28 @@ void OcrPipeline::detect(Page& page) const {
             }
             if (found[i].status.eligible <= prototype::gpu::detection_capacity) {
                 tile.quads = std::move(found[i].quads);
+                if (!trial || !tile.patches.empty()) continue;
+                const float shrink = static_cast<float>(tile.divisor) / static_cast<float>(tile.scale);
+                for (const auto& q : tile.quads) {
+                    const auto box = prototype::bounds(q.xy.data());
+                    const auto x = static_cast<float>(tile.roi.x), y = static_cast<float>(tile.roi.y);
+                    trial->detected((box.left + x) * shrink, (box.top + y) * shrink,
+                                    (box.right + x) * shrink, (box.bottom + y) * shrink);
+                }
+                if (!trial->holds_after(prototype::large_type::source_box({tile.roi, tile.scale, tile.divisor}), size)) return false;
+                continue;
+            }
+            tile.split = std::array<std::size_t, 2>{tiles.size(), tiles.size() + 1};
+            if (!tile.patches.empty()) {
+                // Optional patches: read them in two halves, or keep what the page had.
+                if (tile.patches.size() < 2) { tile.split.reset(); continue; }
+                const auto middle = tile.patches.begin() + static_cast<std::ptrdiff_t>(tile.patches.size() / 2);
+                Tile left = tile, right = tile;
+                left.split.reset(); right.split.reset();
+                left.patches.assign(tile.patches.begin(), middle);
+                right.patches.assign(middle, tile.patches.end());
+                tiles.push_back(std::move(left));
+                tiles.push_back(std::move(right));
                 continue;
             }
             // Capacity overflow recovery matching Windows pipeline_detect.cpp.
@@ -770,22 +965,85 @@ void OcrPipeline::detect(Page& page) const {
                 left.height = right.height = half;
                 right.y += extent - half;
             }
-            tile.split = std::array<std::size_t, 2>{tiles.size(), tiles.size() + 1};
             for (const auto& part : {left, right}) {
+#ifdef OKUREAD_USE_DIRECTML
+                const int pw = tile.out_w, ph = tile.out_h; // the graph is ready
+#else
                 const int pw = std::max(32, ((part.width + 31) / 32) * 32);
                 const int ph = std::max(32, ((part.height + 31) / 32) * 32);
-                tiles.push_back({part, pw, ph, tile.depth + 1, {}, {}});
+#endif
+                tiles.push_back({part, tile.scale, tile.divisor, pw, ph, tile.depth + 1});
             }
         }
         first += count;
+    }
+    return !trial || trial->holds();
+}
+
+void OcrPipeline::detect(Page& page) const {
+    namespace large_type = prototype::large_type;
+    const Size size{page.width, page.height};
+    DetectorBuffers buffers;
+    TileGrid regular{tile_axis(size.width * page.scale), tile_axis(size.height * page.scale), {}};
+    // Most pages read as well at their own scale, with a quarter of the
+    // pixels. Tiny shows where to expect text, so a page where that does not
+    // hold is noticed and read at double scale instead. Same policy as with
+    // TensorRT (pipeline_detect.cpp).
+    std::vector<prototype::gpu::Region> components;
+    std::optional<large_type::NativeGrid> native;
+    if (tiny_detector_ && page.scale == 2 && regular.columns.size() * regular.rows.size() >= 4) {
+        regular = double_scale(size);
+        components = propose(page, buffers);
+        native = large_type::trial_grid(components, size);
+    }
+
+    std::deque<Tile> tiles; // stable references while splits are appended
+    std::size_t roots = 0;
+    for (;;) {
+        tiles.clear();
+        std::optional<large_type::NativeTrial> trial;
+        auto layout = regular;
+        prototype::gpu::DetectorRegion grid{{}, page.scale, 1};
+        if (native) {
+            grid = {{}, native->scale(), native->divisor()};
+            const Size scaled{grid.extent(size.width), grid.extent(size.height)};
+            auto [columns, rows] = large_type::native_tiles(large_type::detector_boxes(components, grid), scaled);
+            layout = {std::move(columns), std::move(rows), detector_tensor(scaled)};
+            trial.emplace(components);
+        }
+        for (const auto& y : layout.rows)
+            for (const auto& x : layout.columns)
+                tiles.push_back({{x.origin, y.origin, x.valid, y.valid}, grid.scale, grid.divisor,
+                                 std::max(layout.tensor.width, x.padded),
+                                 std::max(layout.tensor.height, y.padded)});
+        roots = tiles.size();
+        page.result.detector_tiles = static_cast<int>(roots);
+        if (read_layout(page, buffers, tiles, trial ? &*trial : nullptr)) {
+            if (!trial) break;
+            // Read the few labels without a detection once more, close up.
+            const int w = tiles.front().out_w, h = tiles.front().out_h;
+            std::deque<Tile> sheets;
+            for (auto& patches : large_type::recheck_sheets(trial->missing(), size, w, h))
+                sheets.push_back({{0, 0, w, h}, 2, 1, w, h, 0, std::move(patches)});
+            if (sheets.empty()) break;
+            (void)read_layout(page, buffers, sheets, nullptr);
+            for (auto& sheet : sheets) {
+                sheet.split.reset(); // the halves follow in this list
+                tiles.push_back(std::move(sheet));
+            }
+            break;
+        }
+        // Large type can still hold at the page's own scale.
+        native = native->shrunk ? large_type::trial_grid(components, size, false) : std::nullopt;
     }
 
     // Merging depends on order: visit tiles in layout order with each split
     // tile replaced by its parts, exactly as one-at-a-time detection would.
     prototype::Index merge_index;
-    const float qs = static_cast<float>(page.scale);
     std::deque<std::size_t> pending(roots);
     std::iota(pending.begin(), pending.end(), std::size_t{0});
+    for (std::size_t i = roots; i < tiles.size(); ++i)
+        if (!tiles[i].patches.empty()) pending.push_back(i);
     while (!pending.empty()) {
         const auto& tile = tiles[pending.front()];
         pending.pop_front();
@@ -793,16 +1051,34 @@ void OcrPipeline::detect(Page& page) const {
             pending.insert(pending.begin(), tile.split->begin(), tile.split->end());
             continue;
         }
+        const float qs = static_cast<float>(tile.scale) / static_cast<float>(tile.divisor);
         for (const auto& device_quad : tile.quads) {
             prototype::gpu::Quad q = to_shared_quad(device_quad);
-            const auto prov = prototype::tile_edge_provenance(q, tile.roi, page.width, page.height, page.scale);
-            if (!prov.in_valid_roi) continue;
-
+            prototype::TileObservationProvenance prov;
+            float dx = static_cast<float>(tile.roi.x), dy = static_cast<float>(tile.roi.y);
+            if (tile.patches.empty()) {
+                prov = prototype::tile_edge_provenance(q, tile.roi, page.width, page.height, tile.scale, tile.divisor);
+                if (!prov.in_valid_roi) continue;
+            } else {
+                // A patch owns only what is centred on its own label.
+                const auto box = prototype::bounds(q.xy);
+                const float cx = (box.left + box.right) / 2, cy = (box.top + box.bottom) / 2;
+                const auto within = [](const prototype::gpu::Region& r, float x, float y) {
+                    return x >= static_cast<float>(r.x) && y >= static_cast<float>(r.y) &&
+                           x < static_cast<float>(r.x + r.width) && y < static_cast<float>(r.y + r.height);
+                };
+                const auto patch = std::ranges::find_if(tile.patches, [&](const auto& p) {
+                    return within(p.sheet, cx, cy) &&
+                           within(p.core, (cx - static_cast<float>(p.sheet.x)) / qs + static_cast<float>(p.source.x),
+                                  (cy - static_cast<float>(p.sheet.y)) / qs + static_cast<float>(p.source.y));
+                });
+                if (patch == tile.patches.end()) continue;
+                dx = qs * static_cast<float>(patch->source.x) - static_cast<float>(patch->sheet.x);
+                dy = qs * static_cast<float>(patch->source.y) - static_cast<float>(patch->sheet.y);
+            }
             for (int k = 0; k < 4; ++k) {
-                q.xy[2 * k]     = std::clamp((q.xy[2 * k] + static_cast<float>(tile.roi.x)) / qs,
-                                             0.0f, static_cast<float>(page.width));
-                q.xy[2 * k + 1] = std::clamp((q.xy[2 * k + 1] + static_cast<float>(tile.roi.y)) / qs,
-                                             0.0f, static_cast<float>(page.height));
+                q.xy[2 * k]     = std::clamp((q.xy[2 * k] + dx) / qs, 0.0f, static_cast<float>(page.width));
+                q.xy[2 * k + 1] = std::clamp((q.xy[2 * k + 1] + dy) / qs, 0.0f, static_cast<float>(page.height));
             }
             const float qw = prototype::width(q);
             const float qh = prototype::height(q);
@@ -830,79 +1106,112 @@ void OcrPipeline::recognize(Page& page) const {
     std::vector<prototype::Word> raw_words;
     prototype::Index word_index;
 
-    // One recognizer input and, after read_crops, its decoded tokens.
+    // One label and, after read_crops, its decoded tokens.
     struct Crop {
-        prototype::gpu::Quad quad;
-        int width{};
-        int steps{};
+        prototype::gpu::Quad quad; // gives every word its place on screen
+        prototype::gpu::Quad view; // what the recognizer sees, often a little tighter
+        bool repeat{};             // an earlier crop, read in another direction
+        int steps{};               // recognizer steps that belong to this label
+        float weakest_blank{1.0f};
         std::vector<prototype::gpu::Token> tokens;
     };
     std::vector<Crop> crops;
-    const auto add_crop = [&](const prototype::gpu::Quad& quad) {
-        // Keep enough same-width work together to amortize graph submission.
-        const int width = quad.validWidth <= 256 ? 256 : (quad.validWidth <= 512 ? 512 : 1024);
-        crops.push_back({quad, width, 0, {}});
+    const auto add_crop = [&](const prototype::gpu::Quad& quad, bool repeat = false) {
+        crops.push_back({quad, quad, repeat, 0, 1.0f, {}});
         return crops.size() - 1;
     };
 
     Buffer input_buf, probs_buf;
     ArgmaxScratch argmax_scratch;
-#ifdef OKUREAD_USE_ORT
-    const auto budget = ctx_.batch_budget(budget_mib_);
-#endif
-    // Reads crops[first..], grouped by input width.
-    const auto read_crops = [&](std::size_t first) {
-        std::vector<std::size_t> order(crops.size() - first);
-        if (order.empty()) return;
-        std::iota(order.begin(), order.end(), first);
-        std::stable_sort(order.begin(), order.end(),
-                         [&](std::size_t a, std::size_t b) { return crops[a].width < crops[b].width; });
+    // One input row: a single label or several with gaps between them.
+    struct Row {
+        std::size_t first{}, count{}; // records of its labels
+        int width{};
+    };
+    // Reads the planned rows and stores the tokens of every label in them.
+    // Call slots index into order, and order into crops.
+    const auto read_rows = [&](InferenceEngine& model, Pacer& pace, std::span<const std::size_t> order,
+                               std::span<const prototype::RecognizerCall> calls) {
+        std::vector<Row> rows;
+        for (const auto& call : calls) {
+            for (int r = 0; r < call.layout.rows; ++r) {
+                const int first = call.layout.rowFirst[r], last = call.layout.rowFirst[r + 1];
+                const auto& end = call.layout.slot[last - 1];
+                rows.push_back({call.first + static_cast<std::size_t>(first), static_cast<std::size_t>(last - first),
+                                row_width(end.offset + end.width)});
+            }
+        }
+        if (rows.empty()) return;
+        std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.width < b.width; });
         std::vector<DetectQuad> device_quads;
-        device_quads.reserve(order.size());
-        for (const auto i : order) device_quads.push_back(to_device_quad(crops[i].quad));
+        std::vector<std::size_t> sources;
+        for (const auto& call : calls) {
+            for (int s = 0; s < call.layout.slots; ++s) {
+                const auto& slot = call.layout.slot[s];
+                sources.push_back(order[static_cast<std::size_t>(slot.crop)]);
+                device_quads.push_back(to_device_quad(crops[sources.back()].view));
+                device_quads.back().column = slot.offset;
+            }
+        }
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            device_quads[r].row_first = static_cast<int>(rows[r].first);
+            device_quads[r].row_slots = static_cast<int>(rows[r].count);
+        }
         throw_if_cancelled(page.cancelled);
         const auto t_quads = std::chrono::steady_clock::now();
         const QuadBuffer quads = kernels_.upload_quads(device_quads);
         timing.rec_pre_ms += elapsed_ms(t_quads);
 
-        for (std::size_t begin = 0; begin < order.size();) {
-            const int crop_w = crops[order[begin]].width;
+        for (std::size_t begin = 0; begin < rows.size();) {
+            const int row_w = rows[begin].width;
             const std::uint64_t probability_bytes =
-                static_cast<std::uint64_t>(crop_w / 8) * dictionary_.size() * sizeof(float);
+                static_cast<std::uint64_t>(row_w / 8) * dictionary_.size() * sizeof(float);
             const std::size_t limit = std::clamp<std::size_t>(
                 static_cast<std::size_t>(std::min(kMaxProbabilityBytes, max_buffer_range_) / probability_bytes),
                 1, kMaxRecognizerBatch);
             std::size_t count = 1;
-            while (count < limit && begin + count < order.size() && crops[order[begin + count]].width == crop_w &&
-                   recognizer_pace_.allows(static_cast<double>(count + 1) * crop_w)) {
+            while (count < limit && begin + count < rows.size() && rows[begin + count].width == row_w &&
+                   pace.allows(static_cast<double>(count + 1) * row_w)) {
                 ++count;
             }
+            int batch_rows = static_cast<int>(count);
+#ifdef OKUREAD_USE_DIRECTML
+            // A GPU of unknown speed starts with a full call. A slow one reads
+            // row by row, so that it can still draw the desktop.
+            batch_rows = Engine::batch_size(kRecognizerRows, false, ctx_.batch_budget(budget_mib_));
+            if (pace.known() && !pace.allows(static_cast<double>(batch_rows) * row_w)) batch_rows = 1;
+            count = std::min(static_cast<std::size_t>(batch_rows), rows.size() - begin);
+#elif defined(OKUREAD_USE_CPU)
+            batch_rows = Engine::batch_size(batch_rows, false, 0);
+            count = static_cast<std::size_t>(batch_rows);
+#endif
 
             throw_if_cancelled(page.cancelled);
 #ifdef OKUREAD_USE_ORT
-            count = Engine::batch_size(static_cast<int>(count), false, budget);
-            recognizer_.prepare(static_cast<int>(count), 48, crop_w);
+            model.prepare(batch_rows, 48, row_w);
             throw_if_cancelled(page.cancelled);
 #endif
             const auto t_pre = std::chrono::steady_clock::now();
-            const std::size_t crop_elems = static_cast<std::size_t>(3) * 48 * static_cast<std::size_t>(crop_w);
-            const std::size_t crop_bytes = crop_elems * sizeof(float); // 576 * crop_w: slot-aligned
-            ensure(ctx_, input_buf, count * crop_bytes);
+            const std::size_t row_elems = static_cast<std::size_t>(3) * 48 * static_cast<std::size_t>(row_w);
+            const std::size_t row_bytes = row_elems * sizeof(float); // 576 * row_w: slot-aligned
+            ensure(ctx_, input_buf, static_cast<std::size_t>(batch_rows) * row_bytes);
             InferenceBatch batch;
             kernels_.rectify_batch(page.pixels, page.width, page.height, page.privacy, quads,
-                                   static_cast<int>(begin), static_cast<int>(count), crop_w,
+                                   static_cast<int>(begin), static_cast<int>(count), row_w,
                                    page.normalize_labels, input_buf, &batch);
             timing.rec_pre_ms += elapsed_ms(t_pre);
 
             throw_if_cancelled(page.cancelled);
             const auto t_inf = std::chrono::steady_clock::now();
 #ifdef OKUREAD_USE_ORT
-            const int steps = crop_w / 8;
+            constexpr bool logits = false;
+            const int steps = row_w / 8;
             const int classes = static_cast<int>(dictionary_.size());
             const auto slot_bytes = static_cast<std::size_t>(steps) * classes * sizeof(float);
-            ensure(ctx_, probs_buf, count * slot_bytes);
-            recognizer_.run(input_buf.handle(), probs_buf.handle(), static_cast<int>(count), 48, crop_w);
+            ensure(ctx_, probs_buf, static_cast<std::size_t>(batch_rows) * slot_bytes);
+            model.run(input_buf.handle(), probs_buf.handle(), batch_rows, 48, row_w);
 #else
+            const bool logits = model.returns_logits();
             int steps = 0, classes = 0;
             std::size_t slot_bytes = 0;
             const GpuOutputSink sink = [&](std::size_t i, int h, int w) -> GpuTensor {
@@ -926,19 +1235,20 @@ void OcrPipeline::recognize(Page& page) const {
                 std::vector<GpuInput> graphs;
                 graphs.reserve(count);
                 for (std::size_t i = 0; i < count; ++i) {
-                    graphs.push_back({{handle_bits(input_buf), i * crop_bytes, crop_bytes}, 48, crop_w});
+                    graphs.push_back({{handle_bits(input_buf), i * row_bytes, row_bytes}, 48, row_w});
                 }
-                recognizer_.run_recognizer_gpu(graphs, sink);
+                model.run_recognizer_gpu(graphs, sink);
             } else {
-                std::vector<float> host(count * crop_elems);
+                std::vector<float> host(count * row_elems);
                 input_buf.download(host.data(), host.size() * sizeof(float));
                 for (std::size_t i = 0; i < count; ++i) {
                     const RecognizerOutput out =
-                        recognizer_.run_recognizer(std::span<const float>(host).subspan(i * crop_elems, crop_elems), crop_w);
+                        model.run_recognizer(std::span<const float>(host).subspan(i * row_elems, row_elems), row_w);
                     const GpuTensor slot = sink(i, out.steps, out.classes);
                     probs_buf.upload(out.probs.data(), out.probs.size() * sizeof(float), slot.offset);
                 }
             }
+            if (steps != row_w / 8) throw std::runtime_error("Recognizer output has an unexpected step count.");
 #endif
             const double inference_ms = elapsed_ms(t_inf);
             timing.rec_infer_ms += inference_ms;
@@ -948,25 +1258,35 @@ void OcrPipeline::recognize(Page& page) const {
             throw_if_cancelled(page.cancelled);
             const auto t_post = std::chrono::steady_clock::now();
             const ArgmaxResult best = kernels_.decode_argmax(probs_buf, static_cast<int>(count), steps, classes,
-                                                             slot_bytes / sizeof(float), &argmax_scratch);
+                                                             slot_bytes / sizeof(float), &argmax_scratch, logits);
             batch.readback_complete();
-            recognizer_pace_.observe(static_cast<double>(count) * crop_w, elapsed_ms(t_inf));
-            const std::size_t row = static_cast<std::size_t>(steps);
+            pace.observe(static_cast<double>(batch_rows) * row_w, elapsed_ms(t_inf));
             for (std::size_t i = 0; i < count; ++i) {
-                auto& crop = crops[order[begin + i]];
-                const auto compact = OcrKernels::compact_tokens(
-                    steps, classes,
-                    std::span<const int>(best.ids).subspan(i * row, row),
-                    std::span<const float>(best.scores).subspan(i * row, row),
-                    std::span<const float>(best.space_scores).subspan(i * row, row),
-                    crop.quad.validWidth, crop_w, /*recover_spaces=*/true);
-                if (!compact.valid) {
-                    throw std::runtime_error("OCR recognizer produced non-finite probabilities.");
-                }
-                crop.steps = steps;
-                crop.tokens.reserve(compact.tokens.size());
-                for (const auto& t : compact.tokens) {
-                    crop.tokens.push_back({t.id, t.first, t.last, t.confidence});
+                const auto& row = rows[begin + i];
+                for (std::size_t s = row.first; s < row.first + row.count; ++s) {
+                    auto& crop = crops[sources[s]];
+                    // Columns are multiples of eight, one step each. Decode
+                    // just the steps that this label can reach.
+                    const int column = device_quads[s].column / 8;
+                    crop.steps = std::min(steps - column, prototype::packed_crop_width(crop.view.validWidth) / 8 +
+                                                          (crop.view.validWidth % 8 != 0));
+                    const auto from = i * static_cast<std::size_t>(steps) + static_cast<std::size_t>(column);
+                    const auto length = static_cast<std::size_t>(crop.steps);
+                    const auto compact = OcrKernels::compact_tokens(
+                        crop.steps, classes,
+                        std::span<const int>(best.ids).subspan(from, length),
+                        std::span<const float>(best.scores).subspan(from, length),
+                        std::span<const float>(best.space_scores).subspan(from, length),
+                        crop.steps * 8, crop.steps * 8, /*recover_spaces=*/true);
+                    if (!compact.valid) {
+                        throw std::runtime_error("OCR recognizer produced non-finite probabilities.");
+                    }
+                    crop.weakest_blank = compact.weakest_blank;
+                    crop.tokens.clear();
+                    crop.tokens.reserve(compact.tokens.size());
+                    for (const auto& t : compact.tokens) {
+                        crop.tokens.push_back({t.id, t.first, t.last, t.confidence});
+                    }
                 }
             }
             timing.rec_post_ms += elapsed_ms(t_post);
@@ -976,60 +1296,188 @@ void OcrPipeline::recognize(Page& page) const {
     const auto decode = [&](std::size_t index, unsigned line, prototype::WindowCuts* cuts_out) {
         const auto t_post = std::chrono::steady_clock::now();
         const auto& crop = crops[index];
-        const int active_steps = prototype::recognition_steps(crop.steps, crop.width, crop.quad.validWidth);
         auto words = prototype::decode_recognition_words(
-            crop.quad, crop.tokens, active_steps, dictionary_, line, cuts_out);
+            crop.quad, crop.tokens, crop.steps, dictionary_, line, cuts_out);
         timing.rec_post_ms += elapsed_ms(t_post);
         return words;
     };
-
-    // Plan every reading that does not depend on another one, so a whole page
-    // is batched together. Only the upside-down check needs the first words.
-    struct Window {
-        std::size_t line{}; // index into ordered
-        prototype::gpu::Quad quad;
-        bool lone_glyph{};
-        std::size_t primary{};
-        // Lone glyph: the turned box, then its opposite. Otherwise the
-        // opposite of a near-vertical crop.
-        std::vector<std::size_t> turned;
-        std::optional<std::size_t> inverted;
-        std::vector<prototype::Word> words;
-        prototype::WindowCuts cuts{};
+    // Whether the Small model's reading needs a second one by Medium. Same
+    // evidence as the TensorRT worker, with a stricter mean confidence: one
+    // more row costs little here, and it restores some very small text.
+    const auto doubtful = [&](std::size_t index) {
+        const auto& crop = crops[index];
+        const auto n = static_cast<int>(crop.tokens.size());
+        if (crop.repeat && n < 2) return false; // one letter in another direction decides nothing
+        if (n == 0) return crop.view.validWidth < prototype::blank_veto_min_width ||
+                           crop.weakest_blank < prototype::blank_veto_threshold;
+        prototype::WindowCuts cuts;
+        const auto words = decode(index, 0, &cuts);
+        float minimum = 1.0f, mean = 0.0f;
+        for (const auto& token : crop.tokens) {
+            minimum = std::min(minimum, token.confidence);
+            mean += token.confidence / static_cast<float>(n);
+        }
+        return cuts.weak || minimum < 0.5f || mean < 0.97f ||
+               static_cast<float>(n) * 48.0f / static_cast<float>(std::max(1, crop.view.validWidth)) < 0.12f ||
+               std::any_of(words.begin(), words.end(), [](const prototype::Word& w) {
+                   return w.confidence < minimum_reading_confidence; });
     };
-    std::vector<Window> planned;
-    for (std::size_t oi = 0; oi < ordered.size(); ++oi) {
-        for (const auto& split_quad : prototype::windows(ordered[oi].candidate.quad)) {
-            // A lone upright letter shares its box shape with a turned label.
-            const auto lone_glyph = prototype::lone_glyph_frame(split_quad);
-            Window window;
-            window.line = oi;
-            window.quad = lone_glyph.value_or(split_quad);
-            window.lone_glyph = lone_glyph.has_value();
-            window.primary = add_crop(window.quad);
-            if (lone_glyph) {
-                window.turned.push_back(add_crop(split_quad));
-                if (const auto opp = prototype::opposite_vertical(split_quad)) window.turned.push_back(add_crop(*opp));
-            } else if (prototype::gpu::WholeWindow(window.quad)) {
-                if (const auto opp = prototype::opposite_vertical(window.quad)) window.turned.push_back(add_crop(*opp));
+    // Reads crops[first..]. Text of up to 48 pixels goes to the Small model,
+    // and to Medium only when that reading is in doubt. A trial only counts
+    // when Medium confirms it, so it goes there at once.
+    const auto read_crops = [&](std::size_t first, bool trial) {
+        std::vector<prototype::gpu::Quad> run;
+        for (std::size_t i = first; i < crops.size(); ++i) run.push_back(crops[i].quad);
+        const bool squares = small_recognizer_ && prototype::square_label_group(run);
+        std::vector<std::size_t> small, medium;
+        for (std::size_t i = first; i < crops.size(); ++i) {
+            auto& crop = crops[i];
+            if (small_recognizer_) {
+                if (squares && prototype::square_label(crop.quad)) crop.view = prototype::sample_square_label(crop.quad, false);
+                else prototype::sample_short_label(crop.view);
             }
-            planned.push_back(std::move(window));
+            const bool easy = small_recognizer_ && !trial && prototype::small_recognition_crop(crop.quad);
+            (easy ? small : medium).push_back(i);
+        }
+#ifdef OKUREAD_USE_DIRECTML
+        // Medium reads this few in one call, so a call to Small first saves
+        // nothing.
+        if (!squares && small.size() + medium.size() <= std::size_t{kRecognizerRows}) {
+            medium.insert(medium.begin(), small.begin(), small.end());
+            small.clear();
+        }
+#endif
+        std::vector<int> widths;
+        const auto measure = [&](std::span<const std::size_t> order) {
+            widths.clear();
+            for (const auto i : order) widths.push_back(crops[i].view.validWidth);
+        };
+        const auto plan = [&](int gap, int row_columns, std::size_t alone) {
+            return prototype::plan_recognizer_calls(widths, 0, widths.size(), true, gap, prototype::gpu::recognition_batch,
+                                                    prototype::gpu::pack_width, 0, row_columns, alone);
+        };
+        std::vector<std::pair<std::size_t, char>> glyphs; // lone square labels that Small read with doubt
+        const std::size_t direct = medium.size();
+        if (!small.empty()) {
+            measure(small);
+            const bool dense = small.size() >= prototype::dense_run_minimum;
+            const auto labels = prototype::label_packing(widths);
+            read_rows(*small_recognizer_, small_pace_, small,
+                      plan(labels.columns ? labels.gap : prototype::PackPolicy::regular_gap,
+                           labels.columns ? labels.columns : prototype::gpu::pack_width,
+                           dense || labels.columns ? std::dynamic_extent : 0));
+            for (const auto i : small) {
+                if (!doubtful(i)) continue;
+                medium.push_back(i);
+                if (!squares || !prototype::square_label(crops[i].quad)) continue;
+                const auto words = decode(i, 0, nullptr);
+                if (words.size() == 1 && words[0].text.size() == 1 && words[0].confidence < minimum_reading_confidence)
+                    glyphs.emplace_back(i, words[0].text[0]);
+                crops[i].view = prototype::sample_square_label(crops[i].quad, true);
+            }
+        }
+        if (medium.empty()) return;
+        // Narrow second readings share rows. The rest keep a row each: a
+        // neighbour can cost a long line a letter.
+        const auto shares = [&](std::size_t i) {
+            const auto& q = crops[i].view;
+            return q.validWidth > 0 && q.validWidth <= 320 && prototype::gpu::WholeWindow(q);
+        };
+        std::rotate(medium.begin(), medium.begin() + static_cast<std::ptrdiff_t>(direct), medium.end());
+        const auto retried = medium.end() - static_cast<std::ptrdiff_t>(direct);
+        const auto alone = std::stable_partition(medium.begin(), retried, shares);
+        std::stable_sort(medium.begin(), alone, [&](std::size_t a, std::size_t b) {
+            return crops[a].view.validWidth < crops[b].view.validWidth; });
+        measure(medium);
+        read_rows(recognizer_, recognizer_pace_, medium,
+                  plan(48, prototype::gpu::pack_width, static_cast<std::size_t>(alone - medium.begin())));
+        for (const auto& [i, glyph] : glyphs) {
+            if (prototype::conflicting_glyph(glyph, decode(i, 0, nullptr))) crops[i].tokens.clear();
+        }
+    };
+
+    // Read every window and its other possible directions together. Only the
+    // trials below need the first words.
+    std::vector<std::size_t> lines;  // index into ordered, per window
+    std::vector<std::size_t> turned; // window, per repeated crop
+    std::vector<prototype::gpu::Quad> frames; // reading direction of each window
+    for (std::size_t oi = 0; oi < ordered.size(); ++oi) {
+        for (const auto& quad : prototype::windows(ordered[oi].candidate.quad)) {
+            lines.push_back(oi);
+            // A lone upright letter shares its box shape with a turned label.
+            frames.push_back(prototype::lone_glyph_frame(quad).value_or(quad));
+            add_crop(frames.back());
         }
     }
-    read_crops(0);
-
-    const std::size_t retries = crops.size();
-    for (auto& window : planned) {
-        window.words = decode(window.primary, ordered[window.line].line, &window.cuts);
-        if (!window.lone_glyph && window.turned.empty() && prototype::gpu::WholeWindow(window.quad) &&
-            prototype::try_inverted(window.quad, window.words, /*upright_page=*/false)) {
-            if (const auto rev = prototype::reversed_crop(window.quad)) window.inverted = add_crop(*rev);
+    const std::size_t windows = lines.size();
+    for (std::size_t oi = 0, i = 0; oi < ordered.size(); ++oi) {
+        for (const auto& quad : prototype::windows(ordered[oi].candidate.quad)) {
+            const auto also_read = [&](const prototype::gpu::Quad& frame) {
+                turned.push_back(i);
+                add_crop(frame, true);
+            };
+            if (prototype::lone_glyph_frame(quad)) also_read(quad);
+            if (const auto opposite = prototype::opposite_vertical(quad)) also_read(*opposite);
+            ++i;
         }
     }
-    read_crops(retries);
+    read_crops(0, false);
 
-    for (std::size_t next = 0; next < planned.size();) {
-        const std::size_t oi = planned[next].line;
+    std::vector<std::vector<prototype::Word>> readings(windows);
+    std::vector<prototype::WindowCuts> cuts(windows);
+    std::vector<char> redirected(windows); // read better in another direction
+    const auto adopt = [&](std::size_t i, const prototype::gpu::Quad& quad) {
+        frames[i] = quad;
+        const float w = std::max(1.0f, prototype::width(quad));
+        auto& line = line_meta[lines[i]];
+        line.ox = quad.xy[0];
+        line.oy = quad.xy[1];
+        line.ux = (quad.xy[2] - quad.xy[0]) / w;
+        line.uy = (quad.xy[3] - quad.xy[1]) / w;
+    };
+    for (std::size_t i = 0; i < windows; ++i) readings[i] = decode(i, ordered[lines[i]].line, &cuts[i]);
+    for (const auto i : turned) adopt(i, frames[i]);
+    prototype::RecognitionTrials::Hints column_hints;
+    for (std::size_t k = 0; k < turned.size(); ++k) {
+        const std::size_t i = turned[k];
+        const auto& frame = crops[windows + k].quad;
+        auto words = decode(windows + k, ordered[lines[i]].line, nullptr);
+        // Even a reading that is too weak to use can break a tie between two
+        // strong samples of a column of upright letters.
+        if (prototype::stack_frame(frames[i])) {
+            const auto& top_down = frame.xy[3] > frame.xy[1] ? words : readings[i];
+            if (auto hint = prototype::stack_hint(top_down); hint.size() >= prototype::trial_policy::minimum_cells)
+                column_hints.emplace(i, std::move(hint));
+        }
+        const bool upright = orientation::near_horizontal_right(frames[i].xy);
+        if (!(upright ? prototype::prefer_turned(readings[i], words) : prototype::prefer_opposite_vertical(readings[i], words))) continue;
+        readings[i] = std::move(words);
+        adopt(i, frame);
+        redirected[i] = 1;
+    }
+
+    // Letter-spaced capitals, stacked columns, upside-down lines and long
+    // captions can get one more reading, on the same evidence as with TensorRT.
+    auto trials = prototype::RecognitionTrials::prepare(frames, readings, column_hints, frames.size() + 256,
+        [&](std::size_t i) {
+            const auto& candidate = ordered[lines[i]].candidate;
+            return !candidate.clipped && candidate.cut == 0;
+        });
+    if (!trials.samples().empty()) {
+        const std::size_t extra = crops.size();
+        for (const auto& sample : trials.samples()) add_crop(sample.frame);
+        read_crops(extra, true);
+        for (std::size_t k = 0; k < trials.samples().size(); ++k)
+            trials.record(k, decode(extra + k, ordered[lines[trials.samples()[k].source]].line, nullptr));
+        trials.apply(readings, [&](const prototype::Word& w) { return prototype::overlaps_privacy(w, page.masks); },
+            [&](std::size_t i, const prototype::gpu::Quad& frame) {
+                adopt(i, frame);
+                redirected[i] = 1;
+            });
+    }
+
+    for (std::size_t next = 0; next < windows;) {
+        const std::size_t oi = lines[next];
         const auto& entry = ordered[oi];
         std::vector<prototype::gpu::Quad> win_quads;
         std::vector<prototype::WindowCuts> win_cuts;
@@ -1037,38 +1485,9 @@ void OcrPipeline::recognize(Page& page) const {
 
         const bool from_cut_candidate = entry.candidate.clipped || entry.candidate.cut != 0;
 
-        for (; next < planned.size() && planned[next].line == oi; ++next) {
-            auto& window = planned[next];
-            const prototype::gpu::Quad& wq = window.quad;
-            auto& words = window.words;
-            prototype::gpu::Quad active_quad = wq;
-
-            // Directional rescue for near-vertical and inverted whole crops
-            // (mirrors Windows opposite_vertical / try_inverted) so 90/180/270-degree
-            // text does not publish upside-down garbage as verified.
-            bool directional_rescued = false;
-            const auto adopt = [&](const prototype::gpu::Quad& quad) {
-                active_quad = quad;
-                const float aw = std::max(1.0f, prototype::width(active_quad));
-                line_meta[oi].ox = active_quad.xy[0];
-                line_meta[oi].oy = active_quad.xy[1];
-                line_meta[oi].ux = (active_quad.xy[2] - active_quad.xy[0]) / aw;
-                line_meta[oi].uy = (active_quad.xy[3] - active_quad.xy[1]) / aw;
-            };
-            const auto read_again = [&](std::size_t crop, bool preferred(std::span<const prototype::Word>,
-                                                                         std::span<const prototype::Word>)) {
-                auto alt = decode(crop, entry.line, nullptr);
-                if (!preferred(words, alt)) return;
-                words = std::move(alt);
-                adopt(crops[crop].quad);
-                directional_rescued = true;
-            };
-            if (window.lone_glyph) adopt(wq);
-            for (const std::size_t crop : window.turned) {
-                read_again(crop, window.lone_glyph && !directional_rescued ? prototype::prefer_turned
-                                                                          : prototype::prefer_opposite_vertical);
-            }
-            if (window.inverted) read_again(*window.inverted, prototype::prefer_inverted);
+        for (; next < windows && lines[next] == oi; ++next) {
+            auto& words = readings[next];
+            const auto& active_quad = frames[next];
 
             // Guard against publishing steep-rotated or upside-down gibberish as verified.
             // Count ASCII letters, digits, AND non-ASCII UTF-8 codepoints (so valid
@@ -1077,7 +1496,7 @@ void OcrPipeline::recognize(Page& page) const {
             const float active_ux = (active_quad.xy[2] - active_quad.xy[0]) / aw;
             const bool steep_or_inverted = active_ux < 0.866f; // > 30 deg from upright L-to-R
             bool weak_rotated_line = false;
-            if (steep_or_inverted && !directional_rescued) {
+            if (steep_or_inverted && !redirected[next]) {
                 double conf_sum = 0.0;
                 std::size_t glyphs = 0;
                 for (const auto& w : words) {
@@ -1128,8 +1547,8 @@ void OcrPipeline::recognize(Page& page) const {
 
             // Insert any recovered cut word BEFORE the window's other words
             // so collect_word ordering matches Windows pipeline_recognize.cpp.
-            win_quads.push_back(wq);
-            win_cuts.push_back(std::move(window.cuts));
+            win_quads.push_back(crops[next].quad);
+            win_cuts.push_back(std::move(cuts[next]));
             win_parents.push_back(entry.line);
             if (win_quads.size() >= 2) {
                 if (auto recovered = prototype::recover_cut_word(win_quads, win_cuts, win_parents, dictionary_)) {

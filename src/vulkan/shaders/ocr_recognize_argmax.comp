@@ -28,10 +28,23 @@ layout(push_constant) uniform Params {
     int steps;
     int classes;
     int sample_stride; // floats between consecutive samples
+    int logits;        // the input precedes the softmax
 } p;
 
 shared uint s_bits[128];
 shared uint s_idx[128];
+shared float s_sum[128];
+
+// Order floats as unsigned integers. Probabilities keep their bits, so that
+// any negative or non-finite one sorts above the largest valid one. Logits
+// may be negative. A non-finite one sorts above all of them.
+uint order_key(float value) {
+    if (value == 0.0) return p.logits != 0 ? 0x80000000u : 0u;
+    uint bits = floatBitsToUint(value);
+    if (p.logits == 0) return bits;
+    if ((bits & 0x7f800000u) == 0x7f800000u) return 0xffffffffu;
+    return (bits & 0x80000000u) != 0u ? ~bits : bits | 0x80000000u;
+}
 
 void main() {
     uint lid = gl_LocalInvocationID.x;
@@ -44,7 +57,7 @@ void main() {
     uint best_idx = 0xffffffffu;
     for (uint c = lid; c < uint(p.classes); c += gl_WorkGroupSize.x) {
         float value = probs[base + c];
-        uint key = (value == 0.0) ? 0u : floatBitsToUint(value);
+        uint key = order_key(value);
         if (key > best_bits || (key == best_bits && c < best_idx)) {
             best_bits = key;
             best_idx = c;
@@ -65,6 +78,27 @@ void main() {
             }
         }
         barrier();
+    }
+
+    if (p.logits != 0) {
+        // One workgroup normalizes its own row. A framework's softmax layer
+        // runs one lane per row, which is far slower over so many classes.
+        bool finite = s_bits[0] != 0xffffffffu;
+        float top = finite ? probs[base + s_idx[0]] : 0.0;
+        float sum = 0.0;
+        for (uint c = lid; finite && c < uint(p.classes); c += gl_WorkGroupSize.x) sum += exp(probs[base + c] - top);
+        s_sum[lid] = sum;
+        barrier();
+        for (uint stride = gl_WorkGroupSize.x / 2u; stride > 0u; stride >>= 1u) {
+            if (lid < stride) s_sum[lid] += s_sum[lid + stride];
+            barrier();
+        }
+        if (lid == 0u) {
+            ids[t] = finite ? int(s_idx[0]) : 0;
+            scores[t] = finite ? 1.0 / s_sum[0] : uintBitsToFloat(0x7fc00000u);
+            space_scores[t] = finite ? exp(probs[base + uint(p.classes) - 1u] - top) / s_sum[0] : 0.0;
+        }
+        return;
     }
 
     if (lid == 0u) {

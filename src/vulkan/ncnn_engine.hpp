@@ -125,13 +125,18 @@ public:
     [[nodiscard]] const std::string& param_sha256() const noexcept;
     [[nodiscard]] const std::string& bin_sha256() const noexcept;
     [[nodiscard]] InferenceBackend active_backend() const noexcept;
+    // Whether a recognizer on a Vulkan backend leaves its final softmax to the
+    // caller. ncnn's takes longer than the rest of the graph over this many
+    // classes.
+    [[nodiscard]] bool returns_logits() const noexcept;
 
     [[nodiscard]] DetectorOutput run_detector(std::span<const float> nchw, int height, int width) const;
     [[nodiscard]] RecognizerOutput run_recognizer(std::span<const float> nchw, int width) const;
 
-    // Vulkan backends only. Records one single-image graph per input into one
-    // command buffer and waits once, so each result equals a run of its own.
-    // ncnn may still split a long recording to stay below driver timeouts.
+    // Vulkan backends only. Records one single-image graph for each new input
+    // shape, submits it once per input and waits once, so each result equals a
+    // run of its own. ncnn splits a long recording to stay below the timeouts
+    // of a slow device. Such a graph is recorded again for every input.
     // (ncnn's own batch dimension is not used: only its Reshape runs batched,
     // every other Vulkan layer is sliced and copied.)
     void run_detector_gpu(std::span<const GpuInput> inputs, const GpuOutputSink& output) const;

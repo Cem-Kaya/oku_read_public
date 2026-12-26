@@ -5,6 +5,7 @@
 #include <bit>
 #include <filesystem>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string_view>
 
@@ -67,9 +68,10 @@ public:
     // A shape that is not cached is compiled first, which blocks.
     void run(ID3D12Resource* input, ID3D12Resource* output, int batch, int height, int width);
 
-    // Evict across both caches in recency order, preserving one ready
-    // graph for each stage when possible. Only call after the queue drains.
-    static bool evict_oldest(Engine& detector, Engine& recognizer) noexcept;
+    // Drops the least recently used graph of all engines, but never the last
+    // one of an engine. False when nothing is left to drop. Only call after
+    // the queue drains.
+    static bool evict_oldest(std::span<Engine* const> engines) noexcept;
 
 private:
     struct Impl;

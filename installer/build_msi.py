@@ -34,9 +34,11 @@ DIRECTML_WORKER = "oku_read_directml_worker.exe"
 CPU_WORKER = "oku_read_cpu_worker.exe"
 VULKAN_WORKER = "oku_read_vulkan_worker.exe"
 DIRECTML_DLLS = ("onnxruntime.dll", "onnxruntime_providers_shared.dll", "directml.dll")
-CPU_GRAPHS = ("models/det/medium/inference.onnx", "models/rec/medium/inference.onnx")
-ONNX_ASSETS = {*CPU_GRAPHS, "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
-               "models/directml/det.onnx", "models/directml/rec.onnx", "models/rec/medium/dictionary.bin",
+TASKS = ("det/medium", "det/tiny", "rec/medium", "rec/small")
+CPU_GRAPHS = tuple(f"models/{task}/inference.onnx" for task in TASKS)
+DIRECTML_GRAPHS = tuple(f"models/directml/{name}.onnx" for name in ("det", "det-tiny", "rec", "rec-small"))
+ONNX_ASSETS = {*CPU_GRAPHS, *DIRECTML_GRAPHS, "onnxruntime.dll", "onnxruntime_providers_shared.dll", "DirectML.dll",
+               "models/rec/medium/dictionary.bin",
                "licenses/DirectML-LICENSE.txt", "licenses/DirectML-ThirdPartyNotices.txt",
                "licenses/onnxruntime-LICENSE.txt", "licenses/onnxruntime-ThirdPartyNotices.txt"}
 DICTIONARY_SHA = "81cd1b0b70ba51cf7e7706cb9835c2b781f22f6b647863d4cd31b2c389ee787a"
@@ -44,7 +46,7 @@ CUDA_IMPORTS = ("tensorrt_", "nvcuda", "cudart", "nvrtc", "nvinfer", "nvonnxpars
 NCNN_MANIFEST = "models/ncnn/manifest.json"
 PRODUCT_LINKS = ("Privacy: https://okuread.okuflow.com/privacy/\n"
                  "License: https://okuread.okuflow.com/license/\n")
-OFFLINE_NOTICE = ("The included Medium models support ONNX Runtime on CPU or DirectML and ncnn on Vulkan. "
+OFFLINE_NOTICE = ("The included models support ONNX Runtime on CPU or DirectML and ncnn on Vulkan. "
                   "See licenses for the runtime, model and third-party notices.\n")
 
 
@@ -94,7 +96,7 @@ def ncnn_assets():
     data = (REPO_ROOT / "installer/ncnn-manifest.json").read_bytes().replace(b"\r\n", b"\n")
     manifest = json.loads(data)
     assets = {NCNN_MANIFEST: (len(data), hashlib.sha256(data).hexdigest())}
-    for task in ("det/medium", "rec/medium"):
+    for task in TASKS:
         for kind in ("param", "bin"):
             entry = manifest[task]
             size, sha = entry[kind + "_bytes"], entry[kind + "_sha256"]
@@ -115,7 +117,7 @@ def copy_offline_payload(build, copy, crt, openmp, arch="x64"):
         verify(build / relative, pin)
     # An older executable left after a partial rebuild could otherwise
     # reject every graph even though the staged files themselves are valid.
-    graphs = {DIRECTML_WORKER: ("models/directml/det.onnx", "models/directml/rec.onnx"),
+    graphs = {DIRECTML_WORKER: DIRECTML_GRAPHS,
               CPU_WORKER: CPU_GRAPHS, VULKAN_WORKER: (NCNN_MANIFEST,)}
     pins = assets | ncnn
     workers = [DIRECTML_WORKER, CPU_WORKER]
@@ -294,7 +296,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.39")
+    p.add_argument("--version", default="0.2.40")
     p.add_argument("--arch", choices=("x64","arm64"), default="x64")
     p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
     p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")
@@ -358,7 +360,7 @@ def main():
     notice = payload / "licenses/NOTICE.txt"
     backend = "Supported NVIDIA RTX GPUs use CUDA first. " + OFFLINE_NOTICE if hybrid else ""
     if spark:
-        backend = "RTX Spark uses CUDA and TensorRT for RTX. DirectML and CPU use the bundled Medium models.\n"
+        backend = "RTX Spark uses CUDA and TensorRT for RTX. DirectML and CPU use the bundled models.\n"
     notice.write_text("OkuRead\n"
                       "GPL-3.0-only with an NVIDIA linking exception or a separate commercial license.\n"
                       f"{PRODUCT_LINKS}\n"

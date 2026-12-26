@@ -3,7 +3,9 @@
 // Rectifies straight text quads from an opaque BGRA8 pixel buffer into
 // [samples, 3, 48, out_w] normalized to [-1, 1] with neutral-grey padding
 // (127.5 -> 0.0) past validWidth, including dark-theme label contrast
-// normalization when enabled for eligible short straight labels.
+// normalization when enabled for eligible short straight labels. Several
+// labels can share a row. Each keeps its own width at its own column, with
+// neutral grey between them.
 
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -13,7 +15,11 @@ struct RectifyQuad {
     int valid_width;
     int can_normalize;
     int stack_cells;
-    int reserved;
+    int column;      // first column in a shared row
+    int row_first;   // first quad of the row that this record describes
+    int row_slots;   // quads in that row, 0 when it only holds this one
+    int reserved0;
+    int reserved1;
 };
 
 layout(set = 0, binding = 0, std430) readonly buffer PixelBuffer {
@@ -100,10 +106,17 @@ void main() {
     if (i >= plane || sample_idx >= p.samples) {
         return;
     }
-    RectifyQuad q = quads[p.first_quad + sample_idx];
     int x = i % p.out_w;
     int y = i / p.out_w;
-    int valid = min(p.out_w, max(1, q.valid_width));
+    int slot = p.first_quad + sample_idx;
+    int slots = quads[slot].row_slots;
+    if (slots > 0) {
+        slot = quads[slot].row_first;
+        for (int last = slot + slots - 1; slot < last && x >= quads[slot + 1].column; ++slot) {}
+    }
+    RectifyQuad q = quads[slot];
+    x -= q.column;
+    int valid = min(p.out_w - q.column, max(1, q.valid_width));
     vec3 px;
     if (x >= valid) {
         px = vec3(127.5);

@@ -11,8 +11,11 @@
 #include <ncnn/layer.h>
 #include <ncnn/net.h>
 #include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <utility>
@@ -68,6 +71,59 @@ constexpr const char* kVulkanLoader = "vulkan-1.dll";
 constexpr const char* kVulkanLoader = "libvulkan.so.1";
 #endif
 
+// ncnn records a graph for one submission and offers no way to submit it
+// again, but recording takes a CPU far longer than a fast GPU needs to run
+// the result. ncnn calls Vulkan through public function pointers. Replace
+// the one that begins a recording, and ask for a reusable command buffer
+// while a Recording is alive on the calling thread.
+class Recording {
+public:
+    Recording() noexcept { active_ = this; }
+    ~Recording() { active_ = nullptr; }
+    Recording(const Recording&) = delete;
+    Recording& operator=(const Recording&) = delete;
+
+    // Null if ncnn split the graph into several submissions.
+    [[nodiscard]] VkCommandBuffer commands() const noexcept { return begun_ == 1 ? commands_ : nullptr; }
+
+    // Call after ncnn has loaded its function pointers, before any recording.
+    static void install() noexcept {
+        if (ncnn::vkBeginCommandBuffer == &begin) return;
+        original_ = ncnn::vkBeginCommandBuffer;
+        ncnn::vkBeginCommandBuffer = &begin;
+    }
+
+private:
+    static VkResult VKAPI_CALL begin(VkCommandBuffer commands, const VkCommandBufferBeginInfo* info) {
+        if (!active_) return original_(commands, info);
+        VkCommandBufferBeginInfo reusable = *info;
+        reusable.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+        const VkResult result = original_(commands, &reusable);
+        active_->commands_ = commands;
+        ++active_->begun_;
+        // ncnn tracks accesses only within the recording. Order each
+        // submission after the previous user of the same working memory.
+        if (result == VK_SUCCESS) barrier(commands);
+        return result;
+    }
+
+public:
+    static void barrier(VkCommandBuffer commands) noexcept {
+        constexpr VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        VkMemoryBarrier memory{};
+        memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        memory.dstAccessMask = memory.srcAccessMask | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
+        ncnn::vkCmdPipelineBarrier(commands, stages, stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
+    }
+
+private:
+    static inline PFN_vkBeginCommandBuffer original_{};
+    static inline thread_local Recording* active_{};
+    VkCommandBuffer commands_{};
+    int begun_{};
+};
+
 // Ref-counted process-lifetime ncnn Vulkan instance so multiple NcnnEngine
 // instances share one VkInstance safely without premature teardown.
 struct NcnnGpuGuard {
@@ -77,6 +133,7 @@ struct NcnnGpuGuard {
             ncnn::destroy_gpu_instance(); // clears the failed attempt
             throw std::runtime_error("ncnn could not create a Vulkan instance.");
         }
+        if (refs_ == 0) Recording::install();
         ++refs_;
     }
     ~NcnnGpuGuard() {
@@ -180,6 +237,143 @@ public:
     }
 };
 
+// Stands in for the final softmax. See NcnnEngine::returns_logits().
+constexpr const char* kLogitsType = "OkuLogits";
+
+class Logits final : public ncnn::Layer {
+public:
+    Logits() {
+        one_blob_only = true;
+        support_inplace = false;
+        support_vulkan = true;
+        support_vulkan_packing = true;
+        support_vulkan_any_packing = true;
+    }
+    using ncnn::Layer::forward;
+    int forward(const ncnn::VkMat& bottom, ncnn::VkMat& top, ncnn::VkCompute&, const ncnn::Option&) const override {
+        top = bottom;
+        return 0;
+    }
+};
+
+ncnn::Layer* create_logits(void*) { return new Logits; }
+
+// Retargets a softmax over the columns that produces the graph's output.
+bool drop_final_softmax(std::string& param) {
+    std::size_t end = param.find_last_not_of(" \t\r\n");
+    if (end == std::string::npos) return false;
+    const std::size_t begin = param.rfind('\n', end) + 1;
+    std::istringstream fields(param.substr(begin, ++end - begin));
+    std::vector<std::string> t;
+    for (std::string token; fields >> token;) t.push_back(std::move(token));
+    if (t.size() != 8 || t[0] != "Softmax" || t[2] != "1" || t[3] != "1" || t[5] != "out0" || t[6] != "0=1" || t[7] != "1=1")
+        return false;
+    param.replace(begin, end - begin, std::string(kLogitsType) + ' ' + t[1] + " 1 1 " + t[4] + ' ' + t[5]);
+    return true;
+}
+
+// Small command buffers that copy tensors in and out of recorded graphs, and
+// the submissions that interleave the two.
+class CopyCommands {
+public:
+    explicit CopyCommands(const ncnn::VulkanDevice* device) : device_(device) {
+        VkCommandPoolCreateInfo pool{};
+        pool.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pool.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        pool.queueFamilyIndex = device->info.compute_queue_family_index();
+        VkFenceCreateInfo fence{};
+        fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+        if (ncnn::vkCreateFence(device->vkdevice(), &fence, nullptr, &fence_) != VK_SUCCESS ||
+            ncnn::vkCreateCommandPool(device->vkdevice(), &pool, nullptr, &pool_) != VK_SUCCESS) {
+            if (fence_) ncnn::vkDestroyFence(device->vkdevice(), fence_, nullptr);
+            throw std::runtime_error("Could not create the Vulkan inference command pool.");
+        }
+    }
+    ~CopyCommands() {
+        wait();
+        ncnn::vkDestroyFence(device_->vkdevice(), fence_, nullptr);
+        ncnn::vkDestroyCommandPool(device_->vkdevice(), pool_, nullptr);
+    }
+    CopyCommands(const CopyCommands&) = delete;
+    CopyCommands& operator=(const CopyCommands&) = delete;
+
+    struct Range { VkBuffer buffer{}; std::size_t offset{}; };
+    struct Copy { Range from, to; std::size_t bytes{}; };
+
+    // Queues the copies, in order, before whatever add() is given next.
+    void copy(std::initializer_list<Copy> copies) {
+        if (used_ == buffers_.size()) {
+            VkCommandBufferAllocateInfo info{};
+            info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+            info.commandPool = pool_;
+            info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            info.commandBufferCount = 1;
+            VkCommandBuffer added{};
+            check(ncnn::vkAllocateCommandBuffers(device_->vkdevice(), &info, &added));
+            buffers_.push_back(added);
+        }
+        const VkCommandBuffer commands = buffers_[used_++];
+        VkCommandBufferBeginInfo begin{};
+        begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(ncnn::vkBeginCommandBuffer(commands, &begin));
+        Recording::barrier(commands);
+        for (const auto& c : copies) {
+            const VkBufferCopy region{c.from.offset, c.to.offset, c.bytes};
+            ncnn::vkCmdCopyBuffer(commands, c.from.buffer, c.to.buffer, 1, &region);
+        }
+        Recording::barrier(commands);
+        check(ncnn::vkEndCommandBuffer(commands));
+        queued_.push_back(commands);
+    }
+    void add(VkCommandBuffer commands) { queued_.push_back(commands); }
+
+    // Submits everything queued. Call wait() before the next copy().
+    void submit() {
+        if (queued_.empty()) return;
+        VkSubmitInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        info.commandBufferCount = static_cast<std::uint32_t>(queued_.size());
+        info.pCommandBuffers = queued_.data();
+        const std::uint32_t family = device_->info.compute_queue_family_index();
+        const VkQueue queue = device_->acquire_queue(family);
+        const VkResult result = queue ? ncnn::vkQueueSubmit(queue, 1, &info, fence_) : VK_ERROR_DEVICE_LOST;
+        if (queue) device_->reclaim_queue(family, queue);
+        queued_.clear();
+        check(result);
+        pending_ = true;
+    }
+    bool wait() noexcept {
+        queued_.clear();
+        used_ = 0;
+        if (!std::exchange(pending_, false))
+            return ncnn::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
+        return ncnn::vkWaitForFences(device_->vkdevice(), 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
+               ncnn::vkResetFences(device_->vkdevice(), 1, &fence_) == VK_SUCCESS &&
+               ncnn::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
+    }
+
+private:
+    static void check(VkResult result) {
+        if (result != VK_SUCCESS) throw std::runtime_error("Vulkan inference submission failed.");
+    }
+    const ncnn::VulkanDevice* device_;
+    VkCommandPool pool_{};
+    VkFence fence_{};
+    std::vector<VkCommandBuffer> buffers_, queued_;
+    std::size_t used_{};
+    bool pending_{};
+};
+
+// One input shape's graph between two tensors of its own.
+struct RecordedGraph {
+    int height{}, width{};
+    int out_height{}, out_width{};
+    ncnn::VkMat input, output;
+    std::unique_ptr<ncnn::VkCompute> owner;
+    VkCommandBuffer commands{}; // null when this graph cannot be submitted again
+};
+
 ncnn::Layer* create_squeeze_height(void*) { return new SqueezeHeight; }
 
 // Retargets the verified graph's Squeeze layers in memory. Leaves the text
@@ -202,6 +396,69 @@ bool replace_cpu_squeeze(std::string& param) {
     }
     if (replaced) param = std::move(output);
     return replaced;
+}
+
+// On NVIDIA, ncnn's MultiHeadAttention submits its commands and waits for them
+// in the middle of the layer, a workaround for wrong results in some earlier
+// driver. That stalls every graph twice and makes its recording unusable.
+// Spell self-attention out with the newer SDPA layer, which has no such
+// workaround. InnerProduct reads its weights in the format and order in which
+// MultiHeadAttention stores them, so the verified weight file still fits.
+void expand_attention(std::string& param) {
+    std::istringstream lines(param);
+    std::string line, body, magic;
+    int layers = 0, blobs = 0;
+    std::getline(lines, magic);
+    std::getline(lines, line);
+    if (!(std::istringstream(line) >> layers >> blobs)) return; // load_param reports it
+    bool replaced = false;
+    while (std::getline(lines, line)) {
+        std::istringstream fields(line);
+        std::vector<std::string> t;
+        for (std::string token; fields >> token;) t.push_back(std::move(token));
+        const auto value = [&](std::size_t i, std::string_view key) {
+            int number = 0;
+            const char* const end = t[i].data() + t[i].size();
+            if (!t[i].starts_with(key) || std::from_chars(t[i].data() + key.size(), end, number).ptr != end) return 0;
+            return number;
+        };
+        const bool attention = t.size() == 11 && t[0] == "MultiHeadAttention" && t[2] == "1" && t[3] == "1";
+        const int width = attention ? value(6, "0=") : 0, heads = attention ? value(7, "1=") : 0;
+        if (heads > 0 && width > 0 && width <= 4096 && width % heads == 0 && value(8, "2=") == width * width &&
+            value(9, "3=") == width && value(10, "4=") == width) {
+            const std::string& name = t[1];
+            const auto layer = [&](const char* type, const std::string& id, const std::string& ports, const std::string& options) {
+                body += std::string(type) + ' ' + name + '_' + id + ' ' + ports + ' ' + options + '\n';
+                ++layers;
+            };
+            const auto blob = [&](const std::string& id) { ++blobs; return name + '_' + id; };
+            const std::string linear = "0=" + std::to_string(width) + " 1=1 2=" + std::to_string(width * width);
+            const std::string split = "0=" + std::to_string(width / heads) + " 1=" + std::to_string(heads) + " 2=-1";
+            const std::string in[]{blob("in_q"), blob("in_k"), blob("in_v")};
+            layer("Split", "split", "1 3 " + t[4] + ' ' + in[0] + ' ' + in[1] + ' ' + in[2], "");
+            std::string inputs;
+            const char* const names[]{"q", "k", "v"};
+            for (int i = 0; i < 3; ++i) {
+                const std::string id = names[i];
+                const std::string rows = blob(id), cells = blob(id + "_cells"), part = blob(id + "_heads");
+                layer("InnerProduct", id, "1 1 " + in[i] + ' ' + rows, linear);
+                layer("Reshape", id + "_cells", "1 1 " + rows + ' ' + cells, split);
+                layer("Permute", id + "_heads", "1 1 " + cells + ' ' + part, "0=2"); // [head, step, value]
+                inputs += ' ' + part;
+            }
+            const std::string heads_out = blob("heads"), cells = blob("cells"), rows = blob("rows");
+            layer("SDPA", "sdpa", "3 1" + inputs + ' ' + heads_out, "");
+            layer("Permute", "cells", "1 1 " + heads_out + ' ' + cells, "0=2");
+            layer("Reshape", "rows", "1 1 " + cells + ' ' + rows, "0=" + std::to_string(width) + " 1=-1");
+            layer("InnerProduct", "out", "1 1 " + rows + ' ' + t[5], linear);
+            --layers; // the layer replaced
+            replaced = true;
+            continue;
+        }
+        body += line;
+        body += '\n';
+    }
+    if (replaced) param = magic + '\n' + std::to_string(layers) + ' ' + std::to_string(blobs) + '\n' + body;
 }
 
 #if defined(_WIN32)
@@ -315,11 +572,16 @@ struct NcnnEngine::Impl {
     std::unique_ptr<ncnn::VkStagingAllocator> staging_allocator;
     std::mutex gpu_mutex;
     ncnn::Net net;
+    // Recordings refer to pipelines of net and to memory of blob_allocator.
+    // They hold tensors of the page, so they only live until release_scratch().
+    std::vector<RecordedGraph> graphs;
+    std::unique_ptr<CopyCommands> copies;
     std::vector<std::byte> verified_bin; // kept alive for load_model(const unsigned char*)
     std::string device_name;
     std::string param_sha;
     std::string bin_sha;
     InferenceBackend backend{InferenceBackend::cpu};
+    bool logits{};
 };
 
 NcnnEngine::NcnnEngine(const std::filesystem::path& param_path,
@@ -363,6 +625,7 @@ NcnnEngine::NcnnEngine(const std::filesystem::path& param_path,
         impl_->device_name = impl_->runtime->device_name();
         impl_->blob_allocator = std::make_unique<ncnn::VkBlobAllocator>(device);
         impl_->staging_allocator = std::make_unique<ncnn::VkStagingAllocator>(device);
+        impl_->copies = std::make_unique<CopyCommands>(device);
     } else {
         impl_->net.opt.use_vulkan_compute = false;
         impl_->net.opt.use_fp16_packed = false;
@@ -372,9 +635,15 @@ NcnnEngine::NcnnEngine(const std::filesystem::path& param_path,
 
     // Null-terminate the verified param text in memory.
     std::string param_text(reinterpret_cast<const char*>(param_file.bytes.data()), param_file.bytes.size());
+    constexpr std::uint32_t nvidia = 0x10de;
+    if (impl_->runtime && impl_->runtime->impl_->device->info.vendor_id() == nvidia) expand_attention(param_text);
     if (impl_->runtime && replace_cpu_squeeze(param_text) &&
         impl_->net.register_custom_layer(kSqueezeHeightType, create_squeeze_height) != 0) {
         throw std::runtime_error("Failed to register the Vulkan squeeze layer.");
+    }
+    impl_->logits = impl_->runtime && drop_final_softmax(param_text);
+    if (impl_->logits && impl_->net.register_custom_layer(kLogitsType, create_logits) != 0) {
+        throw std::runtime_error("Failed to register the Vulkan logits layer.");
     }
     if (impl_->net.load_param_mem(param_text.c_str()) != 0) {
         throw ModelVerificationError("Failed to parse verified ncnn param graph.");
@@ -410,6 +679,7 @@ NcnnEngine::~NcnnEngine() = default;
 
 void NcnnEngine::release_scratch() const {
     std::lock_guard lock(impl_->gpu_mutex);
+    impl_->graphs.clear();
     if (impl_->blob_allocator) impl_->blob_allocator->clear();
     if (impl_->staging_allocator) impl_->staging_allocator->clear();
 }
@@ -418,6 +688,7 @@ const std::string& NcnnEngine::device_name() const noexcept { return impl_->devi
 const std::string& NcnnEngine::param_sha256() const noexcept { return impl_->param_sha; }
 const std::string& NcnnEngine::bin_sha256() const noexcept { return impl_->bin_sha; }
 InferenceBackend NcnnEngine::active_backend() const noexcept { return impl_->backend; }
+bool NcnnEngine::returns_logits() const noexcept { return impl_->logits; }
 
 DetectorOutput NcnnEngine::run_detector(std::span<const float> nchw, int height, int width) const {
     if (height < 32 || width < 32 || height > 960 || width > 960 ||
@@ -520,7 +791,6 @@ void NcnnEngine::run_recognizer_gpu(std::span<const GpuInput> inputs, const GpuO
 void NcnnEngine::run_gpu(std::span<const GpuInput> inputs, const GpuOutputSink& output,
                          int output_dims, const char* model) const {
     if (!impl_->runtime) throw std::logic_error("GPU tensors need a Vulkan ncnn backend.");
-    if (inputs.empty()) return;
     const auto fail = [&](const char* what) {
         throw std::runtime_error(std::string("ncnn ") + model + ' ' + what);
     };
@@ -534,14 +804,9 @@ void NcnnEngine::run_gpu(std::span<const GpuInput> inputs, const GpuOutputSink& 
     const bool half = opt.use_fp16_storage || opt.use_fp16_packed;
     constexpr int cast_fp32 = 1, cast_fp16 = 2;
 
-    // Each graph frees its working memory as it is recorded, so the next one
-    // reuses it. The barrier on every borrowed input orders the graphs.
-    ncnn::VkCompute cmd(device);
-    for (std::size_t i = 0; i < inputs.size(); ++i) {
-        const GpuInput& in = inputs[i];
-        BorrowedRange input_range(device, in.tensor);
-        ncnn::VkMat input(in.width, in.height, 3, 4u, 1, &input_range);
-        if (input.empty()) fail("input tensor range is invalid.");
+    // Records the graph from an FP32 input to an FP32 output, which target()
+    // allocates once the output shape is known.
+    const auto record = [&](ncnn::VkCompute& cmd, const ncnn::VkMat& input, const auto& target) {
         ncnn::VkMat blob = input;
         if (half) {
             // Same precision step as ncnn's own upload path.
@@ -568,14 +833,106 @@ void NcnnEngine::run_gpu(std::span<const GpuInput> inputs, const GpuOutputSink& 
         if (out.dims != output_dims || (planar && out.c * out.elempack != 1) || height < 1 || out.w < 1) {
             fail("returned unexpected output dimensions.");
         }
-        BorrowedRange output_range(device, output(i, height, out.w));
-        ncnn::Option to_caller = opt;
-        to_caller.blob_vkallocator = &output_range;
+        ncnn::Option to_target = opt;
+        const auto allocator = target(height, out.w);
+        to_target.blob_vkallocator = &*allocator;
         ncnn::VkMat unpacked;
-        device->convert_packing(out, unpacked, 1, cast_fp32, cmd, to_caller);
+        device->convert_packing(out, unpacked, 1, cast_fp32, cmd, to_target);
         if (unpacked.empty()) fail("output tensor range is too small.");
+        return unpacked;
+    };
+    const auto borrowed = [](const GpuTensor& tensor, std::size_t bytes) {
+        if (tensor.buffer == 0 || tensor.bytes < bytes) throw std::runtime_error("Vulkan tensor range is too small.");
+        return CopyCommands::Range{reinterpret_cast<VkBuffer>(tensor.buffer), tensor.offset};
+    };
+    const auto owned = [](const ncnn::VkMat& mat) {
+        return CopyCommands::Range{mat.buffer(), mat.buffer_offset()};
+    };
+
+    auto& copies = *impl_->copies;
+    (void)copies.wait(); // drops what a failed call left queued
+    for (std::size_t first = 0; first < inputs.size();) {
+        const int height = inputs[first].height, width = inputs[first].width;
+        std::size_t end = first + 1;
+        while (end < inputs.size() && inputs[end].height == height && inputs[end].width == width) ++end;
+        const std::size_t in_bytes = sizeof(float) * 3 * static_cast<std::size_t>(height) * static_cast<std::size_t>(width);
+
+        auto graph = std::find_if(impl_->graphs.begin(), impl_->graphs.end(),
+                                  [&](const RecordedGraph& g) { return g.height == height && g.width == width; });
+        bool ran = false; // the graph's output holds the result of inputs[first]
+        if (graph == impl_->graphs.end()) {
+            RecordedGraph added{height, width};
+            added.input.create(width, height, 3, 4u, 1, impl_->blob_allocator.get());
+            if (added.input.empty()) throw std::bad_alloc{};
+            // The first run is ncnn's own submission. Copy before recording,
+            // because ncnn may already submit part of a long graph then.
+            copies.copy({{borrowed(inputs[first].tensor, in_bytes), owned(added.input), in_bytes}});
+            copies.submit();
+            try {
+                const Recording recording;
+                added.owner = std::make_unique<ncnn::VkCompute>(device);
+                added.output = record(*added.owner, added.input, [&](int h, int w) {
+                    added.out_height = h;
+                    added.out_width = w;
+                    return impl_->blob_allocator.get();
+                });
+                if (added.owner->submit_and_wait() != 0) fail("GPU submission failed.");
+                added.commands = recording.commands();
+            } catch (...) {
+                (void)copies.wait();
+                throw;
+            }
+            if (!copies.wait()) fail("GPU submission failed.");
+            impl_->graphs.push_back(std::move(added));
+            graph = impl_->graphs.end() - 1;
+            ran = true;
+        }
+
+        const std::size_t out_bytes =
+            sizeof(float) * static_cast<std::size_t>(graph->out_height) * static_cast<std::size_t>(graph->out_width);
+        const auto result = [&](std::size_t i) {
+            const auto to = borrowed(output(i, graph->out_height, graph->out_width), out_bytes);
+            return CopyCommands::Copy{owned(graph->output), to, out_bytes};
+        };
+        const auto source = [&](std::size_t i) {
+            return CopyCommands::Copy{borrowed(inputs[i].tensor, in_bytes), owned(graph->input), in_bytes};
+        };
+        if (graph->commands) {
+            if (!ran) {
+                copies.copy({source(first)});
+                copies.add(graph->commands);
+            }
+            for (std::size_t i = first + 1; i < end; ++i) {
+                copies.copy({result(i - 1), source(i)});
+                copies.add(graph->commands);
+            }
+            copies.copy({result(end - 1)});
+            copies.submit();
+            if (!copies.wait()) fail("GPU submission failed.");
+        } else {
+            if (ran) {
+                copies.copy({result(first)});
+                copies.submit();
+                if (!copies.wait()) fail("GPU submission failed.");
+            }
+            // Each graph frees its working memory as it is recorded, so the
+            // next one reuses it. The barrier on every borrowed input orders
+            // the graphs.
+            const std::size_t rest = first + (ran ? 1 : 0);
+            if (rest < end) {
+                ncnn::VkCompute cmd(device);
+                for (std::size_t i = rest; i < end; ++i) {
+                    BorrowedRange range(device, inputs[i].tensor);
+                    const ncnn::VkMat input(width, height, 3, 4u, 1, &range);
+                    if (input.empty()) fail("input tensor range is invalid.");
+                    std::optional<BorrowedRange> target;
+                    (void)record(cmd, input, [&](int h, int w) { target.emplace(device, output(i, h, w)); return &*target; });
+                }
+                if (cmd.submit_and_wait() != 0) fail("GPU submission failed.");
+            }
+        }
+        first = end;
     }
-    if (cmd.submit_and_wait() != 0) fail("GPU submission failed.");
 }
 
 } // namespace okuread::vulkan

@@ -1,0 +1,59 @@
+#version 450
+// Emits the box of every component that ocr_proposal_bounds measured
+// (counterpart of proposalTall() in cuda/ocr_detect_post.cu). No score or size
+// filter: the caller decides what the boxes are evidence of.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct DetectionStatus {
+    int eligible;
+    int invalid_probability;
+    int above_threshold;
+    uint max_bits;
+};
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 1, std430) readonly buffer Components {
+    Component comps[];
+};
+
+layout(set = 0, binding = 2, std430) buffer StatusBuf {
+    DetectionStatus status;
+};
+
+layout(set = 0, binding = 3, std430) writeonly buffer Boxes {
+    ivec4 boxes[]; // (x, y, width, height)
+};
+
+layout(push_constant) uniform Params {
+    int n;
+    int max_boxes;
+} p;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.n || labels[i] != i || comps[i].u1_bits < 0) {
+        return;
+    }
+    int slot = atomicAdd(status.eligible, 1);
+    if (slot < p.max_boxes) {
+        boxes[slot] = ivec4(comps[i].u0_bits, comps[i].v0_bits,
+                            comps[i].u1_bits - comps[i].u0_bits + 1, comps[i].v1_bits - comps[i].v0_bits + 1);
+    }
+}

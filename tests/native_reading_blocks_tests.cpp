@@ -80,6 +80,46 @@ int main()
                 }
                 check(block_reading_text(page,{{monitor,{}}})==expected+OKUREAD_TEXT('\n'));
             }
+            // A backend without an ink-fit pass has only the detector's
+            // direction. It gives the same rows and never a drawn quad.
+            const auto unmeasured=[](SourceLines page) {
+                for(auto& part:page.lines)for(auto& word:part.words) {
+                    if(word.has_quad) {
+                        const auto& q=word.quad;
+                        word.reading_axis={q[2]-q[0],q[3]-q[1],std::hypot(q[6]-q[0],q[7]-q[1])};
+                    }
+                    word.has_quad=false;
+                    word.quad={};
+                    word.drawing=SourceWord::Drawing::approximate;
+                    word.reading_box=word.box;
+                }
+                return page;
+            };
+            for(const int rise:{1,-2,8,-20}) {
+                const auto measured=tilted_page(rise,std::abs(rise)<=2?18:5);
+                const auto source=unmeasured(measured);
+                const auto page=decode_source_lines(encode_source_lines(source));
+                check(block_reading_text(page,{{monitor,{}}})==block_reading_text(measured,{{monitor,{}}}));
+                for(std::size_t i=0;i<page.lines.size();++i) {
+                    const auto& word=page.lines[i].words.front();
+                    check(!word.has_quad && word.quad==std::array<float,8>{} && word.can_draw() &&
+                          word.reading_axis==source.lines[i].words.front().reading_axis &&
+                          same_monitor(word.reading_box,word.box));
+                }
+            }
+            for(const auto& broken:std::array<std::array<float,3>,4>{{
+                    {0,0,16},{70000,0,16},{54,std::numeric_limits<float>::quiet_NaN(),16},
+                    {54,0,std::numeric_limits<float>::infinity()}}}) {
+                auto page=unmeasured(tilted_page(8,1));
+                page.lines[1].words.front().reading_axis=broken;
+                bool refused=false;
+                try {
+                    (void)decode_source_lines(encode_source_lines(page));
+                } catch(const std::runtime_error&) {
+                    refused=true;
+                }
+                check(refused);
+            }
             // Even unanimous two-degree quad noise is not a tilted page
             // when the boxes still line up horizontally.
             auto upright=tilted_page(2,12);
@@ -537,6 +577,24 @@ int main()
             const auto grid=reading_blocks(badges);
             check(grid.size()==36);
             for(unsigned i=0;i<36;++i)check(grid[i].lines.front()==i);
+            // Side-by-side lists whose entries have a title above a smaller
+            // caption, on shared or slightly offset baselines. Text sizes
+            // differ only between rows, so every pane still reads down.
+            for(int panes:{3,4})for(int caption:{20,16,14})for(int shift:{0,8}) {
+                SourceLines lists;
+                std::vector<int> pane;
+                for(int entry=0;entry<5;++entry)for(int p=0;p<panes;++p)for(int part=0;part<2;++part)for(int col=0;col<2;++col) {
+                    lists.lines.push_back(line(-1900+p*460+col*230,-950+entry*90+p*shift+(part?34:0),60,part?caption:24,OKUREAD_TEXT("Item")));
+                    auto& w=lists.lines.back().words.front();
+                    w.has_colors=true;
+                    w.background=p%2?0x203050:0xf4f4f4;
+                    w.foreground=p%2?0xffffff:0;
+                    pane.push_back(p);
+                }
+                std::vector<int> order;
+                for(const auto& block:reading_blocks(lists))for(const auto i:block.lines)order.push_back(pane[i]);
+                check(order.size()==pane.size() && std::is_sorted(order.begin(),order.end()));
+            }
             // A striped table and plain paper still read row by row.
             for(bool striped:{true,false}) {
                 for(unsigned i=0;i<36;++i) {

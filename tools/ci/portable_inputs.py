@@ -14,7 +14,7 @@ import zstandard
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools/directml"))
-from prepare import PACKAGES  # noqa: E402
+from prepare import GRAPHS, PACKAGES  # noqa: E402
 from stage_models import expected_assets, verify  # noqa: E402
 
 NUGET = "https://api.nuget.org/v3-flatcontainer"
@@ -103,10 +103,10 @@ def dictionary(config):
 
 def models(folder):
     pins = json.loads((ROOT / "third_party/okuflow/scripts/uct/pins.json").read_text(encoding="utf-8"))
-    for task in ("det", "rec"):
-        pin, = (p for p in pins["models"] if p["directory"] == task + "/medium")
+    for task in GRAPHS:
+        pin, = (p for p in pins["models"] if p["directory"] == task)
         url = f"https://huggingface.co/{pin['repository']}/resolve/{pin['revision']}"
-        for name in (["inference.onnx", "inference.yml"] if task == "rec" else ["inference.onnx"]):
+        for name in (["inference.onnx", "inference.yml"] if task == "rec/medium" else ["inference.onnx"]):
             fetch(f"{url}/{name}", folder / pin["directory"] / name, pin["files"][name])
     rec = folder / "rec/medium"
     output = rec / "dictionary.bin"

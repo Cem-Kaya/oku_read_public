@@ -49,11 +49,11 @@ also checks the manifest, imports and installed file hashes.
 ## Shared offline payload
 
 Use the pinned x64 ONNX Runtime and DirectML packages under
-`<work>/deps/directml` and the Medium model sources and verified dictionary
+`<work>/deps/directml` and the Medium, Small and Tiny model sources and verified dictionary
 under `<work>/models`. The offline developer script
 `python -B tools/directml/prepare.py --sdk <work>/deps/directml --models <work>/models`
 checks the two local NuGet archives, extracts the release DLLs and notices,
-and converts the two Medium ONNX graphs to mixed precision. It needs Python
+and converts the four ONNX graphs to mixed precision. It needs Python
 with ONNX and ONNX Runtime. See the script for archive names and hashes.
 
 The shipping target stages the verified files beside the workers. Check them with
@@ -61,20 +61,19 @@ The shipping target stages the verified files beside the workers. Check them wit
 For ARM64, use `--arch arm64`, the `deps/directml-arm64` SDK and the ARM64
 runtime pins in `tools/directml/arm64.json`. Packaging verifies the shared
 assets against `tools/directml/payload.json` and checks each worker for its own model
-digests. The CPU worker uses the original FP32 models in models/det/medium
-and models/rec/medium. The DirectML worker uses both mixed precision graphs
-in models/directml. They share the Medium dictionary, ONNX Runtime and
+digests. The CPU worker uses the original FP32 models in models/det/medium,
+models/det/tiny, models/rec/medium and models/rec/small. The DirectML worker
+uses the four mixed precision graphs in models/directml. They share the Medium dictionary, ONNX Runtime and
 its dependencies, the additional Microsoft CRT file msvcp140_1.dll and
 both vendors' licenses and third-party notices
 under `licenses/`.
 
 On x64, `oku_read_vulkan_worker.exe` links ncnn statically. Stage the
 original `models/ncnn/manifest.json` and both `model.ncnn.param` and
-`model.ncnn.bin` under each of `models/ncnn/det/medium` and
-`models/ncnn/rec/medium`. Packaging checks the manifest against
-`installer/ncnn-manifest.json`, its hash in the worker and the four model
-sizes and hashes. The manifest also describes Tiny/Small conversions, which
-are excluded from this payload. Vulkan shares the Medium dictionary and
+`model.ncnn.bin` under each of `models/ncnn/det/medium`, `models/ncnn/det/tiny`,
+`models/ncnn/rec/medium` and `models/ncnn/rec/small`. Packaging checks the
+manifest against `installer/ncnn-manifest.json`, its hash in the worker and the
+eight model sizes and hashes. Vulkan shares the Medium dictionary and
 uses the system `vulkan-1.dll`. The package includes `licenses/ncnn-LICENSE.txt`
 and `vcomp140.dll` from the `Microsoft.VC*.OpenMP` directory beside the x64
 `Microsoft.VC*.CRT` directory. Pass `--openmp <directory>` to override that

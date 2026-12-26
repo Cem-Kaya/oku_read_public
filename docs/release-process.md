@@ -38,8 +38,8 @@ The release manifest describes actual local GPU evidence. GitHub-hosted CPU
 checks do not establish GPU OCR, capture, physical input, visible rendering or
 screen-reader speech. Never commit model weights or device engines. The hybrid
 MSI ships all four x64 workers. CPU and DirectML share the pinned ONNX
-Runtime. CPU uses FP32 graphs and DirectML uses mixed precision. Vulkan uses static ncnn with pinned Medium
-models, app-local OpenMP and the system Vulkan loader. All three share
+Runtime. CPU uses FP32 graphs and DirectML uses mixed precision. Vulkan uses static ncnn with pinned
+models, app-local OpenMP and the system Vulkan loader. All three ship Medium, Small and Tiny and share
 the same dictionary. Setup can skip CUDA
 downloads when the CUDA probe declines. The CUDA-only package downloads the
 pinned Medium and optional Tiny/Small models even without an attached GPU.

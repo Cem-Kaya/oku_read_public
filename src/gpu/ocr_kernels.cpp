@@ -8,6 +8,8 @@
 #include <okuread/directml/ocr_detect_init_dxil.hpp>
 #include <okuread/directml/ocr_detect_input_dxil.hpp>
 #include <okuread/directml/ocr_detect_moments_dxil.hpp>
+#include <okuread/directml/ocr_proposal_bounds_dxil.hpp>
+#include <okuread/directml/ocr_proposal_boxes_dxil.hpp>
 #include <okuread/directml/ocr_recognize_argmax_dxil.hpp>
 #include <okuread/directml/ocr_recognize_rectify_dxil.hpp>
 #include <okuread/directml/ocr_word_palette_dxil.hpp>
@@ -19,6 +21,8 @@
 #include <okuread/vulkan/spirv/ocr_detect_init_spv.hpp>
 #include <okuread/vulkan/spirv/ocr_detect_input_spv.hpp>
 #include <okuread/vulkan/spirv/ocr_detect_moments_spv.hpp>
+#include <okuread/vulkan/spirv/ocr_proposal_bounds_spv.hpp>
+#include <okuread/vulkan/spirv/ocr_proposal_boxes_spv.hpp>
 #include <okuread/vulkan/spirv/ocr_recognize_argmax_spv.hpp>
 #include <okuread/vulkan/spirv/ocr_recognize_rectify_spv.hpp>
 #include <okuread/vulkan/spirv/ocr_word_palette_spv.hpp>
@@ -60,6 +64,7 @@ struct DetectInputPush {
     int img_w, img_h, privacy_count;
     int roi_x, roi_y, roi_w, roi_h;
     int scale, divisor, out_w, out_h;
+    int tensor_w, tensor_h, dst_x, dst_y, fill;
 };
 
 struct DetectStatusGpu {
@@ -98,9 +103,10 @@ struct RectifyQuadGpu {
     int valid_width;
     int can_normalize;
     int stack_cells;
-    int reserved;
+    int column, row_first, row_slots;
+    int reserved[2];
 };
-static_assert(sizeof(RectifyQuadGpu) == 48);
+static_assert(sizeof(RectifyQuadGpu) == 64);
 
 struct RectifyPush {
     int img_w, img_h, privacy_count;
@@ -108,7 +114,7 @@ struct RectifyPush {
 };
 
 struct ArgmaxPush {
-    int steps, classes, sample_stride;
+    int steps, classes, sample_stride, logits;
 };
 
 struct DetectBoxesPush {
@@ -123,20 +129,44 @@ struct CountPush {
     int n;
 };
 
+struct InitPush {
+    int n;
+    float threshold;
+};
+
+struct ConnectPush {
+    int w, h;
+    float threshold;
+};
+
+struct ProposalBoundsPush {
+    int w, h, roi_w, roi_h;
+};
+
+struct ProposalBoxesPush {
+    int n, max_boxes;
+};
+
+constexpr float kDetectorThreshold = 0.2f;
+
 void check_detect_input(const Buffer& bgra_pixels, int img_w, int img_h, const DetectInput& tile) {
     const Rect& roi = tile.roi;
     const int scale = tile.scale, divisor = tile.divisor, out_w = tile.out_w, out_h = tile.out_h;
     if (!bgra_pixels.valid() || !tile.out_tensor || !tile.out_tensor->valid() || img_w < 1 || img_h < 1 ||
         roi.x < 0 || roi.y < 0 || roi.width < 1 || roi.height < 1 ||
-        (scale != 1 && scale != 2) || (divisor != 1 && divisor != 2 && divisor != 4) ||
-        roi.x > (img_w + divisor - 1) / divisor * scale - roi.width ||
-        roi.y > (img_h + divisor - 1) / divisor * scale - roi.height ||
-        out_w < 32 || out_h < 32 || out_w > 960 || out_h > 960 ||
-        (out_w % 32) != 0 || (out_h % 32) != 0 || roi.width > out_w || roi.height > out_h) {
+        (scale != 1 && scale != 2) || divisor < 1 || divisor > 4 ||
+        roi.x > (img_w * scale + divisor - 1) / divisor - roi.width ||
+        roi.y > (img_h * scale + divisor - 1) / divisor - roi.height ||
+        out_w < 32 || out_h < 32 || tile.full_w() > 960 || tile.full_h() > 960 ||
+        (out_w % 32) != 0 || (out_h % 32) != 0 || (tile.full_w() % 32) != 0 || (tile.full_h() % 32) != 0 ||
+        tile.x < 0 || tile.y < 0 || tile.x > tile.full_w() - out_w || tile.y > tile.full_h() - out_h ||
+        (tile.outside == DetectInput::Outside::edge && divisor != 1) ||
+        roi.width > out_w || roi.height > out_h) {
         throw std::invalid_argument("Unsupported GPU detector surface/shape.");
     }
     if (tile.tensor_offset > tile.out_tensor->size() ||
-        tile.out_tensor->size() - tile.tensor_offset < static_cast<std::uint64_t>(3) * out_w * out_h * sizeof(float)) {
+        tile.out_tensor->size() - tile.tensor_offset <
+            static_cast<std::uint64_t>(3) * tile.full_w() * tile.full_h() * sizeof(float)) {
         throw std::invalid_argument("GPU detector output tensor buffer is too small.");
     }
 }
@@ -144,13 +174,13 @@ void check_detect_input(const Buffer& bgra_pixels, int img_w, int img_h, const D
 } // namespace
 
 OcrKernels::OcrKernels(const Context& context) : ctx_(&context) {
-    palette_pipe_ = ctx_->create_compute_pipeline(code::ocr_word_palette, storage_bindings(3), sizeof(int));
+    palette_pipe_ = ctx_->create_compute_pipeline(code::ocr_word_palette, storage_bindings(3), 2 * sizeof(int));
     detect_input_pipe_ = ctx_->create_compute_pipeline(
         code::ocr_detect_input, storage_bindings(3), sizeof(DetectInputPush));
     detect_init_pipe_ = ctx_->create_compute_pipeline(
-        code::ocr_detect_init, storage_bindings(4), sizeof(CountPush));
+        code::ocr_detect_init, storage_bindings(4), sizeof(InitPush));
     detect_connect_pipe_ = ctx_->create_compute_pipeline(
-        code::ocr_detect_connect, storage_bindings(2), sizeof(Dim2Push));
+        code::ocr_detect_connect, storage_bindings(2), sizeof(ConnectPush));
     detect_moments_pipe_ = ctx_->create_compute_pipeline(
         code::ocr_detect_moments, storage_bindings(2), sizeof(Dim2Push));
     detect_axes_pipe_ = ctx_->create_compute_pipeline(
@@ -159,32 +189,33 @@ OcrKernels::OcrKernels(const Context& context) : ctx_(&context) {
         code::ocr_detect_extents, storage_bindings(2), sizeof(Dim2Push));
     detect_boxes_pipe_ = ctx_->create_compute_pipeline(
         code::ocr_detect_boxes, storage_bindings(5), sizeof(DetectBoxesPush));
+    proposal_bounds_pipe_ = ctx_->create_compute_pipeline(
+        code::ocr_proposal_bounds, storage_bindings(2), sizeof(ProposalBoundsPush));
+    proposal_boxes_pipe_ = ctx_->create_compute_pipeline(
+        code::ocr_proposal_boxes, storage_bindings(4), sizeof(ProposalBoxesPush));
     rectify_pipe_ = ctx_->create_compute_pipeline(
         code::ocr_recognize_rectify, storage_bindings(4), sizeof(RectifyPush));
     argmax_pipe_ = ctx_->create_compute_pipeline(
         code::ocr_recognize_argmax, storage_bindings(4), sizeof(ArgmaxPush));
 }
 
-std::vector<Palette> OcrKernels::palettes(const Buffer& pixels, int width, int height,
-                                           std::span<const Rect> boxes) const {
-    static_assert(sizeof(Rect) == 16 && sizeof(Palette) == 8);
-    if (boxes.empty()) return {};
+std::vector<WordInk> OcrKernels::measure_words(const Buffer& pixels, int width, int height,
+                                               std::span<const WordFrame> words) const {
+    static_assert(sizeof(WordFrame) == 32 && sizeof(WordInk) == 72);
+    if (words.empty()) return {};
     if (width <= 0 || height <= 0 || width > 32768 || height > 32768 ||
-        pixels.size() < 4ULL * width * height || boxes.size() > 65535)
-        throw std::invalid_argument("Invalid palette surface or count.");
-    for (const auto& r : boxes) {
-        if (r.width <= 0 || r.height <= 0 || r.x < 0 || r.y < 0 ||
-            r.x > width - r.width || r.y > height - r.height)
-            throw std::invalid_argument("Invalid palette bounds.");
-    }
-    auto regions = ctx_->create_storage_buffer(boxes.size_bytes(), true);
-    regions.upload(boxes.data(), boxes.size_bytes());
-    std::vector<Palette> result(boxes.size());
-    auto output = ctx_->create_storage_buffer(result.size() * sizeof(Palette), true);
-    const std::array<const Buffer*, 3> buffers{&pixels, &regions, &output};
-    ctx_->dispatch_and_wait(palette_pipe_, buffers, &width, sizeof(width),
-                            static_cast<std::uint32_t>(boxes.size()), 1, 1);
-    output.download(result.data(), result.size() * sizeof(Palette));
+        pixels.size() < 4ULL * width * height || words.size() > 65535)
+        throw std::invalid_argument("Invalid word surface or count.");
+    if (!std::ranges::all_of(words, &WordFrame::valid)) throw std::invalid_argument("Invalid word frame.");
+    auto frames = ctx_->create_storage_buffer(words.size_bytes(), true);
+    frames.upload(words.data(), words.size_bytes());
+    std::vector<WordInk> result(words.size());
+    auto output = ctx_->create_storage_buffer(result.size() * sizeof(WordInk), true);
+    const std::array<const Buffer*, 3> buffers{&pixels, &frames, &output};
+    const std::array<int, 2> size{width, height};
+    ctx_->dispatch_and_wait(palette_pipe_, buffers, size.data(), sizeof(size),
+                            static_cast<std::uint32_t>(words.size()), 1, 1);
+    output.download(result.data(), result.size() * sizeof(WordInk));
     return result;
 }
 
@@ -207,13 +238,16 @@ PrivacyBuffer OcrKernels::upload_privacy(std::span<const Rect> privacy) const {
 
 QuadBuffer OcrKernels::upload_quads(std::span<const DetectQuad> quads) const {
     if (quads.empty()) throw std::invalid_argument("No quads to upload for GPU rectification.");
+    check_rows(quads);
     std::vector<RectifyQuadGpu> gpu_quads(quads.size());
     for (std::size_t i = 0; i < quads.size(); ++i) {
         std::memcpy(gpu_quads[i].xy, quads[i].xy.data(), sizeof(gpu_quads[i].xy));
         gpu_quads[i].valid_width = quads[i].valid_width;
         gpu_quads[i].can_normalize = can_normalize_label(quads[i]) ? 1 : 0;
         gpu_quads[i].stack_cells = quads[i].stack_cells;
-        gpu_quads[i].reserved = 0;
+        gpu_quads[i].column = quads[i].column;
+        gpu_quads[i].row_first = quads[i].row_first;
+        gpu_quads[i].row_slots = quads[i].row_slots;
     }
     QuadBuffer out;
     out.buffer = ctx_->create_storage_buffer(gpu_quads.size() * sizeof(RectifyQuadGpu), host_geometry);
@@ -262,6 +296,7 @@ void OcrKernels::normalize_detect_batch(const Buffer& bgra_pixels, int img_w, in
             img_w, img_h, privacy.count,
             tile.roi.x, tile.roi.y, tile.roi.width, tile.roi.height,
             tile.scale, tile.divisor, tile.out_w, tile.out_h,
+            tile.full_w(), tile.full_h(), tile.x, tile.y, static_cast<int>(tile.outside),
         };
         const auto groups = static_cast<std::uint32_t>((tile.out_w * tile.out_h + 127) / 128);
         steps.push_back({&detect_input_pipe_, {&bgra_pixels, &privacy.buffer, tile.out_tensor},
@@ -285,13 +320,15 @@ void OcrKernels::detect_post(const Buffer& prob_map, int map_w, int map_h,
     out_quads = std::move(results.front().quads);
 }
 
-std::vector<DetectPostResult> OcrKernels::detect_post_batch(std::span<const DetectPostJob> jobs,
-                                                            int max_quads, DetectScratch* scratch) const {
+namespace {
+// Checks the maps and grows the buffers that they share. Pass 1 rewrites labels
+// and components for its whole map, and every step ends in a full compute
+// barrier, so all maps of a batch can use one scratch set.
+void prepare_post(const Context& ctx, std::span<const DetectPostJob> jobs, std::uint64_t record_bytes, DetectScratch& scratch) {
     int largest = 0;
     for (const auto& job : jobs) {
         if (!job.prob_map || !job.prob_map->valid() || job.map_w < 1 || job.map_h < 1 ||
-            job.map_w > 960 || job.map_h > 960 || job.source_w < 1 || job.source_h < 1 ||
-            max_quads < 1 || max_quads > 1024) {
+            job.map_w > 960 || job.map_h > 960 || job.source_w < 1 || job.source_h < 1) {
             throw std::invalid_argument("Unsupported GPU detector post-processing dimensions.");
         }
         const int n = job.map_w * job.map_h;
@@ -301,39 +338,102 @@ std::vector<DetectPostResult> OcrKernels::detect_post_batch(std::span<const Dete
         }
         largest = std::max(largest, n);
     }
+    const auto pixels = static_cast<std::uint64_t>(largest);
+    if (scratch.labels.size() < pixels * sizeof(int))
+        scratch.labels = ctx.create_storage_buffer(pixels * sizeof(int));
+    if (scratch.components.size() < pixels * sizeof(ComponentGpu))
+        scratch.components = ctx.create_storage_buffer(pixels * sizeof(ComponentGpu));
+    while (scratch.status.size() < jobs.size())
+        scratch.status.push_back(ctx.create_storage_buffer(sizeof(DetectStatusGpu)));
+    if (scratch.quads.size() < jobs.size()) scratch.quads.resize(jobs.size());
+    for (std::size_t i = 0; i < jobs.size(); ++i)
+        if (scratch.quads[i].size() < record_bytes) scratch.quads[i] = ctx.create_storage_buffer(record_bytes, true);
+}
+
+// Runs the recorded passes and reads the status of every map. Keeps
+// high-contention atomics device-local. One compact readback for the whole
+// batch avoids submitting a transfer for every tile.
+std::vector<DetectStatusGpu> run_post(const Context& ctx, std::span<const Context::DispatchStep> steps, std::size_t maps,
+                                      DetectScratch& scratch) {
+    std::vector<DetectStatusGpu> statuses(maps);
+    const auto bytes = maps * sizeof(DetectStatusGpu);
+    if (scratch.summary.size() < bytes) scratch.summary = ctx.create_storage_buffer(bytes, true);
+    ctx.dispatch_batch_and_wait(steps, std::span(scratch.status).first(maps), &scratch.summary);
+    scratch.summary.download(statuses.data(), bytes);
+    return statuses;
+}
+} // namespace
+
+std::vector<DetectProposals> OcrKernels::propose_batch(std::span<const DetectPostJob> jobs, float threshold,
+                                                       int max_boxes, DetectScratch* scratch) const {
+    if (max_boxes < 1 || max_boxes > 8192 || !(threshold > 0.0f && threshold < 1.0f))
+        throw std::invalid_argument("Unsupported GPU proposal limits.");
+    std::vector<DetectProposals> results(jobs.size());
+    if (jobs.empty()) return results;
+    DetectScratch local;
+    auto& shared = scratch ? *scratch : local;
+    prepare_post(*ctx_, jobs, static_cast<std::uint64_t>(max_boxes) * sizeof(Rect), shared);
+    std::vector<Context::DispatchStep> steps;
+    steps.reserve(jobs.size() * 4);
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        const auto& job = jobs[i];
+        const int n = job.map_w * job.map_h;
+        const auto groups = static_cast<std::uint32_t>((n + 127) / 128);
+        const InitPush init{n, threshold};
+        const ConnectPush connect{job.map_w, job.map_h, threshold};
+        const ProposalBoundsPush bounds{job.map_w, job.map_h, job.source_w, job.source_h};
+        const ProposalBoxesPush boxes{n, max_boxes};
+        steps.push_back({&detect_init_pipe_, {job.prob_map, &shared.labels, &shared.components, &shared.status[i]},
+                         to_bytes(init), groups, 1, 1, &shared.status[i]});
+#ifdef OKUREAD_USE_DIRECTML
+        steps.back().offsets = {job.map_offset, 0, 0, 0};
+#endif
+        steps.push_back({&detect_connect_pipe_, {&shared.labels, job.prob_map}, to_bytes(connect), groups, 1, 1, nullptr});
+#ifdef OKUREAD_USE_DIRECTML
+        steps.back().offsets = {0, job.map_offset};
+#endif
+        steps.push_back({&proposal_bounds_pipe_, {&shared.labels, &shared.components}, to_bytes(bounds), groups, 1, 1, nullptr});
+        steps.push_back({&proposal_boxes_pipe_, {&shared.labels, &shared.components, &shared.status[i], &shared.quads[i]},
+                         to_bytes(boxes), groups, 1, 1, nullptr});
+    }
+    const auto statuses = run_post(*ctx_, steps, jobs.size(), shared);
+    for (std::size_t i = 0; i < jobs.size(); ++i) {
+        auto& out = results[i];
+        out.overflow = statuses[i].eligible > max_boxes;
+        out.invalid_probability = statuses[i].invalid_probability != 0;
+        out.boxes.resize(static_cast<std::size_t>(std::clamp(statuses[i].eligible, 0, max_boxes)));
+        if (!out.boxes.empty()) shared.quads[i].download(out.boxes.data(), out.boxes.size() * sizeof(Rect));
+    }
+    return results;
+}
+
+std::vector<DetectPostResult> OcrKernels::detect_post_batch(std::span<const DetectPostJob> jobs,
+                                                            int max_quads, DetectScratch* scratch) const {
+    if (max_quads < 1 || max_quads > 1024) throw std::invalid_argument("Unsupported GPU detector quad limit.");
     std::vector<DetectPostResult> results(jobs.size());
     if (jobs.empty()) return results;
-
-    // Pass 1 rewrites labels and components for its whole map, and every step
-    // ends in a full compute barrier, so maps can share one scratch set.
     DetectScratch local;
-    auto& [labels, comps, summary, status_bufs, quad_bufs] = scratch ? *scratch : local;
-    const auto pixels = static_cast<std::uint64_t>(largest);
-    if (labels.size() < pixels * sizeof(int))
-        labels = ctx_->create_storage_buffer(pixels * sizeof(int));
-    if (comps.size() < pixels * sizeof(ComponentGpu))
-        comps = ctx_->create_storage_buffer(pixels * sizeof(ComponentGpu));
-    while (status_bufs.size() < jobs.size()) status_bufs.push_back(ctx_->create_storage_buffer(sizeof(DetectStatusGpu)));
-    if (quad_bufs.size() < jobs.size()) quad_bufs.resize(jobs.size());
-    const auto quad_bytes = static_cast<std::uint64_t>(max_quads) * sizeof(EmittedQuadGpu);
+    auto& shared = scratch ? *scratch : local;
+    prepare_post(*ctx_, jobs, static_cast<std::uint64_t>(max_quads) * sizeof(EmittedQuadGpu), shared);
+    auto& [labels, comps, summary, status_bufs, quad_bufs] = shared;
     std::vector<Context::DispatchStep> steps;
     steps.reserve(jobs.size() * 6);
     for (std::size_t index = 0; index < jobs.size(); ++index) {
         const auto& job = jobs[index];
         const Buffer& status_buf = status_bufs[index];
-        auto& quads_buf = quad_bufs[index];
-        if (quads_buf.size() < quad_bytes)
-            quads_buf = ctx_->create_storage_buffer(quad_bytes, true);
+        const Buffer& quads_buf = quad_bufs[index];
         const int n = job.map_w * job.map_h;
         const auto groups = static_cast<std::uint32_t>((n + 127) / 128);
         const CountPush count_push{n};
+        const InitPush init_push{n, kDetectorThreshold};
+        const ConnectPush connect_push{job.map_w, job.map_h, kDetectorThreshold};
         const Dim2Push dim_push{job.map_w, job.map_h};
         const DetectBoxesPush boxes_push{job.map_w, job.map_h, job.source_w, job.source_h, max_quads};
-        steps.push_back({&detect_init_pipe_, {job.prob_map, &labels, &comps, &status_buf}, to_bytes(count_push), groups, 1, 1, &status_buf});
+        steps.push_back({&detect_init_pipe_, {job.prob_map, &labels, &comps, &status_buf}, to_bytes(init_push), groups, 1, 1, &status_buf});
 #ifdef OKUREAD_USE_DIRECTML
         steps.back().offsets = {job.map_offset, 0, 0, 0};
 #endif
-        steps.push_back({&detect_connect_pipe_, {&labels, job.prob_map}, to_bytes(dim_push), groups, 1, 1, nullptr});
+        steps.push_back({&detect_connect_pipe_, {&labels, job.prob_map}, to_bytes(connect_push), groups, 1, 1, nullptr});
 #ifdef OKUREAD_USE_DIRECTML
         steps.back().offsets = {0, job.map_offset};
 #endif
@@ -345,13 +445,7 @@ std::vector<DetectPostResult> OcrKernels::detect_post_batch(std::span<const Dete
         steps.back().offsets = {job.map_offset, 0, 0, 0, 0};
 #endif
     }
-    // Keep high-contention atomics device-local. One compact readback for
-    // the entire batch avoids submitting a transfer for every tile.
-    std::vector<DetectStatusGpu> statuses(jobs.size());
-    const auto bytes = statuses.size() * sizeof(DetectStatusGpu);
-    if (summary.size() < bytes) summary = ctx_->create_storage_buffer(bytes, true);
-    ctx_->dispatch_batch_and_wait(steps, std::span(status_bufs).first(jobs.size()), &summary);
-    summary.download(statuses.data(), bytes);
+    const auto statuses = run_post(*ctx_, steps, jobs.size(), shared);
 
     for (std::size_t i = 0; i < jobs.size(); ++i) {
         const auto& gpu_status = statuses[i];
@@ -427,7 +521,7 @@ void OcrKernels::decode_argmax(const Buffer& probs, int samples, int steps, int 
 }
 
 ArgmaxResult OcrKernels::decode_argmax(const Buffer& probs, int samples, int steps, int classes,
-                                       std::size_t sample_stride, ArgmaxScratch* scratch) const {
+                                       std::size_t sample_stride, ArgmaxScratch* scratch, bool logits) const {
     if (!probs.valid() || samples < 1 || samples > 32 || steps < 1 || steps > 1024 ||
         classes < 1 || classes > 32768) {
         throw std::invalid_argument("Unsupported GPU CTC argmax shape.");
@@ -448,7 +542,7 @@ ArgmaxResult OcrKernels::decode_argmax(const Buffer& probs, int samples, int ste
     for (auto* buffer : {&ids_buf, &scores_buf, &space_buf})
         if (buffer->size() < bytes) *buffer = ctx_->create_storage_buffer(bytes, true);
 
-    const ArgmaxPush push{steps, classes, static_cast<int>(sample_stride)};
+    const ArgmaxPush push{steps, classes, static_cast<int>(sample_stride), logits ? 1 : 0};
     const std::array<const Buffer*, 4> buffers{&probs, &ids_buf, &scores_buf, &space_buf};
     ctx_->dispatch_and_wait(argmax_pipe_, buffers, &push, sizeof(push),
                             static_cast<std::uint32_t>(steps), static_cast<std::uint32_t>(samples), 1);

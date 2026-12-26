@@ -205,6 +205,25 @@ int main() {
             check(word.can_draw() && !word.has_quad && word.approximate,"An unfitted literal gets flat drawing without source-fit authority");
         check(!snapshot.pages[0].words[0].geometry_valid && !snapshot.pages[0].words[0].ink_fitted,"Approximate export leaves raw OCR authority unchanged");
         const auto encoded=encode_app_stdout(snapshot);check(encoded.code==0,"Approximate source keeps complete OAN1 output");
+        // The detector's direction orders text only when no pass fitted ink.
+        auto rising=first;rising.utf8="Rising";rising.line=2;rising.quad={20,140,140,100,150,130,30,170};
+        const auto axes=[&](const Snapshot& page,bool retain,bool keep_quad) {
+            unsigned count{};
+            for(const auto& line:export_source_lines(page,true,retain,keep_quad).batch.lines)for(const auto& word:line.words)
+                if(word.reading_axis[2]>0) {
+                    ++count;
+                    check(!word.has_quad && word.is_approximate(),"A detector direction never carries drawing geometry");
+                    if(word.text==OKUREAD_TEXT("Rising"))
+                        check(word.reading_axis[0]==120 && word.reading_axis[1]==-40 && std::abs(word.reading_axis[2]-std::hypot(10.F,30.F))<1e-3F,
+                              "A detector direction follows the top edge and the height of the word");
+                }
+            return count;
+        };
+        const auto loose=decode_ok(payload({first,rising}));
+        check(axes(loose,true,false)==2,"A page without fitted ink exports every detector direction");
+        check(axes(loose,false,false)==0 && axes(loose,true,true)==0,"Strict and quad-preserving exports carry no detector direction");
+        auto fitted=first;fitted.utf8="Fitted";fitted.flags=8;fitted.line=3;fitted.quad={20,200,140,200,140,230,20,230};
+        check(axes(decode_ok(payload({first,rising,fitted})),true,false)==0,"One fitted word keeps the measured reading order");
         // Origins include uncertain words that never enter the overlap scan.
         auto uncertain=first;uncertain.confidence=.1F;uncertain.line=2;
         auto distant=first;distant.utf8="Distant";distant.line=3;distant.quad={20,120,140,120,140,150,20,150};

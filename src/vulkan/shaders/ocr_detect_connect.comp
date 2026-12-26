@@ -15,15 +15,16 @@ layout(set = 0, binding = 1, std430) readonly buffer ProbMap {
     float prob[];
 };
 
-bool member(int i) {
-    float value = prob[i];
-    return value > 0.2 && !isinf(value) && !isnan(value);
-}
-
 layout(push_constant) uniform Params {
     int w;
     int h;
+    float threshold;
 } p;
+
+bool member(int i) {
+    float value = prob[i];
+    return value > p.threshold && !isinf(value) && !isnan(value);
+}
 
 int find_root(int i) {
     int next = atomicOr(labels[i], 0);

@@ -46,6 +46,10 @@ struct SourceWord {
     // Reading position of a displaced best-effort drawing: the source box it
     // was recognized at. Grouping uses it; drawing keeps `box`. Zero = none.
     SourceBox reading_box{};
+    // Reading only: the top edge (x, y) and the height of a word whose ink no
+    // pass measured, as the detector framed it. It orders tilted text and never
+    // places a drawing. Zero height = none.
+    std::array<float,3> reading_axis{};
     LetterBands letters;
     bool seeded_bands{};
     // Round 8, decision 0026 amended: the seeded ink mask and the background

@@ -68,23 +68,30 @@ class PageOrder {
         return false;
     }
 
+    // Visit the cells of two columns that share a row. Each row can support
+    // only one match in its neighbour.
+    template<class Visit>
+    void shared_rows(const Column& a,const Column& b,Visit visit) const {
+        std::size_t i{},j{};
+        while(i<a.ids.size() && j<b.ids.size()) {
+            const auto& l=rows[a.ids[i]];
+            const auto& r=rows[b.ids[j]];
+            const auto delta=l.centre()-r.centre();
+            if(std::abs(delta)<=std::min(l.box.height,r.box.height)) { visit(l,r);++i;++j; }
+            else if(delta<0)++i;
+            else ++j;
+        }
+    }
+
     // A common row rhythm across a gutter usually means cells in a table.
-    // Each row can support only one match in its neighbour.
     bool separate(const Column& a,const Column& b,std::int64_t gap) const {
         const auto h=std::max(a.height,b.height);
         if(gap<std::min(a.height,b.height) ||
            std::min(a.bottom,b.bottom)-std::max(a.top,b.top)<3LL*h)return false;
         if(a.prose && b.prose && gap>=3LL*h)return true;
         if(std::min(a.ids.size(),b.ids.size())<4)return false;
-        std::size_t i{},j{},aligned{};
-        while(i<a.ids.size() && j<b.ids.size()) {
-            const auto& l=rows[a.ids[i]];
-            const auto& r=rows[b.ids[j]];
-            const auto delta=l.centre()-r.centre();
-            if(std::abs(delta)<=std::min(l.box.height,r.box.height)) { ++aligned;++i;++j; }
-            else if(delta<0)++i;
-            else ++j;
-        }
+        std::size_t aligned{};
+        shared_rows(a,b,[&](const auto&,const auto&){++aligned;});
         const auto count=std::min(a.ids.size(),b.ids.size());
         if(aligned*2>count && aligned*2>=std::max(a.ids.size(),b.ids.size()))return false;
         // When one label crosses a column gap, the projection can merge
@@ -124,6 +131,7 @@ class PageOrder {
         std::vector<std::int64_t> list_cuts;
         std::uint32_t paper=ReadingRow::unknown;
         unsigned columns{},mixed_columns{},total_columns{};
+        std::size_t shared{},unequal{};
         bool lists=true;
         Column prior{};
         std::int64_t widest{},cut{},right{};
@@ -165,6 +173,11 @@ class PageOrder {
                         else list_cuts.push_back(cut);
                         columns=0;
                     }
+                    // Neighbours within one pane.
+                    if(columns)shared_rows(prior,current,[&](const auto& l,const auto& r){
+                        ++shared;
+                        unequal+=2LL*std::max(l.box.height,r.box.height)>=3LL*std::min(l.box.height,r.box.height);
+                    });
                     if(!columns)paper=current.paper;
                     ++columns;
                     prior=current;widest=0;
@@ -172,10 +185,12 @@ class PageOrder {
             }
             start=end;
         }
-        // A grid of badges can use a different background for each
-        // group of columns. When most columns mix text sizes, rely on
-        // the baseline evidence above instead of colour grouping alone.
-        if(lists && columns>=2 && list_cuts.size()>=2 && mixed_columns*2<=total_columns)return list_cuts;
+        // A grid of badges can use a different background for each group
+        // of columns. Its text sizes vary down the columns and also between
+        // neighbours on a row. Then rely on the baseline evidence above.
+        // A list with titles and captions varies only from row to row.
+        const bool badges=mixed_columns*2>total_columns && unequal*4>=shared;
+        if(lists && columns>=2 && list_cuts.size()>=2 && !badges)return list_cuts;
         return cuts;
     }
 

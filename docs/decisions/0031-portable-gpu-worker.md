@@ -40,7 +40,9 @@ The frame stays alive through
 the source copy. Preload uses monitor dimensions to compile the matching
 detector tile and an initial recognition graph. It starts no capture or
 inference. Cold graph compilation counts toward page latency and is excluded
-from the pacing sample used to size later batches.
+from the pacing sample used to size later batches. Preload also compiles the
+Tiny detector for screens of four or more double-scale tiles and both
+recognizers.
 
 The pipelines share page tiling, detection, retry, width grouping, token
 decoding and color estimation in `src/gpu`. The build compiles the same GLSL
@@ -52,6 +54,127 @@ path reuses page scratch and reads back compact status, boxes, tokens and
 optional palettes. Reading remains independent of drawing eligibility.
 Estimated colors permit approximate drawing without granting ink-fit or
 flat-background authority.
+
+### Reading order without an ink fit
+
+TensorRT fits the ink of every word. The portable pipelines had only the
+detector's box, which is about twice as tall as its letters. Row, gap and size
+rules therefore merged neighboring lines. Many small or tilted words also had
+no paper color to separate two panes, and tilted words lost their direction.
+
+One pass now samples each word in its own rotated frame. It returns ink and
+paper colors and the rows that hold ink (`ocr_word_palette.comp`, with the same
+steps in `src/cpu/kernels.cpp`). The box then shrinks to the ink height. Words
+within one pixel of a privacy mask are skipped. If no word of a snapshot has
+fitted ink, the source-lines packet also carries the detector's direction.
+Reading order alone uses it. Neither value permits replacement drawing.
+A fixed smaller box was tried instead. It made the color suite much worse.
+
+All 31 generated suites, one read per page: 792 pages with 61,109 reference
+words. Word edits include words in the wrong order. RTX 4090.
+
+| Backend | Word edits | Character edits | Exact pages | Intact panels |
+| --- | ---: | ---: | ---: | ---: |
+| DirectML before | 18,805 | 67,011 | 417 | 286 of 503 |
+| DirectML after | 5,077 | 16,778 | 506 | 457 of 503 |
+| Vulkan before | 19,034 | 67,800 | 420 | 285 of 503 |
+| Vulkan after | 5,094 | 16,990 | 509 | 457 of 503 |
+| TensorRT, unchanged | 3,690 | 12,520 | 526 | 490 of 503 |
+
+Missing words hardly changed on DirectML (1,574 to 1,564), so the gain is
+reading order. A few suites got worse on DirectML: stress-4 (54 to 76 edits),
+user-hard (1,102 to 1,118), refresh-ultrawide (20 to 28) and core (19 to 24).
+The CPU worker ran five complete suites after the change and was within seven
+word edits of DirectML on each. It has no measurement from before the change.
+The next section has later totals for all three backends.
+
+Speed on 83 pages with seven shuffled warm reads per page: the median paired
+speed ratio of the new DirectML build over the old one was 0.999. A copy of
+the old build gave 1.003, so the pass has no measurable cost.
+
+### Tiny and Small models
+
+The portable pipelines read every page at double scale with the Medium detector
+and every label with the Medium recognizer, one label per row. They now follow
+the TensorRT policy (`src/gpu/ocr_pipeline.cpp`, `src/prototype/large_type.hpp`):
+
+- On screens of four or more double-scale tiles, Tiny first marks where to
+  expect text. Medium then reads the page at its own scale, or at two thirds of
+  it if the text is large.
+- `NativeTrial` compares the detections with Tiny's marks. If more than nine
+  percent of the labels are missing, the page is read again at the next larger
+  scale. A few missing labels are read close up instead.
+- Labels share recognizer rows of 1024 columns. Small reads text of up to 48
+  pixels. Medium repeats the labels that Small read with doubt.
+
+All three workers always use these models, whatever the Extra models setting
+says. That setting belongs to the optional CUDA downloads.
+
+DirectML compiles a graph with several hundred MiB for every tensor shape, so
+it needs a few shapes that repeat:
+
+- The tiles of a pass share one shape, and white fills the rest.
+- If a screen has several tiles along both axes, double scale reuses the graph
+  for the screen's own scale, with more and smaller tiles. With a shape for
+  each pass, a 5120×1440 page that needed all three passes compiled its graphs
+  again on every read and took 886 ms instead of 407 ms.
+- Rows always run in calls of four. Up to four labels go straight to Medium,
+  because one call reads them all.
+
+A shape shared by all passes was also tried. It moved the tile edges on common
+screens and lost words there, for example 24 word edits instead of 3 on the
+refresh suite.
+
+On Vulkan, ncnn waited for the GPU twice inside every recognizer graph, as a
+workaround for NVIDIA in its attention layer. The worker now spells attention
+out with other layers over the same verified weights. It records the commands
+once per page and shape, and submits them again for further tiles and rows. The
+recognizer's final softmax moved into the token shader, which only needs the best
+class of every step.
+
+The same 792 pages, one read per page, RTX 4090:
+
+| Backend | Word edits | Missing | False | Character edits | Exact pages | Intact panels |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| DirectML before | 5,077 | 1,564 | 1,376 | 16,778 | 506 | 457 of 503 |
+| DirectML after | 4,304 | 1,371 | 961 | 15,170 | 537 | 453 of 503 |
+| Vulkan before | 5,094 | 1,568 | 1,404 | 16,990 | 509 | 457 of 503 |
+| Vulkan after | 4,516 | 1,308 | 914 | 16,189 | 533 | 464 of 503 |
+| TensorRT | 3,688 | 1,045 | 1,162 | 12,515 | 526 | 490 of 503 |
+
+"Before" is the pipeline of the previous section. Some suites got worse with
+both backends. Dense grids of tiny numbers and labels lose more words, about as
+many as with TensorRT: numeric 102 to 148 missing on DirectML and small-desktop
+15 to 44. The recognition suite went from 475 to 684 word edits, nearly all on
+one page whose columns are now read in another order. Three complete suites on
+the CPU worker (core, mixed-scale and slanted-lines) went from 38 to 26 word
+edits.
+
+Warm time per page against release 0.2.39, mean of the page medians. The builds
+take turns page by page in random order. A second copy of the new build came
+within 3 ms on every suite, except 4 ms on mixed-scale.
+
+| Suite | DirectML 0.2.39 | DirectML | Vulkan 0.2.39 | Vulkan |
+| --- | ---: | ---: | ---: | ---: |
+| desktop | 210.1 ms | 71.6 ms | 841.7 ms | 132.2 ms |
+| screens | 273.8 ms | 50.1 ms | 256.9 ms | 91.0 ms |
+| small-desktop | 140.5 ms | 62.8 ms | | |
+| tables | 113.7 ms | 37.4 ms | | |
+| refresh-ultrawide | 288.6 ms | 72.9 ms | | |
+| recognition | 126.2 ms | 61.4 ms | | |
+| numeric | 173.4 ms | 88.5 ms | 1,222.6 ms | 154.6 ms |
+| user-hard | 141.6 ms | 141.9 ms | 553.8 ms | 179.0 ms |
+| charts | 44.9 ms | 46.3 ms | | |
+| challenges, small images | 16.7 ms | 20.4 ms | | |
+| core, small images | 17.7 ms | 18.5 ms | 49.9 ms | 31.2 ms |
+
+DirectML and Vulkan sampled different pages of a suite, so compare within a
+backend. Images with a few labels can take up to about 4 ms longer on DirectML,
+because Medium repeats some of what Small read. The first read of a page that
+falls back to another scale also waits for more graphs: numeric took 1,090 ms
+instead of 490 ms once. GPU memory of the process stayed below the 1536 MiB
+default budget after every read. The CPU worker reads a page of the desktop
+suite in 5.6 s instead of 14.7 s.
 
 ## Windows CPU and Vulkan
 
@@ -78,9 +201,9 @@ The ARM64 ZIP uses native ARM64 binaries. The x64 ZIP omits NVIDIA SDKs.
 
 ## CPU implementation selection
 
-Windows and Linux CPU workers share the original, verified FP32 Medium
-graphs. The ONNX Runtime CPU provider selects inference kernels. The token
-decoder independently selects a row scanner. Native x64 keeps a baseline
+Windows and Linux CPU workers share the original, verified FP32 graphs of the
+Medium, Small and Tiny models. The ONNX Runtime CPU provider selects inference
+kernels. The token decoder independently selects a row scanner. Native x64 keeps a baseline
 SSE2 build with separate AVX2 and AVX-512 translation units. Runtime selection
 checks CPU and OS state. ARM64 uses Neon. Other architectures can use the
 scalar reference. The vector paths preserve first-index ties and reject
@@ -98,8 +221,9 @@ accuracy and instruction samples on the target machine.
 ## Linux CPU worker
 
 The Arch presets build a standalone CPU worker against onnxruntime-cpu.
-It uses original, hash-pinned Medium detector and recognizer ONNX files
-and the shared dictionary. No Vulkan device or loader is required.
+It uses original, hash-pinned ONNX files of the Medium and Tiny detectors and
+the Medium and Small recognizers, and the shared dictionary. No Vulkan device or
+loader is required.
 On Linux the worker and tests operate on generated offscreen input.
 Live Wayland capture and UI integration remain part of the Linux port.
 Run tools/wsl.ps1 -Preset linux-cpu to check the worker. With models in
@@ -191,11 +315,11 @@ environment with NumPy 1.26.4, onnx 1.24.0 and onnxruntime-directml 1.24.4.
 - [Microsoft.ML.OnnxRuntime.DirectML 1.24.4](https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg) as `microsoft.ml.onnxruntime.directml.zip`
 - [Microsoft.AI.DirectML 1.15.4](https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg) as `microsoft.ai.directml.zip`
 
-Supply the pinned Medium detector and recognizer at
-`.work/models/{det,rec}/medium/inference.onnx` and the Medium dictionary at
-`.work/models/rec/medium/dictionary.bin`. The offline preparation step
-checks package and source hashes, converts the two models and checks the
-output against `tools/directml/payload.json`. Staging verifies all files.
+Supply the pinned detectors at `.work/models/det/{medium,tiny}/inference.onnx`,
+the recognizers at `.work/models/rec/{medium,small}/inference.onnx` and the
+Medium dictionary at `.work/models/rec/medium/dictionary.bin`. The offline
+preparation step checks package and source hashes, converts the four models and
+checks the output against `tools/directml/payload.json`. Staging verifies all files.
 
 ```powershell
 python -B tools/directml/prepare.py

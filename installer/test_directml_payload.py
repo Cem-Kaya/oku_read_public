@@ -16,7 +16,7 @@ class DirectMLPackageTests(unittest.TestCase):
     def test_worker_pins_and_staging(self):
         assets = expected_assets()
         ncnn = build_msi.ncnn_assets()
-        hashes = [assets[f"models/directml/{task}.onnx"][1].encode("ascii") for task in ("det", "rec")]
+        hashes = [assets[path][1].encode("ascii") for path in build_msi.DIRECTML_GRAPHS]
         cpu_hashes = [assets[path][1].encode("ascii") for path in build_msi.CPU_GRAPHS]
         workers = {build_msi.DIRECTML_WORKER: b"\0".join(hashes), build_msi.CPU_WORKER: b"\0".join(cpu_hashes),
                    build_msi.VULKAN_WORKER: ncnn[build_msi.NCNN_MANIFEST][1].encode("ascii")}

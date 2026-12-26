@@ -1,0 +1,62 @@
+#version 450
+// Upright bounds of the connected components that ocr_detect_init and
+// ocr_detect_connect labelled on a proposer's map (counterpart of
+// proposalBounds() in cuda/ocr_detect_post.cu). Initialization left positive
+// bits in the minimum fields and negative bits in the maximum fields, so they
+// also work as integers here.
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+struct Component {
+    int n;
+    float score;
+    uint x_lo, x_hi;
+    uint y_lo, y_hi;
+    uint xx_lo, xx_hi;
+    uint yy_lo, yy_hi;
+    uint xy_lo, xy_hi;
+    float c, s;
+    int u0_bits, u1_bits, v0_bits, v1_bits;
+    int pad0, pad1;
+};
+
+layout(set = 0, binding = 0, std430) buffer Labels {
+    int labels[];
+};
+
+layout(set = 0, binding = 1, std430) coherent buffer Components {
+    Component comps[];
+};
+
+layout(push_constant) uniform Params {
+    int w;
+    int h;
+    int roi_w; // the rest of the map is padding
+    int roi_h;
+} p;
+
+int find_root(int i) {
+    int next = atomicOr(labels[i], 0);
+    while (next != i) {
+        i = next;
+        next = atomicOr(labels[i], 0);
+    }
+    return i;
+}
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    if (i >= p.w * p.h || atomicOr(labels[i], 0) < 0) {
+        return;
+    }
+    int x = i % p.w;
+    int y = i / p.w;
+    if (x >= p.roi_w || y >= p.roi_h) {
+        return;
+    }
+    int r = find_root(i);
+    atomicMin(comps[r].u0_bits, x);
+    atomicMax(comps[r].u1_bits, x);
+    atomicMin(comps[r].v0_bits, y);
+    atomicMax(comps[r].v1_bits, y);
+}

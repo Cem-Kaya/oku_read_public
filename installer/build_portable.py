@@ -25,10 +25,10 @@ def portable_files(arch):
 
 def write_guide(payload, arch):
     offline = OFFLINE_NOTICE if arch == "x64" else (
-        "The included Medium models support ONNX Runtime on CPU or DirectML.\n")
+        "The included models support ONNX Runtime on CPU or DirectML.\n")
     (payload.root / "licenses/NOTICE.txt").write_text(
         "OkuRead\nGPL-3.0-only with an NVIDIA linking exception or a separate commercial license.\n"
-        + PRODUCT_LINKS + "\nLocal whole-screen OCR using PaddleOCR PP-OCRv6 Medium.\n" + offline
+        + PRODUCT_LINKS + "\nLocal whole-screen OCR using PaddleOCR PP-OCRv6 Medium, Small and Tiny.\n" + offline
         + "Microsoft Visual C++ runtime terms are included separately.\n",
         encoding="utf-8", newline="\r\n")
     payload.record("licenses/NOTICE.txt")

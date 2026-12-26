@@ -39,6 +39,17 @@ inline bool has_source_box(const SourceWord& word) {
     return word.is_approximate() && word.reading_box.width>0 && word.reading_box.height>0;
 }
 inline SourceBox source_box(const SourceWord& word) { return has_source_box(word)?word.reading_box:word.box; }
+// The direction and height of a word's text: from its measured quad, or from
+// the detector on a page that no pass measured (reading_axis).
+struct TextFrame { double dx{},dy{},length{},height{};bool known{}; };
+inline TextFrame text_frame(const SourceWord& word) {
+    double dx=word.reading_axis[0],dy=word.reading_axis[1],height=word.reading_axis[2];
+    if(word.has_quad) {
+        const auto& q=word.quad;
+        dx=q[2]-q[0];dy=q[3]-q[1];height=std::hypot(q[6]-q[0],q[7]-q[1]);
+    } else if(height<=0)return {};
+    return {dx,dy,std::hypot(dx,dy),height,true};
+}
 // A clipped one-letter reread can land beside the measured word even when
 // its mask is part of that word's last letter. Require the same suffix,
 // an exact shared right edge and independently measured ink on both sides.
@@ -150,16 +161,14 @@ struct LabelAxis {
     double across(SourceBox b) const { return x*(b.y+.5*b.height)-y*(b.x+.5*b.width); }
 };
 inline LabelAxis label_axis(const SourceWord& word) {
-    if(!word.has_quad)return {};
-    const auto& q=word.quad;
-    const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy);
+    const auto [dx,dy,length,height,known]=text_frame(word);
+    if(!known)return {};
+    const bool measured=word.has_quad && word.drawing!=SourceWord::Drawing::unfitted_ink;
     // A locally straight part of a curved detection can have the same
     // upright or downward axis as the rest of a vertical label.
-    if(dx>=0 && word.drawing!=SourceWord::Drawing::tilted &&
-       word.drawing!=SourceWord::Drawing::unfitted_ink &&
+    if(dx>=0 && measured && word.drawing!=SourceWord::Drawing::tilted &&
        !(word.drawing==SourceWord::Drawing::curved && orientation::near_vertical(dx,dy)))return {};
-    const double height=std::hypot(q[6]-q[0],q[7]-q[1]);
-    const double min_length=word.drawing==SourceWord::Drawing::unfitted_ink?2.0:.5*height;
+    const double min_length=measured?.5*height:2.0;
     if(height<4 || length<min_length || (dx>=0 && std::abs(dy)<.25*length))return {};
     return {dx/length,dy/length,height};
 }
@@ -186,9 +195,8 @@ inline bool near_identical(text_view a,text_view b) {
 // words, whose boxes stay inside their line, never qualify, nor does a word
 // that rises by less than half its height.
 inline bool beside_tilted_line(SourceBox box,text_view text,const SourceWord& word,text_view peer) {
-    if(!word.has_quad || word.drawing==SourceWord::Drawing::curved || text.empty() || peer.empty())return false;
-    const auto& q=word.quad;
-    const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy),height=std::hypot(q[6]-q[0],q[7]-q[1]);
+    const auto [dx,dy,length,height,known]=text_frame(word);
+    if(!known || word.drawing==SourceWord::Drawing::curved || text.empty() || peer.empty())return false;
     if(height<4 || std::abs(dy)<.5*height || std::abs(dx)<.5*height)return false;
     const LabelAxis axis{dx/length,dy/length,height};
     // Neighbouring lines measured at least .99 of the height apart. A loose
@@ -280,11 +288,10 @@ struct TiltedBlock {
 inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std::size_t>& ids) {
     std::vector<double> slopes,heights;
     for(const auto i:ids)for(const auto& word:source.lines[i].words) {
-        if(!word.has_quad)continue;
-        const auto& q=word.quad;
-        const double dx=q[2]-q[0],dy=q[3]-q[1],h=std::hypot(q[6]-q[0],q[7]-q[1]);
-        if(std::hypot(dx,dy)>=1.5*h)slopes.push_back(dy/dx);
-        heights.push_back(h);
+        const auto text=text_frame(word);
+        if(!text.known)continue;
+        if(text.length>=1.5*text.height)slopes.push_back(text.dy/text.dx);
+        heights.push_back(text.height);
     }
     if(slopes.size()<3)return {};
     const auto median=[](auto& values) {
@@ -298,10 +305,9 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
     std::vector<Word> words;
     for(const auto i:ids)for(const auto& word:source.lines[i].words) {
         const auto b=source_box(word);
-        if(word.has_quad) {
-            const auto& q=word.quad;
-            const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy);
-            const double turn=std::abs(dx*axis.y-dy*axis.x),tall=std::hypot(q[6]-q[0],q[7]-q[1]);
+        const auto [dx,dy,length,tall,known]=text_frame(word);
+        if(known) {
+            const double turn=std::abs(dx*axis.y-dy*axis.x);
             // Bound angular disagreement independently of the length of the
             // word. The angle of a short word is noise, so only bound how far
             // its end leaves the row.
@@ -311,7 +317,7 @@ inline TiltedBlock tilted_block(const SourceLines& source,const std::vector<std:
         // up to its height at 45 degrees. A reported card in a script face
         // needs that extra room: its words stand further apart than 1.2h.
         words.push_back({i,axis.along(b),axis.across(b),
-                         .5*(x*b.width+std::abs(axis.y)*b.height),word.has_quad});
+                         .5*(x*b.width+std::abs(axis.y)*b.height),known});
     }
     std::sort(words.begin(),words.end(),[](auto a,auto b){return a.across<b.across;});
     std::vector<std::size_t> assigned(source.lines.size());
@@ -371,11 +377,10 @@ inline std::vector<TiltedBlock> tilted_blocks(const SourceLines& source,const st
         for(const auto& word:source.lines[i].words) {
             const auto b=source_box(word);
             bounds[i]=bounds[i].width?united(bounds[i],b):b;
-            if(word.is_approximate())continue;
-            const auto& q=word.quad;
-            const double dx=q[2]-q[0],dy=q[3]-q[1],length=std::hypot(dx,dy),height=std::hypot(q[6]-q[0],q[7]-q[1]);
+            const auto [dx,dy,length,height,known]=text_frame(word);
+            if(word.is_approximate() && !known)continue;
             const bool level=std::abs(dy)<.01*length;
-            if(!word.has_quad || word.drawing==SourceWord::Drawing::curved ||
+            if(!known || word.drawing==SourceWord::Drawing::curved ||
                dx<=.25*length || height<4 || (level && length>=1.5*height)) {
                 seen[i]=true;
                 break;

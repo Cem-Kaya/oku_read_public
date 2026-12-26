@@ -9,9 +9,11 @@
 #include "ncnn_engine.hpp"
 #endif
 #include "ocr_kernels.hpp"
+#include "large_type.hpp"
 #include "ocr_word.hpp"
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -63,7 +65,7 @@ struct OcrCancelled : std::runtime_error {
 
 #ifdef OKUREAD_USE_ORT
 struct OcrPipelineConfig {
-    std::filesystem::path detector, recognizer, dictionary;
+    std::filesystem::path detector, tiny_detector, recognizer, small_recognizer, dictionary;
     unsigned budget_mib{1536};
 #ifdef OKUREAD_USE_CPU
     unsigned threads{}; // zero selects the bounded multicore default
@@ -71,6 +73,12 @@ struct OcrPipelineConfig {
 };
 
 #else
+struct NcnnModelFiles {
+    std::filesystem::path param, bin;
+    std::string param_sha256, bin_sha256;
+    std::uint64_t param_bytes{}, bin_bytes{};
+};
+
 struct OcrPipelineConfig {
     std::filesystem::path det_param;
     std::filesystem::path det_bin;
@@ -87,6 +95,11 @@ struct OcrPipelineConfig {
     std::uint64_t det_bin_bytes{};
     std::uint64_t rec_param_bytes{};
     std::uint64_t rec_bin_bytes{};
+    // Reads small text first. Without it, the recognizer above reads everything.
+    NcnnModelFiles small_recognizer;
+    // Finds text regions first, to read a page at its own scale where that is
+    // enough. Without it, every page is read at double scale.
+    NcnnModelFiles tiny_detector;
     bool allow_unpinned_models{false};
     DevicePreference vulkan_preference{DevicePreference::prefer_gpu};
     InferenceBackend inference_backend{InferenceBackend::vulkan_gpu};
@@ -103,7 +116,9 @@ void load_ncnn_manifest(const std::filesystem::path& manifest_path,
                         std::string_view det_key,
                         std::string_view rec_key,
                         OcrPipelineConfig& config,
-                        std::string_view expected_manifest_sha256 = {});
+                        std::string_view expected_manifest_sha256 = {},
+                        std::string_view small_rec_key = {},
+                        std::string_view tiny_det_key = {});
 
 #endif
 class OcrPipeline {
@@ -153,6 +168,7 @@ private:
     // rendering the desktop and stay clear of driver timeouts.
     struct Pacer {
         double ms_per_unit{};
+        [[nodiscard]] bool known() const noexcept { return ms_per_unit > 0.0; }
         [[nodiscard]] bool allows(double units) const noexcept;
         void observe(double units, double ms) noexcept;
     };
@@ -161,6 +177,18 @@ private:
                                                std::span<const Rect> privacy, int scale,
                                                bool normalize_labels,
                                                const std::function<bool()>& cancelled) const;
+    struct Tile;
+    // Shared by all detector batches of one page.
+    struct DetectorBuffers {
+        std::array<Buffer, 8> inputs, maps; // ONNX Runtime batches use the first of each
+        DetectScratch scratch;
+    };
+    std::size_t read_tiles(Page& page, InferenceEngine& model, Pacer& pace, DetectorBuffers& buffers,
+                           std::span<Tile> tiles,
+                           const std::function<void(std::span<const DetectPostJob>)>& post) const;
+    [[nodiscard]] std::vector<prototype::gpu::Region> propose(Page& page, DetectorBuffers& buffers) const;
+    [[nodiscard]] bool read_layout(Page& page, DetectorBuffers& buffers, std::deque<Tile>& tiles,
+                                   prototype::large_type::NativeTrial* trial) const;
     void detect(Page& page) const;
     void recognize(Page& page) const;
 
@@ -170,6 +198,8 @@ private:
 #endif
     mutable Pacer detector_pace_;
     mutable Pacer recognizer_pace_;
+    mutable Pacer small_pace_;
+    mutable Pacer tiny_pace_;
 #ifndef OKUREAD_USE_ORT
     std::shared_ptr<NcnnRuntime> runtime_; // owns the VkDevice ctx_ borrows
 #endif
@@ -178,6 +208,8 @@ private:
     OcrKernels kernels_;
     mutable InferenceEngine detector_;
     mutable InferenceEngine recognizer_;
+    // Optional with ncnn: null without their files.
+    std::unique_ptr<InferenceEngine> small_recognizer_, tiny_detector_;
     std::vector<std::string> dictionary_;
 };
 

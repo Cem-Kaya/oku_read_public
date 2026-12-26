@@ -572,6 +572,17 @@ text or images. The corpus digest covers both the pixels and the references.
 Keep the original input files and evidence local.
 
 
+## Portable backends
+
+`oku_read_directml_accuracy`, `oku_read_vulkan_accuracy` and
+`oku_read_cpu_accuracy` read the same images over the same pipe protocol as
+`oku_read_ocr_accuracy` and pass through the worker packet and the app decoder.
+Build one with `cmake --build <build folder> --target oku_read_directml_accuracy`
+and start it with `extra fp16 <repeats> default`. The first read of a page is
+scored. Later reads are timing samples. `OKUREAD_BENCH_BUDGET_MIB` sets the
+DirectML memory budget. Results for all suites are in
+[decision 0031](../../docs/decisions/0031-portable-gpu-worker.md#tiny-and-small-models).
+
 ## Comparing accelerator latency
 
 Use [the GPU worker comparison instructions](../../docs/decisions/0031-portable-gpu-worker.md#reproduce-the-comparisons)

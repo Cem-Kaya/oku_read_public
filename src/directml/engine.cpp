@@ -342,15 +342,14 @@ void Engine::run(ID3D12Resource* input, ID3D12Resource* output, int batch, int h
     }
 }
 
-bool Engine::evict_oldest(Engine& detector, Engine& recognizer) noexcept {
-    auto& det = detector.impl_->graphs;
-    auto& rec = recognizer.impl_->graphs;
-    if (det.size() <= 1 && rec.size() <= 1) return false;
-    if (rec.size() <= 1 || (det.size() > 1 && det.back().last_use <= rec.back().last_use))
-        det.pop_back();
-    else
-        rec.pop_back();
-    return true;
+bool Engine::evict_oldest(std::span<Engine* const> engines) noexcept {
+    std::list<Graph>* oldest{};
+    for (auto* engine : engines) {
+        auto& graphs = engine->impl_->graphs;
+        if (graphs.size() > 1 && (!oldest || graphs.back().last_use < oldest->back().last_use)) oldest = &graphs;
+    }
+    if (oldest) oldest->pop_back();
+    return oldest != nullptr;
 }
 
 } // namespace okuread::directml

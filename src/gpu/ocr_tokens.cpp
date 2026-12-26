@@ -13,6 +13,21 @@ bool can_normalize_label(const DetectQuad& quad) noexcept {
     return prototype::gpu::CanNormalizeLabel(shared);
 }
 
+void check_rows(std::span<const DetectQuad> quads) {
+    const int count = static_cast<int>(quads.size());
+    for (const auto& row : quads) {
+        if (row.column < 0 || row.column >= prototype::gpu::pack_width || row.row_slots < 0 || row.row_first < 0 ||
+            row.row_slots > count || row.row_first > count - row.row_slots)
+            throw std::invalid_argument("Invalid recognizer row.");
+        for (int s = 0; s < row.row_slots; ++s) {
+            const auto& slot = quads[static_cast<std::size_t>(row.row_first + s)];
+            // Quads of one row must not overlap. Kernels fill the space between them.
+            if (s == 0 ? slot.column != 0 : slot.column <= quads[static_cast<std::size_t>(row.row_first + s) - 1].column)
+                throw std::invalid_argument("Invalid recognizer row.");
+        }
+    }
+}
+
 CompactResult OcrKernels::compact_tokens(std::span<const float> row_probs,
                                          int steps, int classes,
                                          std::span<const int> row_ids,

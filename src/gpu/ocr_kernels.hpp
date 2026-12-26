@@ -4,12 +4,13 @@
 //   - detect_post: 6-pass connected components, 64-bit moments, PCA axes,
 //     rotated extents, box scoring, 1.4x unclipping -> up to 128 quads
 //   - rectify_batch: BGRA8 + quads -> [samples, 3, 48, ow] with optional
-//     dark-theme label contrast normalization
+//     dark-theme label contrast normalization and several labels per row
 //   - decode_argmax + compact_tokens: CTC argmax & greedy compaction with
 //     internal space recovery
 // The *_batch forms record several tiles or crops into one queue submission.
 // Each item reads and writes exactly what its single-item form would.
 #include "context.hpp"
+#include "word_ink.hpp"
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -38,11 +39,6 @@ struct Rect {
     int height{};
 };
 
-struct Palette {
-    std::uint32_t ink{}, paper{};
-    [[nodiscard]] bool valid() const noexcept { return ink != paper; }
-};
-
 struct DetectStatus {
     int eligible{};
     int invalid_probability{};
@@ -56,6 +52,12 @@ struct DetectQuad {
     int valid_width{};
     int component_root{-1};
     int stack_cells{};
+    // Recognizer row r reads record first_quad + r. With row_slots 0 it holds
+    // only that quad. Otherwise it holds row_slots quads starting at record
+    // row_first, each from its own column, in ascending order.
+    int column{};
+    int row_first{};
+    int row_slots{};
 };
 
 struct Token {
@@ -65,8 +67,10 @@ struct Token {
     float confidence{};
 };
 
-// One detector tile of normalize_detect_batch.
+// One detector tile of normalize_detect_batch: roi in pixels of the image at
+// scale / divisor, written to an out_w x out_h tensor.
 struct DetectInput {
+    enum class Outside { white, edge, clear };
     Rect roi;
     int scale{1};
     int divisor{1};
@@ -74,6 +78,18 @@ struct DetectInput {
     int out_h{};
     const Buffer* out_tensor{};
     std::size_t tensor_offset{};
+    // For a patch of a larger tensor: that tensor's size and the patch's
+    // place in it. Zero when the tile is the whole tensor.
+    int tensor_w{};
+    int tensor_h{};
+    int x{};
+    int y{};
+    // Pixels beyond roi are white, or repeat its edge. Clear writes zeros and
+    // reads nothing: neutral ground between patches.
+    Outside outside{Outside::white};
+
+    [[nodiscard]] int full_w() const noexcept { return tensor_w ? tensor_w : out_w; }
+    [[nodiscard]] int full_h() const noexcept { return tensor_h ? tensor_h : out_h; }
 };
 
 // One probability map of detect_post_batch.
@@ -90,6 +106,13 @@ struct DetectPostJob {
 struct DetectScratch {
     Buffer labels, components, summary;
     std::vector<Buffer> status, quads;
+};
+
+// Boxes of the regions that a proposer marked in one map, in map pixels.
+struct DetectProposals {
+    bool overflow{}; // more regions than the caller allowed; boxes are partial
+    bool invalid_probability{};
+    std::vector<Rect> boxes;
 };
 
 struct DetectPostResult {
@@ -134,6 +157,8 @@ struct CompactResult {
 
 // Matches okuread::prototype::gpu::CanNormalizeLabel for straight labels.
 [[nodiscard]] bool can_normalize_label(const DetectQuad& quad) noexcept;
+// Throws unless every shared row names existing quads in ascending columns.
+void check_rows(std::span<const DetectQuad> quads);
 
 // Own the interval between preprocessing and synchronous postprocessing.
 // Destroy this before releasing the tile/crop buffers or pipeline objects.
@@ -157,9 +182,10 @@ class OcrKernels {
 public:
     explicit OcrKernels(const Context& context);
 
-    // The caller submits only unmasked regions within the image.
-    [[nodiscard]] std::vector<Palette> palettes(const Buffer& pixels, int width, int height,
-                                                std::span<const Rect> boxes) const;
+    // Reads the pixels under each frame, clamped to the image. The caller
+    // submits only words that no privacy mask touches.
+    [[nodiscard]] std::vector<WordInk> measure_words(const Buffer& pixels, int width, int height,
+                                                     std::span<const WordFrame> words) const;
 
     // BGRA8 pixels -> NCHW float[3 * out_h * out_w] on device.
     void normalize_detect(const Buffer& bgra_pixels, int img_w, int img_h,
@@ -190,6 +216,12 @@ public:
                                                                   int max_quads = 128,
                                                                   DetectScratch* scratch = nullptr) const;
 
+    // Upright boxes of all connected regions above the threshold, without the
+    // score, size or orientation policy of detect_post. source_w x source_h is
+    // the part of the map with image content. Boxes come in no fixed order.
+    [[nodiscard]] std::vector<DetectProposals> propose_batch(std::span<const DetectPostJob> jobs, float threshold,
+                                                             int max_boxes, DetectScratch* scratch = nullptr) const;
+
     // Rectify straight text quads into [samples, 3, 48, out_w] NCHW float tensor.
     void rectify_batch(const Buffer& bgra_pixels, int img_w, int img_h,
                        std::span<const Rect> privacy,
@@ -206,10 +238,13 @@ public:
                        bool normalize_labels,
                        const Buffer& out_tensor, InferenceBatch* batch = nullptr) const;
 
-    // Argmax over [samples, steps, classes] float probabilities. Sample s
-    // starts at s * sample_stride floats; 0 means tightly packed.
+    // Argmax over [samples, steps, classes] float probabilities, or over the
+    // logits of a model without its final softmax. Either way the scores are
+    // probabilities. Sample s starts at s * sample_stride floats; 0 means
+    // tightly packed.
     [[nodiscard]] ArgmaxResult decode_argmax(const Buffer& probs, int samples, int steps, int classes,
-                                             std::size_t sample_stride = 0, ArgmaxScratch* scratch = nullptr) const;
+                                             std::size_t sample_stride = 0, ArgmaxScratch* scratch = nullptr,
+                                             bool logits = false) const;
     void decode_argmax(const Buffer& probs, int samples, int steps, int classes,
                        std::vector<int>& out_ids,
                        std::vector<float>& out_scores) const;
@@ -241,6 +276,8 @@ private:
     ComputePipeline detect_axes_pipe_;
     ComputePipeline detect_extents_pipe_;
     ComputePipeline detect_boxes_pipe_;
+    ComputePipeline proposal_bounds_pipe_;
+    ComputePipeline proposal_boxes_pipe_;
     ComputePipeline rectify_pipe_;
     ComputePipeline argmax_pipe_;
     ComputePipeline palette_pipe_;

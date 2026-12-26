@@ -1,5 +1,7 @@
 #include "ocr_kernels.hpp"
 #include "argmax.hpp"
+#include "packed_kernel_cases.hpp"
+#include "word_ink_cases.hpp"
 #include <cstdio>
 #include <algorithm>
 #include <array>
@@ -87,5 +89,16 @@ int main() {
     const std::array<Rect,1> hidden{{{1,1,1,1}}};
     kernels.normalize_detect_batch(image,w,h,kernels.upload_privacy(hidden),tiles);
     if (b.handle()[0]!=b.handle()[39] || b.handle()[0]==a.handle()[0]) return 6;
-    return 0;
+    bool passed=true;
+    const auto check=[&](bool okay, const std::string& name) {
+        if (!okay) std::fprintf(stderr,"FAIL %s\n",name.c_str());
+        passed=passed && okay;
+    };
+    packed_kernel_cases(context, kernels, check, "CPU");
+    word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
+        const auto surface = context.create_storage_buffer(image.size() * 4);
+        surface.upload(image.data(), image.size() * 4);
+        return kernels.measure_words(surface, w, h, words);
+    }, check, "CPU");
+    return passed?0:13;
 }

@@ -76,9 +76,11 @@ inline std::vector<std::byte> encode_source_lines(const SourceLines &batch)
     const auto carries_reading_box = [](const SourceWord &word) {
         return word.is_approximate() && !word.has_quad && word.reading_box.width > 0 && word.reading_box.height > 0;
     };
+    // So does the detector's direction for a word that no pass measured.
+    const auto carries_reading_axis = [](const SourceWord &word) { return !word.has_quad && word.reading_axis[2] > 0; };
     const bool projected = std::any_of(batch.lines.begin(), batch.lines.end(), [&](const auto &line) {
         return std::any_of(line.words.begin(), line.words.end(),
-                           [&](const auto &word) { return word.has_quad || word.letters.count || carries_reading_box(word); });
+                           [&](const auto &word) { return word.has_quad || word.letters.count || carries_reading_box(word) || carries_reading_axis(word); });
     });
     const bool styled = std::any_of(batch.lines.begin(), batch.lines.end(), [](const auto &line) {
         return std::any_of(line.words.begin(), line.words.end(), [](const auto &word) { return word.has_style(); });
@@ -108,6 +110,8 @@ inline std::vector<std::byte> encode_source_lines(const SourceLines &batch)
                 if (carries_reading_box(word))
                     quad = {static_cast<float>(word.reading_box.x), static_cast<float>(word.reading_box.y),
                             static_cast<float>(word.reading_box.width), static_cast<float>(word.reading_box.height), 0, 0, 0, 0};
+                if (carries_reading_axis(word))
+                    std::copy(word.reading_axis.begin(), word.reading_axis.end(), quad.begin() + 4);
                 for (const auto value : quad)
                     append(value);
                 for(unsigned i=0;i<word.letters.count;++i)append(word.letters.values[i]);
@@ -204,6 +208,15 @@ inline SourceLines decode_source_lines(std::span<const std::byte> bytes)
                     {
                         const auto bits = read();
                         std::memcpy(&value, &bits, sizeof(value));
+                    }
+                    if (!word.has_quad && word.quad[6] != 0)
+                    {
+                        const auto bounded = [](float v) { return std::isfinite(v) && std::abs(v) <= 65536.F; };
+                        std::copy_n(word.quad.begin() + 4, 3, word.reading_axis.begin());
+                        if (!std::all_of(word.reading_axis.begin(), word.reading_axis.end(), bounded) || word.reading_axis[2] < 0 ||
+                            (word.reading_axis[0] == 0 && word.reading_axis[1] == 0) || word.can_draw() != word.is_approximate())
+                            throw std::runtime_error("Invalid native reading direction.");
+                        word.quad[4] = word.quad[5] = word.quad[6] = 0;
                     }
                     if (!word.has_quad && word.is_approximate() && (word.quad[2] != 0 || word.quad[3] != 0))
                     {

@@ -27,6 +27,8 @@ function(okuread_directml_shaders target)
       ocr_detect_axes
       ocr_detect_extents
       ocr_detect_boxes
+      ocr_proposal_bounds
+      ocr_proposal_boxes
       ocr_recognize_rectify
       ocr_recognize_argmax
       ocr_word_palette)

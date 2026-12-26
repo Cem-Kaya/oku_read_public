@@ -605,6 +605,10 @@ inline bool conflicting_glyph(char first,std::span<const Word> retry) noexcept {
            retry[0].confidence>=minimum_reading_confidence && retry[0].confidence<.9F;
 }
 
+// A long crop without any text, read with this much certainty, is empty.
+inline constexpr int blank_veto_min_width=512;
+inline constexpr float blank_veto_threshold=.35F;
+
 // The existing dense path handles 256+ crops. Below that threshold, packing
 // many short labels is useful, but long phrases can lose letters to nearby
 // slots. Check the entire Small run in rectified model columns. This does

@@ -43,18 +43,20 @@ Assert-DirectMLPayload (New-TestManifest $false)
 Assert-DirectMLPayload (New-TestManifest $true)
 foreach ($name in 'oku_read_cpu_worker.exe','oku_read_directml_worker.exe','oku_read_vulkan_worker.exe',
                   'oku_read_worker.exe','vcomp140.dll','licenses/ncnn-LICENSE.txt','models/ncnn/manifest.json',
-                  'models/ncnn/det/medium/model.ncnn.param','models/ncnn/rec/medium/model.ncnn.bin') {
+                  'models/ncnn/det/medium/model.ncnn.param','models/ncnn/rec/medium/model.ncnn.bin',
+                  'models/ncnn/rec/small/model.ncnn.bin','models/directml/det-tiny.onnx','models/rec/small/inference.onnx') {
     $package = New-TestManifest $true
     $package.payload = @($package.payload | Where-Object path -ne $name)
     Assert-Rejected $package "missing $name"
 }
 foreach ($name in 'models/ncnn/manifest.json','models/ncnn/det/medium/model.ncnn.bin',
-                  'models/ncnn/rec/medium/model.ncnn.param','models/rec/medium/dictionary.bin') {
+                  'models/ncnn/rec/medium/model.ncnn.param','models/ncnn/det/tiny/model.ncnn.bin',
+                  'models/directml/rec-small.onnx','models/rec/medium/dictionary.bin') {
     $package = New-TestManifest $true
     ($package.payload | Where-Object path -eq $name).sha256 = '0' * 64
     Assert-Rejected $package "changed $name"
 }
-foreach ($name in 'vulkan-1.dll','ncnn.dll','extra.lnk','models/ncnn/det/tiny/model.ncnn.bin') {
+foreach ($name in 'vulkan-1.dll','ncnn.dll','extra.lnk','models/ncnn/rec/tiny/model.ncnn.bin') {
     $package = New-TestManifest $true
     $package.payload += @{path=$name; bytes=1; sha256=('a' * 64)}
     Assert-Rejected $package "extra $name"

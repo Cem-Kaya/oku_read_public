@@ -87,8 +87,10 @@ OcrPipelineConfig verified_config() {
     config.dictionary=root/L"rec/medium/dictionary.bin";
     const auto manifest=root/L"ncnn/manifest.json";
     installation::ordinary_path(manifest);
-    load_ncnn_manifest(manifest,"det/medium","rec/medium",config,kManifestSha256);
-    for (const auto* path : {&config.det_param,&config.det_bin,&config.rec_param,&config.rec_bin,&config.dictionary})
+    load_ncnn_manifest(manifest,"det/medium","rec/medium",config,kManifestSha256,"rec/small","det/tiny");
+    for (const auto* path : {&config.det_param,&config.det_bin,&config.rec_param,&config.rec_bin,&config.dictionary,
+                             &config.small_recognizer.param,&config.small_recognizer.bin,
+                             &config.tiny_detector.param,&config.tiny_detector.bin})
         installation::ordinary_path(*path);
     return config;
 }

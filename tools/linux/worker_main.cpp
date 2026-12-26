@@ -152,6 +152,8 @@ int main(int argc, char** argv) {
                 const std::filesystem::path root(next("--models"));
                 cfg.detector=root/"det/medium/inference.onnx";
                 cfg.recognizer=root/"rec/medium/inference.onnx";
+                cfg.tiny_detector=root/"det/tiny/inference.onnx";
+                cfg.small_recognizer=root/"rec/small/inference.onnx";
                 cfg.dictionary=root/"rec/medium/dictionary.bin";
             }
 #else
@@ -230,7 +232,7 @@ int main(int argc, char** argv) {
             manifest_sha256 = kManifestSha256;
         }
         if (!manifest_path.empty()) {
-            load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256);
+            load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256, "rec/small", "det/tiny");
         }
 #endif
         std::ifstream f(bgra_path, std::ios::binary | std::ios::ate);

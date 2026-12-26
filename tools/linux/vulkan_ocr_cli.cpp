@@ -82,6 +82,8 @@ int main(int argc, char** argv) {
     bool trim_after_page = false;
     cfg.detector = models / "directml/det.onnx";
     cfg.recognizer = models / "directml/rec.onnx";
+    cfg.tiny_detector = models / "directml/det-tiny.onnx";
+    cfg.small_recognizer = models / "directml/rec-small.onnx";
     cfg.dictionary = models / "rec/medium/dictionary.bin";
 #else
     using namespace okuread::vulkan;
@@ -166,7 +168,7 @@ int main(int argc, char** argv) {
     try {
 #ifndef OKUREAD_USE_DIRECTML
         if (!manifest_path.empty()) {
-            load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256);
+            load_ncnn_manifest(manifest_path, det_key, rec_key, cfg, manifest_sha256, "rec/small", "det/tiny");
         }
 #endif
         OcrPipeline pipeline(cfg);

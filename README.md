@@ -39,8 +39,8 @@ For a ZIP, extract the entire archive into a new folder and start
 `oku_read.exe`. Keep its files together. Quit any running copy of OkuRead
 first. Portable and installed copies use settings in the same Windows profile.
 
-Both MSIs install for the current user. All four packages include offline
-Medium models. On compatible NVIDIA systems, setup also downloads and
+Both MSIs install for the current user. All four packages include the offline
+Medium, Small and Tiny models. On compatible NVIDIA systems, setup also downloads and
 verifies CUDA models, including optional Tiny and Small models by default.
 The first CUDA read prepares missing TensorRT engines locally.
 

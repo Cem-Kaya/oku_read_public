@@ -8,8 +8,10 @@ function Get-PinnedDirectMLAssets([string]$TargetArch='x64') {
     }
     $assets = @{}
     foreach ($path in 'onnxruntime.dll','DirectML.dll','onnxruntime_providers_shared.dll',
-                      'models/det/medium/inference.onnx','models/rec/medium/inference.onnx',
-                      'models/directml/det.onnx','models/directml/rec.onnx','models/rec/medium/dictionary.bin',
+                      'models/det/medium/inference.onnx','models/det/tiny/inference.onnx',
+                      'models/rec/medium/inference.onnx','models/rec/small/inference.onnx',
+                      'models/directml/det.onnx','models/directml/det-tiny.onnx',
+                      'models/directml/rec.onnx','models/directml/rec-small.onnx','models/rec/medium/dictionary.bin',
                       'licenses/onnxruntime-LICENSE.txt','licenses/onnxruntime-ThirdPartyNotices.txt',
                       'licenses/DirectML-LICENSE.txt','licenses/DirectML-ThirdPartyNotices.txt') {
         $pin = $pins[$path]
@@ -70,7 +72,7 @@ function Get-MsiAssets([bool]$Hybrid, [ValidateSet('x64','arm64')][string]$Targe
     $sha = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     $assets['models/ncnn/manifest.json'] = @{bytes=$bytes.Length; sha256=$sha}
     $models = $text | ConvertFrom-Json -AsHashtable
-    foreach ($task in 'det/medium','rec/medium') {
+    foreach ($task in 'det/medium','det/tiny','rec/medium','rec/small') {
         $model = $models[$task]
         foreach ($kind in 'param','bin') {
             $size = $model[$kind+'_bytes']

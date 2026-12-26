@@ -34,7 +34,7 @@ inline TileObservationProvenance tile_edge_provenance(const gpu::Quad& tile_loca
                                                       gpu::Region roi,
                                                       int image_width,
                                                       int image_height,
-                                                      int scale) noexcept {
+                                                      int scale, int divisor = 1) noexcept {
     TileObservationProvenance out;
     const auto box = bounds(tile_local_quad.xy);
     if ((box.left + box.right) * 0.5F >= static_cast<float>(roi.width) ||
@@ -45,14 +45,14 @@ inline TileObservationProvenance tile_edge_provenance(const gpu::Quad& tile_loca
     out.edge = box.left < 8 || box.top < 8 ||
                box.right > static_cast<float>(roi.width) - 8 ||
                box.bottom > static_cast<float>(roi.height) - 8;
-    const int scaled_w = image_width * scale;
-    const int scaled_h = image_height * scale;
+    const int scaled_w = (image_width * scale + divisor - 1) / divisor;
+    const int scaled_h = (image_height * scale + divisor - 1) / divisor;
     if (roi.x > 0 && box.left <= 0.5F) out.cut |= seam_cut_left;
     if (roi.y > 0 && box.top <= 0.5F) out.cut |= seam_cut_top;
     if (roi.x + roi.width < scaled_w && box.right >= static_cast<float>(roi.width) - 0.5F) out.cut |= seam_cut_right;
     if (roi.y + roi.height < scaled_h && box.bottom >= static_cast<float>(roi.height) - 0.5F) out.cut |= seam_cut_bottom;
     out.clipped = out.cut != 0;
-    const float qs = static_cast<float>(scale);
+    const float qs = static_cast<float>(scale) / static_cast<float>(divisor);
     if (roi.x > 0 && box.left < 8) out.tile_ends.left = static_cast<float>(roi.x) / qs;
     if (roi.x + roi.width < scaled_w && box.right > static_cast<float>(roi.width) - 8) {
         out.tile_ends.right = static_cast<float>(roi.x + roi.width) / qs;

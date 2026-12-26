@@ -47,13 +47,18 @@ OcrPipelineConfig verified_config() {
     OcrPipelineConfig config;
 #ifdef OKUREAD_USE_CPU
     config.detector=root/L"det/medium/inference.onnx";
+    config.tiny_detector=root/L"det/tiny/inference.onnx";
     config.recognizer=root/L"rec/medium/inference.onnx";
+    config.small_recognizer=root/L"rec/small/inference.onnx";
 #else
     config.detector=root/L"directml/det.onnx";
+    config.tiny_detector=root/L"directml/det-tiny.onnx";
     config.recognizer=root/L"directml/rec.onnx";
+    config.small_recognizer=root/L"directml/rec-small.onnx";
 #endif
     config.dictionary=root/L"rec/medium/dictionary.bin";
-    for (const auto* path : {&config.detector,&config.recognizer,&config.dictionary})
+    for (const auto* path : {&config.detector,&config.tiny_detector,&config.recognizer,&config.small_recognizer,
+                             &config.dictionary})
         installation::ordinary_path(*path);
     return config;
 }

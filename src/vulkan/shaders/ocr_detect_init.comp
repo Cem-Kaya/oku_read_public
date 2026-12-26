@@ -42,6 +42,7 @@ layout(set = 0, binding = 3, std430) buffer StatusBuf {
 
 layout(push_constant) uniform Params {
     int n;
+    float threshold;
 } p;
 
 shared int s_above[gl_WorkGroupSize.x];
@@ -59,10 +60,10 @@ void main() {
     float value = inside ? prob[i] : 0.0;
     bool finite = is_finite_f(value);
     bool invalid = inside && (!finite || value < 0.0 || value > 1.0001);
-    bool above = inside && !invalid && value > 0.2;
+    bool above = inside && !invalid && value > p.threshold;
 
     if (inside) {
-        bool is_active = finite && value > 0.2;
+        bool is_active = finite && value > p.threshold;
         labels[i] = is_active ? i : -1;
         // Only an active pixel can become a root. All later passes
         // check the count or label before reading any other field.

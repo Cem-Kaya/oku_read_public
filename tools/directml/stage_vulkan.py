@@ -1,10 +1,10 @@
-"""Stage only the two pinned Medium graphs used by the Windows Vulkan worker."""
+"""Stage the pinned graphs used by the Windows Vulkan worker."""
 import argparse
 import json
 from pathlib import Path
 import shutil
 
-from stage_models import ordinary, verify
+from stage_models import matches, ordinary, verify
 
 
 def stage(models, output):
@@ -13,7 +13,7 @@ def stage(models, output):
     expected = {"manifest.json": (1479, "b1c5f6dbe0e97c9c2163d190a3337fa470c175681f9fb64d74b87e2c6350e060")}
     verify(manifest, expected["manifest.json"])
     pins = json.loads(manifest.read_bytes())
-    for key in ("det/medium", "rec/medium"):
+    for key in pins:
         for kind in ("param", "bin"):
             expected[f"{key}/model.ncnn.{kind}"] = (pins[key][kind + "_bytes"], pins[key][kind + "_sha256"])
     for name, pin in expected.items():
@@ -21,6 +21,8 @@ def stage(models, output):
         ordinary(output / "models/ncnn" / name, destination=True)
     for name, pin in expected.items():
         path = output / "models/ncnn" / name
+        if ordinary(path, destination=True) and matches(path, pin):
+            continue
         path.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source / name, path)
         verify(path, pin)

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(OkuRead VERSION 0.2.39 LANGUAGES CXX)
+project(OkuRead VERSION 0.2.40 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
   message(FATAL_ERROR "Use an out-of-source build (for example ${CMAKE_SOURCE_DIR}/.work/build/<preset> or OKUREAD_WORK_DIR).")
@@ -162,6 +162,10 @@ if(OKUREAD_ENABLE_VULKAN)
         --models "${OKUREAD_DIRECTML_MODELS}" --output "${CMAKE_CURRENT_BINARY_DIR}"
       VERBATIM)
     add_dependencies(oku_read_vulkan_worker oku_read_vulkan_models oku_read_directml_models)
+    add_executable(oku_read_vulkan_accuracy EXCLUDE_FROM_ALL tools/bench/portable_accuracy_main.cpp)
+    target_include_directories(oku_read_vulkan_accuracy PRIVATE src/native)
+    target_link_libraries(oku_read_vulkan_accuracy PRIVATE oku_read_vulkan_ocr)
+    add_dependencies(oku_read_vulkan_accuracy oku_read_vulkan_models oku_read_directml_models)
     if(OKUREAD_BUILD_TESTS AND NOT OKUREAD_INSTALLED_LAYOUT)
       add_test(NAME vulkan_worker_protocol COMMAND "${Python3_EXECUTABLE}" -B
         "${CMAKE_SOURCE_DIR}/tests/directml_worker_protocol.py"

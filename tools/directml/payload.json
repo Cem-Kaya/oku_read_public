@@ -23,9 +23,21 @@
     62032837,
     "eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1"
   ],
+  "models/det/tiny/inference.onnx": [
+    1780590,
+    "193bab7a04fca699a6c82e6abb5b81bdb28177f0abd4062552b04908dafb19f8"
+  ],
+  "models/directml/det-tiny.onnx": [
+    924102,
+    "218544418497bb932fb1ca2e0840e854c91208ef2b26e21e35f603cb4b1f2233"
+  ],
   "models/directml/det.onnx": [
     31059833,
     "852baa565385223f761907cd59494b6d5c428d85e017533b47f14cba01e96beb"
+  ],
+  "models/directml/rec-small.onnx": [
+    10624324,
+    "44433ae701cf5406a5208080c653a3f6f6b522b093f03af61f545dbec8772b75"
   ],
   "models/directml/rec.onnx": [
     38324823,
@@ -38,6 +50,10 @@
   "models/rec/medium/inference.onnx": [
     76554979,
     "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba"
+  ],
+  "models/rec/small/inference.onnx": [
+    21159378,
+    "5435fd747c9e0efe15a96d0b378d5bd157e9492ed8fd80edf08f30d02fa24634"
   ],
   "onnxruntime.dll": [
     17328152,

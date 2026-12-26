@@ -9,6 +9,8 @@
 #include "context.hpp"
 #include "engine.hpp"
 #include "ocr_kernels.hpp"
+#include "packed_kernel_cases.hpp"
+#include "word_ink_cases.hpp"
 #ifdef _WIN32
 #include "win_capture.hpp"
 #include <d3d11.h>
@@ -180,6 +182,17 @@ void test_cancelled_batch(const Context& ctx) {
     } catch (const Cancel&) {
         check(mark->GetCompletedValue() == 1, "cancellation drains queued input before releasing buffers");
     }
+}
+
+void test_ocr_kernels(const Context& ctx) {
+    using namespace okuread::gpu_ocr;
+    OcrKernels kernels(ctx);
+    packed_kernel_cases(ctx, kernels, check, "DirectML");
+    word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
+        const auto surface = ctx.create_storage_buffer(image.size() * 4);
+        surface.upload(image.data(), image.size() * 4);
+        return kernels.measure_words(surface, w, h, words);
+    }, check, "DirectML");
 }
 
 void test_negative_guards(const Context& ctx, ID3D11Device* d3d_dev) {
@@ -446,6 +459,7 @@ int main() {
         // 3. Fail-closed negative guards.
         test_negative_guards(ctx, d3d.device.get());
         test_cancelled_batch(ctx);
+        test_ocr_kernels(ctx);
 
         ctx.wait_idle();
 

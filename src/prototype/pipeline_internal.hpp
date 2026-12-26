@@ -44,8 +44,6 @@ constexpr size_t ink_mask_state_bytes = 4ULL * 1024 * 1024;
 constexpr size_t ink_mask_output_bytes = 2ULL * 1024 * 1024;
 constexpr size_t ink_fill_packed_bytes = 2ULL * 1024 * 1024;
 constexpr size_t speculative_ink_limit = 512;
-constexpr int blank_veto_min_width = 512;
-constexpr float blank_veto_threshold = 0.35F;
 inline constexpr std::array<float, 8> probability_thresholds{
     .00001F, .0001F, .0005F, .005F, .05F, .1F, .2F, .3F
 };

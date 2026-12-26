@@ -251,6 +251,12 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
         for (const auto& page : snapshot.pages) words += page.words.size();
         approximations.reserve(std::min(words, maximum_approximate_candidates));
     }
+    // Without one fitted word this backend has no ink-fit pass, and the
+    // detector's direction is the best evidence of tilted text.
+    const bool detector_axes = retain_readable && best_effort && !preserve_unfitted_quad &&
+        std::ranges::none_of(snapshot.pages, [](const auto& page) {
+            return std::ranges::any_of(page.words, [](const auto& word) { return word.ink_fitted; });
+        });
     std::unordered_set<std::uint32_t> redundant_fragments;
     std::size_t candidates{};
     for (std::size_t page_index = 0; page_index < snapshot.pages.size(); ++page_index) {
@@ -318,6 +324,11 @@ Export export_source_lines(const Snapshot& snapshot, bool retain_readable,
                     native.quad = {};
                     native.drawing = SourceWord::Drawing::unfitted_ink;
                 }
+            }
+            if (detector_axes) {
+                const auto& q = word.quad;
+                native.reading_axis = {q[2] - q[0], q[3] - q[1], std::hypot(q[6] - q[0], q[7] - q[1])};
+                if (std::hypot(q[2] - q[0], q[3] - q[1]) < 1) native.reading_axis = {};
             }
             // The oracle round-trips through QColor::fromRgb(0xff000000|v).rgb();
             // for the already-validated v <= 0xffffff that is the identity.

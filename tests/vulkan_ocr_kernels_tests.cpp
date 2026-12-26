@@ -4,6 +4,7 @@
 //     extents, box score threshold, 1.4x unclipping, invalid probability guard)
 //   - rectify_batch (straight & tilted quads, dark-theme label contrast, privacy, padding)
 //   - decode_argmax (18,710 classes, tie-breaking, NaN/out-of-range invalidation)
+//   - packed rows, sheets of patches and proposals (shared with the other backends)
 //   - batched forms of the above against their single-item forms
 //   - ncnn graphs on a device shared with Context, batched, FP32 and FP16
 //   - compact_tokens (duplicate collapse, internal space recovery, weakest blank)
@@ -11,6 +12,8 @@
 // Console only: no window, display, capture or input. Exits 77 when no Vulkan device exists.
 #include "context.hpp"
 #include "ocr_kernels.hpp"
+#include "packed_kernel_cases.hpp"
+#include "word_ink_cases.hpp"
 #ifdef OKUREAD_HAS_NCNN
 #include "ncnn_engine.hpp"
 #include "ocr_pipeline.hpp"
@@ -506,18 +509,26 @@ void test_shared_device_batches(const ContextOptions& options, InferenceBackend 
         "7767517\n2 2\n"
         "Input in0 0 1 in0\n"
         "Convolution conv0 1 1 in0 out0 0=1 1=1 5=1 6=3\n";
-    // [3, 48, W] -> [4, 1, W/8] -> Squeeze -> [4, W/8] -> [W/8, 4]: the tail
-    // of the real recognizer, including the layer ncnn only runs on the CPU.
+    // [3, 48, W] -> [4, 1, W/8] -> Squeeze -> [4, W/8] -> [W/8, 4], attention
+    // and softmax: the layers of the real recognizer that the engine replaces
+    // on some or all devices.
     const std::string rec_param =
-        "7767517\n4 4\n"
+        "7767517\n6 6\n"
         "Input in0 0 1 in0\n"
         "Convolution conv0 1 1 in0 a 0=4 1=8 11=48 2=1 12=1 3=8 13=48 4=0 14=0 5=1 6=4608\n"
         "Squeeze squeeze0 1 1 a b -23303=1,1\n"
-        "Permute permute0 1 1 b out0 0=1\n";
+        "Permute permute0 1 1 b c 0=1\n"
+        "MultiHeadAttention attention0 1 1 c d 0=4 1=2 2=16 3=4 4=4\n"
+        "Softmax softmax0 1 1 d out0 0=1 1=1\n";
     const std::vector<float> det_weights{0.0f, 0.5f, 0.25f, 0.25f, 0.1f}; // storage tag, 3 weights, bias
     std::vector<float> rec_weights(1 + 4608 + 4, 0.0f);
     for (std::size_t i = 0; i < 4608; ++i) rec_weights[1 + i] = (static_cast<float>(i % 7) - 2.0f) * 1e-3f;
     for (std::size_t i = 0; i < 4; ++i) rec_weights[4609 + i] = 0.1f * static_cast<float>(i + 1);
+    // Query, key, value and output: storage tag, 16 weights, 4 biases each.
+    for (int part = 0; part < 4; ++part) {
+        rec_weights.push_back(0.0f);
+        for (int i = 0; i < 20; ++i) rec_weights.push_back(static_cast<float>((i * 7 + part * 5) % 11 - 5) * 0.2f);
+    }
     write("det.param", det_param.data(), det_param.size());
     write("rec.param", rec_param.data(), rec_param.size());
     write("det.bin", det_weights.data(), det_weights.size() * sizeof(float));
@@ -595,6 +606,13 @@ void test_shared_device_batches(const ContextOptions& options, InferenceBackend 
                 if (got[i][0] != h || got[i][1] != w) continue;
                 std::vector<float> observed(expected.size());
                 out.download(observed.data(), observed.size() * sizeof(float), inputs[i].tensor.offset);
+                if (engine.returns_logits()) {
+                    for (auto row = observed.begin(); row != observed.end(); row += w) {
+                        float sum = 0.0f;
+                        for (int k = 0; k < w; ++k) sum += row[k] = std::exp(row[k]);
+                        for (int k = 0; k < w; ++k) row[k] /= sum;
+                    }
+                }
                 double worst = 0.0;
                 for (std::size_t k = 0; k < expected.size(); ++k) {
                     worst = std::max(worst, std::abs(double(observed[k]) - double(expected[k])));
@@ -604,8 +622,17 @@ void test_shared_device_batches(const ContextOptions& options, InferenceBackend 
         };
         const std::array<std::array<int, 2>, 3> tiles{{{32, 64}, {96, 32}, {32, 64}}};
         const std::array<std::array<int, 2>, 4> crops{{{48, 256}, {48, 256}, {48, 256}, {48, 512}}};
-        run(det, true, tiles);
-        run(rec, false, crops);
+        check(rec.returns_logits() && !det.returns_logits() && !cpu_rec.returns_logits(),
+              name + ": only a Vulkan recognizer leaves its softmax to the caller");
+        // The second round finds its graphs recorded, the third records again.
+        for (int round = 0; round < 3; ++round) {
+            run(det, true, tiles);
+            run(rec, false, crops);
+            if (round == 1) {
+                det.release_scratch();
+                rec.release_scratch();
+            }
+        }
 
         const Buffer small = ctx.create_storage_buffer(3 * 32 * 32 * sizeof(float));
         const GpuInput one{{bits(small), 0, static_cast<std::size_t>(small.size())}, 32, 32};
@@ -614,6 +641,7 @@ void test_shared_device_batches(const ContextOptions& options, InferenceBackend 
             det.run_detector_gpu(std::span(&one, 1), [&](std::size_t, int, int) { return GpuTensor{bits(small), 0, 16}; });
         } catch (const std::runtime_error&) { refused = true; }
         check(refused, name + ": refuses an output range that is too small");
+        run(det, true, tiles); // and leaves nothing behind for the next call
     }
 }
 #endif
@@ -717,6 +745,24 @@ void test_batches(const Context& ctx, const OcrKernels& kernels, const char* tag
         }
     }
     check(right, std::string(tag) + ": strided argmax reads each slot and its space posterior");
+
+    // Logits of any sign give the probabilities that a softmax would.
+    std::vector<float> logits(3 * classes);
+    for (std::size_t i = 0; i < logits.size(); ++i) logits[i] = -9.0f + static_cast<float>(i * 37 % 101) * 0.05f;
+    logits[5] = logits[9] = -0.5f;                 // all negative, with a tie
+    logits[classes + 7] = 12.0f;
+    logits[2 * classes + 3] = std::numeric_limits<float>::quiet_NaN();
+    Buffer logit_buf = ctx.create_storage_buffer(logits.size() * sizeof(float));
+    logit_buf.upload(logits.data(), logits.size() * sizeof(float));
+    const auto soft = kernels.decode_argmax(logit_buf, 1, 3, classes, 0, nullptr, true);
+    bool close = soft.ids[0] == 5 && soft.ids[1] == 7 && std::isnan(soft.scores[2]);
+    for (std::size_t t = 0; t < 2; ++t) {
+        double sum = 0.0;
+        for (std::size_t c = 0; c < classes; ++c) sum += std::exp(double(logits[t * classes + c]));
+        close = close && std::abs(soft.scores[t] - std::exp(double(logits[t * classes + soft.ids[t]])) / sum) < 1e-5 &&
+                std::abs(soft.space_scores[t] - std::exp(double(logits[(t + 1) * classes - 1])) / sum) < 1e-6;
+    }
+    check(close, std::string(tag) + ": argmax over logits matches a softmax");
 }
 
 void test_can_normalize_label_adapter() {
@@ -741,15 +787,12 @@ void run_on_device(const ContextOptions& options, const char* tag) {
     test_detect_post(ctx, kernels, tag);
     test_rectify_and_argmax(ctx, kernels, tag);
     test_batches(ctx, kernels, tag);
-    std::vector<std::uint32_t> colors(32 * 8, 0xffe0efffu);
-    for (int y = 1; y < 7; ++y)
-        for (int x = 2; x < 16; x += 4) colors[y * 32 + x] = 0xff301409u;
-    auto surface = ctx.create_storage_buffer(colors.size() * 4);
-    surface.upload(colors.data(), colors.size() * 4);
-    const std::array<Rect, 2> boxes{{{0,0,16,8},{16,0,16,8}}};
-    const auto measured = kernels.palettes(surface, 32, 8, boxes);
-    check(measured[0].ink == 0x301409 && measured[0].paper == 0xe0efff &&
-          !measured[1].valid(), "Word palettes preserve RGB order and reject flat fields");
+    packed_kernel_cases(ctx, kernels, check, tag);
+    word_ink_cases([&](const std::vector<std::uint32_t>& image, int w, int h, std::span<const WordFrame> words) {
+        const auto surface = ctx.create_storage_buffer(image.size() * 4);
+        surface.upload(image.data(), image.size() * 4);
+        return kernels.measure_words(surface, w, h, words);
+    }, check, tag);
     std::printf("{\"event\":\"vulkan_ocr_kernels\",\"mode\":\"%s\",\"device\":\"%s\",\"passed\":%s}\n",
                 tag, ctx.device_info().name.c_str(), failures ? "false" : "true");
 }
