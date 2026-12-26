@@ -3,9 +3,10 @@
 #include <cstdint>
 #include <cmath>
 #include <algorithm>
+#include <array>
 #include <stdexcept>
+#include <utility>
 #include <vector>
-#include <unordered_map>
 
 namespace okuread::prototype {
 
@@ -22,11 +23,40 @@ struct Candidate {
     bool seam_window{};
 };
 
+// Finds the boxes near a place on the page. Every box is listed in the cells of
+// a coarse grid that it touches. A read asks for the neighbours of each label
+// and word several times, so the cells share two arrays, and a lookup needs
+// memory of its own only in a crowd.
 class Index {
 public:
-    std::vector<size_t> nearby(Box box) const;
+    // The boxes near one place, in ascending order, each once.
+    class Nearby {
+    public:
+        const std::uint32_t* begin() const noexcept { return more_.empty()?few_.data():more_.data(); }
+        const std::uint32_t* end() const noexcept { return begin()+count_; }
+        [[nodiscard]] bool empty() const noexcept { return !count_; }
+    private:
+        friend class Index;
+        void add(std::uint32_t index) {
+            if(count_<few_.size()) { few_[count_++]=index;return; }
+            if(more_.empty())more_.assign(few_.begin(),few_.end());
+            more_.push_back(index);++count_;
+        }
+        void order() {
+            auto* first=more_.empty()?few_.data():more_.data();
+            std::sort(first,first+count_);
+            count_=static_cast<size_t>(std::unique(first,first+count_)-first);
+        }
+        std::array<std::uint32_t,64> few_;
+        std::vector<std::uint32_t> more_;
+        size_t count_{};
+    };
+    Nearby nearby(Box box) const;
     void add(Box box, size_t index);
 private:
+    // Links count from one, so that zero ends a list and marks a free cell.
+    struct Cell { std::uint64_t key{};std::uint32_t newest{}; };
+    struct Link { std::uint32_t box,older; };
     template<class Callback> static void visit(Box box, Callback callback) {
         constexpr float cell = 128;
         const int x0 = static_cast<int>(std::floor(box.left / cell));
@@ -39,7 +69,16 @@ private:
             for(int x = x0; x <= x1; ++x)
                 callback((static_cast<std::uint64_t>(static_cast<std::uint32_t>(x)) << 32) | static_cast<std::uint32_t>(y));
     }
-    std::unordered_map<std::uint64_t, std::vector<size_t>> buckets_;
+    // Where the cell of this key is, or the free place that it would take.
+    static size_t place(const std::vector<Cell>& cells,std::uint64_t key) noexcept {
+        const auto mask=cells.size()-1;
+        auto i=static_cast<size_t>((key*0x9E3779B97F4A7C15ULL)>>32)&mask;
+        while(cells[i].newest && cells[i].key!=key)i=(i+1)&mask;
+        return i;
+    }
+    std::vector<Cell> cells_; // A power of two, at most half of them in use.
+    std::vector<Link> links_;
+    size_t used_{};
 };
 
 inline Box bounds(const float* points) {
@@ -58,11 +97,27 @@ inline float recognition_height(const gpu::Quad& q) {
 inline float width(const gpu::Quad& q) { return recognition_width(q); }
 inline float height(const gpu::Quad& q) { return recognition_height(q); }
 
-inline std::vector<size_t> Index::nearby(Box box) const {
-    std::vector<size_t> result;
-    visit(box,[&](std::uint64_t key) { if(const auto it=buckets_.find(key);it!=buckets_.end())result.insert(result.end(),it->second.begin(),it->second.end()); });
-    std::sort(result.begin(),result.end());result.erase(std::unique(result.begin(),result.end()),result.end());return result;
+inline Index::Nearby Index::nearby(Box box) const {
+    Nearby result;
+    visit(box,[&](std::uint64_t key) {
+        if(cells_.empty())return;
+        for(auto link=cells_[place(cells_,key)].newest;link;link=links_[link-1].older)result.add(links_[link-1].box);
+    });
+    result.order();
+    return result;
 }
-inline void Index::add(Box box,size_t index) { visit(box,[&](std::uint64_t key) { buckets_[key].push_back(index); }); }
+inline void Index::add(Box box,size_t index) {
+    visit(box,[&](std::uint64_t key) {
+        if(2*(used_+1)>cells_.size()) {
+            std::vector<Cell> larger(std::max<size_t>(256,2*cells_.size()));
+            for(const auto& cell:cells_)if(cell.newest)larger[place(larger,cell.key)]=cell;
+            cells_=std::move(larger);
+        }
+        auto& cell=cells_[place(cells_,key)];
+        if(!cell.newest) { cell.key=key;++used_; }
+        links_.push_back({static_cast<std::uint32_t>(index),cell.newest});
+        cell.newest=static_cast<std::uint32_t>(links_.size());
+    });
+}
 
 }

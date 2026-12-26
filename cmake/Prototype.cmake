@@ -50,6 +50,10 @@ add_library(oku_read_ocr_engine STATIC
   src/prototype/pipeline_recognize.cpp
   src/prototype/pipeline_appearance.cpp
   src/prototype/clock_request.cpp)
+if(NOT OKUREAD_TENSORRT_RTX)
+  # The TensorRT-RTX worker runs the models as exported (decision 0033).
+  target_sources(oku_read_ocr_engine PRIVATE src/prototype/model_plugins.cpp)
+endif()
 target_include_directories(oku_read_ocr_engine PUBLIC src/prototype)
 target_include_directories(oku_read_ocr_engine SYSTEM PRIVATE "${OKUREAD_TENSORRT_DIR}/include")
 target_link_libraries(oku_read_ocr_engine PUBLIC oku_read_core oku_read_ocr_kernels CUDA::cuda_driver bcrypt shell32 ole32 d3d11 dxgi)
@@ -184,10 +188,10 @@ if(OKUREAD_BUILD_TESTS)
   add_test(NAME native_runtime_line_appearance COMMAND oku_read_line_appearance_tests)
   set_tests_properties(native_runtime_line_appearance PROPERTIES LABELS headless TIMEOUT 30 RESOURCE_LOCK okuread_gpu)
 
-  add_executable(oku_read_gpu_tests tests/prototype_gpu_tests.cpp)
+  add_executable(oku_read_gpu_tests tests/prototype_gpu_tests.cpp tests/model_operations_tests.cpp)
   target_link_libraries(oku_read_gpu_tests PRIVATE oku_read_ocr_engine)
   add_test(NAME prototype_gpu_algorithms COMMAND oku_read_gpu_tests)
-  set_tests_properties(prototype_gpu_algorithms PROPERTIES LABELS offscreen TIMEOUT 30 RESOURCE_LOCK okuread_gpu)
+  set_tests_properties(prototype_gpu_algorithms PROPERTIES LABELS offscreen TIMEOUT 60 RESOURCE_LOCK okuread_gpu)
 
   add_test(NAME prototype_runtime_offscreen COMMAND oku_read_worker --offscreen-self-test)
   set_tests_properties(prototype_runtime_offscreen PROPERTIES LABELS offscreen TIMEOUT 30 RESOURCE_LOCK okuread_gpu)

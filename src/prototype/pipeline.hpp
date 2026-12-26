@@ -73,10 +73,13 @@ public:
     static void request_wake_without_models() noexcept;
     void request_wake(const Cancel& stop);
     // After a whole request has been analysed (every monitor, not cancelled):
-    // starts creating, off this thread, the spare detector contexts that the
-    // request's tile-shape changes asked for. Every later bind or inference,
-    // including request_wake, first waits for that creation to finish.
-    void create_spare_contexts() noexcept;
+    // starts creating, off this thread, one of the spare contexts that requests
+    // have asked for. Every later bind or inference, including request_wake,
+    // first waits for that creation to finish, and the driver creates contexts
+    // one after another. So a request never waits for more than one.
+    // all: create every one of them, even for a batch size missed only once.
+    // Repeated reads of a page then use the same batch sizes.
+    void create_spare_contexts(bool all=false) noexcept;
     [[nodiscard]] ClockRequestState test_clock_request() const noexcept;
     void test_request_warmup(const Cancel& stop={});
     double test_request_warmup_ms() const;

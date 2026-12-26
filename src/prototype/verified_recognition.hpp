@@ -154,6 +154,13 @@ inline bool label_key(State& cache,const gpu::Image& image,const gpu::Quad& labe
     return cache.regional(descriptor,std::span(&region,1),key);
 }
 
+// How PackedRows uses a model.
+template<class Send,class Close,class Wait>
+struct PackedModel {
+    Send send;   // (layout,slot): queues a batch and returns where its result will be.
+    Close close; // No batch follows for now.
+    Wait wait;   // (slot): returns when the result has arrived.
+};
 // Reads the labels of packed calls that have no saved reading. A row without
 // any known label keeps its plan, so a page read for the first time runs
 // exactly the planned rows. The rest are packed again into fewer rows.
@@ -161,8 +168,10 @@ class PackedRows {
     struct Result {
         std::vector<int> counts;
         std::vector<gpu::Token> tokens;
+        size_t missing{}; // Labels that the GPU still has to read.
     };
     struct Destination {
+        Result* call{};
         int* count{};
         std::span<gpu::Token> tokens;
         Digest key{};
@@ -173,9 +182,12 @@ class PackedRows {
         gpu::PackLayout layout;
         TokenPacket result;
     };
-    static constexpr size_t limit=16;
+    // At most this many calls are planned together.
+    static constexpr size_t limit=64;
     std::array<Result,limit> ready_;
-    size_t begin_{},end_{};
+    // Batches on their way, oldest first.
+    std::array<Batch,gpu::queued_batches> sent_;
+    size_t begin_{},end_{},oldest_{},pending_{};
 
     // A blank label keeps its first token: it holds the weakest confidence.
     static size_t kept(int count,size_t room) {
@@ -193,58 +205,45 @@ class PackedRows {
         if(count<0 || size_t(count)>label.tokens.size())throw std::runtime_error("Invalid cached label.");
         TokenPacket{{label.count,1},label.tokens.first(kept(count,label.tokens.size()))}.restore(payload);
     }
-public:
-    // At most sixteen logical calls are staged on the CPU. Each physical
-    // dispatch still fits one ordinary preallocated N=8 input and readback.
-    // The device buffers are reused in stream order. A group shares one
-    // existing wait but each download has its own preallocated host span.
-    static constexpr size_t group_calls=4;
-    static constexpr size_t count_capacity=2*gpu::pack_capacity;
-    template<class Proof,class Submit,class Finish,class Cancelled>
-    bool gather(Cache& cache,std::span<const RecognizerCall> calls,size_t index,int steps,
-                Proof proof,Submit submit,Finish finish,Cancelled cancelled) {
-        if(index<end_)return true;
+    static std::span<gpu::Token> label_tokens(std::span<gpu::Token> tokens,const gpu::PackSlot& slot,int steps) {
+        const auto first=size_t(slot.offset)*steps/gpu::pack_width;
+        const auto count=(size_t(slot.width)*steps+gpu::pack_width-1)/gpu::pack_width;
+        return tokens.subspan(size_t(slot.row)*steps+first,std::min(count,size_t(steps)-first));
+    }
+
+    // Waits for the oldest batch and hands its labels to their calls.
+    template<class Model>
+    void receive(Cache& cache,int steps,Model& model) {
+        const auto& batch=sent_[oldest_];
+        model.wait(oldest_);
+        for(size_t k=0;k<batch.targets.size();++k) {
+            const auto& label=batch.targets[k];
+            *label.count=batch.result.counts[k];
+            std::ranges::copy(label_tokens(batch.result.tokens,batch.layout.slot[k],steps),label.tokens.begin());
+            save(cache,label);
+            --label.call->missing;
+        }
+        oldest_=(oldest_+1)%sent_.size();
+        --pending_;
+    }
+
+    template<class Proof,class Model,class Cancelled>
+    bool send(Cache& cache,std::span<const RecognizerCall> calls,size_t index,int steps,
+              Proof& proof,Model& model,Cancelled& cancelled) {
         begin_=end_=index;
         Bytes payload;
         Batch next;
-        std::array<Batch,group_calls> group;
-        size_t queued{},counts{};
-        const auto label_tokens=[&](std::span<gpu::Token> tokens,const gpu::PackSlot& slot) {
-            const auto first=size_t(slot.offset)*steps/gpu::pack_width;
-            const auto count=(size_t(slot.width)*steps+gpu::pack_width-1)/gpu::pack_width;
-            return tokens.subspan(size_t(slot.row)*steps+first,std::min(count,size_t(steps)-first));
-        };
-        const auto stop=[&] {
-            if(!cancelled())return false;
-            // A live stream can still be writing the shared host spans.
-            // Complete submitted work without publishing its pending rows.
-            if(queued)finish(queued);
-            return true;
-        };
-        const auto drain=[&] {
-            if(!queued)return;
-            finish(queued);
-            for(auto& batch:std::span(group).first(queued)) {
-                for(size_t k=0;k<batch.targets.size();++k) {
-                    const auto& label=batch.targets[k];
-                    *label.count=batch.result.counts[k];
-                    std::ranges::copy(label_tokens(batch.result.tokens,batch.layout.slot[k]),label.tokens.begin());
-                    save(cache,label);
-                }
-            }
-            counts=queued=0;
-        };
-        const auto flush=[&]{
+        const auto flush=[&] {
             if(!next.layout.rows)return true;
-            if(stop())return false;
-            if(counts+next.layout.slots>count_capacity)drain();
-            next.result=submit(next.layout,queued,counts);
+            if(cancelled())return false;
+            if(pending_==sent_.size())receive(cache,steps,model);
+            const auto slot=(oldest_+pending_)%sent_.size();
+            next.result=model.send(next.layout,slot);
             if(next.result.counts.size()<size_t(next.layout.slots) || next.result.tokens.size()!=size_t(next.layout.rows)*steps)
                 throw std::runtime_error("Invalid packed recognition result.");
-            counts+=next.layout.slots;
-            group[queued]=std::move(next);
+            sent_[slot]=std::move(next);
             next={};
-            if(++queued==group_calls)drain();
+            ++pending_;
             return true;
         };
         struct Row {
@@ -265,24 +264,26 @@ public:
         };
         Row missing;
         std::vector<Row> loose;
-        while(end_<calls.size() && end_-begin_<limit && calls[end_].packed){
-            if(stop())return false;
+        while(end_<calls.size() && end_-begin_<limit && calls[end_].packed) {
+            if(cancelled())return false;
             const auto& layout=calls[end_].layout;
             auto& saved=ready_[end_-begin_];
             saved.counts.resize(layout.slots);
             saved.tokens.resize(size_t(layout.rows)*steps);
-            for(int row=0;row<layout.rows;++row){
+            saved.missing=0;
+            for(int row=0;row<layout.rows;++row) {
                 missing.clear();
                 const int first=layout.rowFirst[row],last=layout.rowFirst[row+1];
                 for(int k=first;k<last;++k) {
                     const auto& slot=layout.slot[k];
-                    Destination label{&saved.counts[k],label_tokens(saved.tokens,slot)};
+                    Destination label{&saved,&saved.counts[k],label_tokens(saved.tokens,slot,steps)};
                     label.verified=proof(slot,label.key);
                     if(label.verified && cache.get(label.key,payload)) {
                         restore(label,payload);
                         ++hits;
                         continue;
                     }
+                    ++saved.missing;
                     missing.slots.push_back(slot);
                     missing.targets.push_back(label);
                 }
@@ -310,9 +311,25 @@ public:
         }
         for(auto& row:loose)if(!add(row))return false;
         if(!flush())return false;
-        drain();
+        model.close();
         return true;
     }
+public:
+    // Completes call `index`. The first use plans it together with the calls
+    // behind it and queues all their batches, so that the GPU reads the next
+    // batch while the caller decodes this call. False means cancelled.
+    template<class Proof,class Model,class Cancelled>
+    bool gather(Cache& cache,std::span<const RecognizerCall> calls,size_t index,int steps,
+                Proof proof,Model&& model,Cancelled cancelled) {
+        if(index>=end_ && !send(cache,calls,index,steps,proof,model,cancelled))return false;
+        while(ready_[index-begin_].missing) {
+            if(cancelled())return false;
+            receive(cache,steps,model);
+        }
+        return true;
+    }
+    // Batches whose results the GPU may still be writing.
+    size_t outstanding() const { return pending_; }
     size_t hits{};
     TokenPacket packet(size_t index) {
         if(index<begin_ || index>=end_)throw std::logic_error("Unscheduled recognition packet.");

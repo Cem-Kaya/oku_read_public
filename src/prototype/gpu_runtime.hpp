@@ -6,10 +6,15 @@
 #endif
 #include <cuda.h>
 #include <cuda_runtime_api.h>
+#include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 #include <new>
 
@@ -63,14 +68,17 @@ public:
         ++waits_;
         check(cudaEventRecord(done_,stream_),"record_ocr_completion");
         check(cudaEventSynchronize(done_),"wait_ocr_completion");
+        ++drained_;
     }
+    // Changes whenever everything queued so far has finished.
+    [[nodiscard]] std::uint64_t drained() const noexcept { return drained_; }
     // Waits for one recorded point of this stream, not for later queued work.
     void wait_for(cudaEvent_t event) const {
         ++waits_;
         check(cudaEventSynchronize(event),"wait_ocr_event");
     }
 private:
-    cudaStream_t stream_{};cudaEvent_t done_{};mutable std::uint64_t waits_{};
+    cudaStream_t stream_{};cudaEvent_t done_{};mutable std::uint64_t waits_{},drained_{};
 };
 template<class T> class DeviceBuffer {
 public:
@@ -106,6 +114,29 @@ public:
     }
     [[nodiscard]] T* get() const noexcept { return data_; }
 private:T* data_{};size_t capacity_{};
+};
+// Sends small tables to the GPU through pinned memory. A copy from ordinary
+// memory can keep the caller waiting for the work queued before it. The space
+// is free again after each complete wait of the stream.
+class Uploads {
+public:
+    void reserve() { (void)memory_.reserve(capacity); }
+    // `from` may change as soon as this returns.
+    template<class T> void copy(T* to,std::span<const std::type_identity_t<T>> from,const Stream& stream,const char* operation) {
+        static_assert(std::is_trivially_copyable_v<T>);
+        if(from.empty())return;
+        if(drained_!=stream.drained()) { drained_=stream.drained();used_=0; }
+        const auto bytes=from.size_bytes();
+        const void* source=from.data();
+        if(bytes<=capacity-used_) {
+            source=std::memcpy(memory_.reserve(capacity)+used_,source,bytes);
+            used_=std::min(capacity,used_+(bytes+63)/64*64);
+        }
+        check(cudaMemcpyAsync(to,source,bytes,cudaMemcpyHostToDevice,stream.get()),operation);
+    }
+private:
+    static constexpr size_t capacity=4ULL*1024*1024;
+    HostBuffer<std::byte> memory_;size_t used_{};std::uint64_t drained_{};
 };
 inline double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();

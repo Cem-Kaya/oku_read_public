@@ -64,17 +64,31 @@ private:
         std::fprintf(diagnostic_output(),"{\"event\":\"routed_call\",\"small\":%s,\"samples\":%d,\"width\":%d,\"context_tensor_bytes\":%zu}\n",small?"true":"false",samples,width,p.small_recognizer->memory_bytes()+p.recognizer.memory_bytes());
     }
 
-    // A small change on screen leaves one or two rows to read. Run those in a
-    // short batch once the model can keep both batch sizes ready.
-    static int batch_rows(Engine& model,int rows) {
+    // A small change on screen leaves a few rows to read, and most reads send a
+    // few doubtful rows to Medium. Such a call runs in the smallest batch that
+    // the model keeps ready: eight, two and four rows, in that order.
+    static int batch_rows(const Engine& model,int rows) {
 #ifdef OKUREAD_TENSORRT_RTX
         (void)model;(void)rows;
-        return gpu::recognition_batch;
 #else
-        if(rows>gpu::short_batch)return gpu::recognition_batch;
-        if(model.keeps_two_shapes())return gpu::short_batch;
-        model.want_second_shape();
+        if(rows<=gpu::short_batch && model.keeps_shapes(2))return gpu::short_batch;
+        if(rows<=gpu::half_batch && model.keeps_shapes(3))return gpu::half_batch;
+#endif
         return gpu::recognition_batch;
+    }
+    // The same for a last Small call without a partner: sixteen, eight and two rows.
+    static int unpaired_rows(const Engine& model,int rows) {
+        if(rows<=gpu::short_batch && model.keeps_shapes(3))return gpu::short_batch;
+        return model.keeps_shapes(2)?gpu::recognition_batch:model.rows_per_call();
+    }
+    // Tell the model when a call had to use a larger batch than its rows need.
+    static void report_batch(Engine& model,int rows,int batch) {
+#ifdef OKUREAD_TENSORRT_RTX
+        (void)model;(void)rows;(void)batch;
+#else
+        const bool halves=model.rows_per_call()==gpu::recognition_batch;
+        const int needed=rows<=gpu::short_batch?gpu::short_batch:halves && rows<=gpu::half_batch?gpu::half_batch:gpu::recognition_batch;
+        if(batch>needed)model.want_shapes(3);
 #endif
     }
 
@@ -120,6 +134,15 @@ private:
         if(ctx.ahead)for(size_t i=0;i<rec_slots.size();++i)rec_slots[i].packet=p.ahead_host_recognition[i].get();
 
         verified::PackedRows packed_rows;
+        // The host buffers serve every read. A cancelled or failed one must not
+        // leave the GPU writing to them.
+        const struct Drain {
+            const Stream& stream;
+            const verified::PackedRows& rows;
+            ~Drain() { if(rows.outstanding())(void)cudaStreamSynchronize(stream.get()); }
+        } drain{p.stream,packed_rows};
+        // Queued calls whose time has not been read yet.
+        std::array<bool,gpu::queued_batches> measured{};
         for(size_t call_index=0;call_index<jobs.size();++call_index) {
             const auto& call=jobs[call_index];
             if(ctx.cancelled())return false;
@@ -132,14 +155,17 @@ private:
             ctx.progress(std::format("Recognizing text: group {}",ctx.result.recognizer_calls+1));
             auto& selected_engine=small?*p.small_recognizer:p.recognizer;
             const bool pad_batch=mode.fixed_batch && rows<=gpu::recognition_batch;
+            const bool reuse_rows=mode.reuse_regions && call.packed && !pack_policy.medium && mode.retry_batched && !parity.enabled();
+            // Two Small calls fill one batch. The rows of a batch never influence
+            // each other, and the second eight take half as long as the first.
+            const bool paired=reuse_rows && small && pad_batch && width==gpu::pack_width && selected_engine.rows_per_call()==2*gpu::recognition_batch;
             const auto bind=[&](int used) {
-                const int batch=pad_batch?batch_rows(selected_engine,used):used;
+                const int batch=paired?2*gpu::recognition_batch:pad_batch?batch_rows(selected_engine,used):used;
                 return selected_engine.bind(std::array<std::int64_t,4>{batch,3,48,width});
             };
             auto binding=bind(rows);
-            // Both batch sizes read a row alike. Its saved reading serves either.
+            // Every batch size reads a row alike. Its saved reading serves them all.
             const std::array<std::int64_t,4> shape{pad_batch?gpu::recognition_batch:rows,3,48,width};
-            const bool reuse_rows=mode.reuse_regions && call.packed && !pack_policy.medium && mode.retry_batched;
             bool recognizer_prepared=false;
             const auto prepare_recognizer=[&](const gpu::PackLayout& layout){
                 const int used=call.packed?layout.rows:rows;
@@ -149,7 +175,7 @@ private:
                 else gpu::RectifyBatch(image,p.crops.get(),static_cast<int>(first),samples,binding.input,width,p.stream.get(),mode.pack_labels);
                 if(bind_rows>used)check(cudaMemsetAsync(binding.input+static_cast<size_t>(used)*3*48*width,0,static_cast<size_t>(bind_rows-used)*3*48*width*sizeof(float),p.stream.get()),"recognizer_pad_rows");
                 check(cudaGetLastError(),"recognizer_preprocess");recognizer_prepared=true;};
-            const int steps=static_cast<int>(binding.output_shape[1]),classes=static_cast<int>(binding.output_shape[2]);
+            const int steps=static_cast<int>(binding.output_shape[1]),classes=binding.classes;
             if(call.packed && steps*8!=gpu::pack_width)throw std::runtime_error("Packed recognition requires one timestep per eight input columns.");
             const auto token_slots=static_cast<size_t>(rows)*steps;
             // Packed counts carry each slot's token count, then its gap-token count.
@@ -188,7 +214,7 @@ private:
                         check(cudaMemsetAsync(output->tokens,0,token_slots*sizeof(gpu::Token),p.stream.get()),"ahead_initialize_tokens");
                         // Pass the tensor width actually bound (always 1024 here:
                         // buckets refuse this path), as the primary decode does.
-                        gpu::DecodeBatch(binding.output,samples,steps,classes,p.crops.get(),static_cast<int>(next),width,p.ids.get(),p.scores.get(),output->tokens,output->counts,p.stream.get(),mode.pack_labels);check(cudaGetLastError(),"ahead_decode");
+                        gpu::DecodeBatch(binding.output,samples,steps,classes,p.crops.get(),static_cast<int>(next),width,p.ids.get(),p.scores.get(),output->tokens,output->counts,p.stream.get(),mode.pack_labels,binding.compact_scores());check(cudaGetLastError(),"ahead_decode");
                         check(cudaMemcpyAsync(slot.packet,output,offsetof(Impl::RecognizerPacket,tokens)+token_slots*sizeof(gpu::Token),cudaMemcpyDeviceToHost,p.stream.get()),"ahead_recognition_packet");
                         slot.ready=true;++submitted;++ctx.result.recognizer_calls;
                     trace_routed_call(small,samples,width);
@@ -199,26 +225,76 @@ private:
                 verified::append(recognizer_payload,found->packet->tokens,token_slots*sizeof(gpu::Token));
                 found->ready=false;recognizer_hit=true;
             }
-            const auto finish=[&](size_t queued){
-                p.stream.wait();
-                if(ctx.timing)for(size_t slot=0;slot<queued;++slot)
+            constexpr size_t row_elements=size_t(3)*48*gpu::pack_width;
+            struct Half { gpu::PackLayout layout;size_t slot; };
+            std::optional<Half> half;
+            const auto packed_packet=[&](const gpu::PackLayout& layout,size_t slot) {
+                constexpr size_t batch_tokens=gpu::recognition_batch*(gpu::pack_width/8);
+                const size_t tokens=size_t(layout.rows)*steps,counts=size_t(layout.slots);
+                if(slot>=gpu::queued_batches || tokens>batch_tokens || counts>gpu::pack_capacity)
+                    throw std::logic_error("Packed recognition batch exceeds the reserved host buffers.");
+                return TokenPacket{{p.host_counts.reserve(gpu::queued_batches*gpu::pack_capacity)+slot*gpu::pack_capacity,counts},
+                                   {p.host_tokens.reserve(gpu::queued_batches*batch_tokens)+slot*batch_tokens,tokens}};
+            };
+            const auto launch_rows=[&](int rows_bound,size_t slot) {
+                binding=selected_engine.bind(std::array<std::int64_t,4>{rows_bound,3,48,width});
+                const auto enqueue_begin=ctx.timing?std::chrono::steady_clock::now():ctx.started;
+                enqueue_recognition(selected_engine,2,slot);
+                measured[slot]=ctx.timing!=nullptr;
+                if(ctx.timing)ctx.timing->recognizer_enqueue_ms+=elapsed_ms(enqueue_begin);
+                ++ctx.result.recognizer_calls;
+                ++p.cache.rec_new;
+            };
+            const auto decode_half=[&](int first_row,const Half& part) {
+                const auto packet=packed_packet(part.layout,part.slot);
+                const auto* scores=binding.output+size_t(first_row)*steps*size_t(binding.output_shape[2]);
+                check(cudaMemsetAsync(p.tokens.reserve(packet.tokens.size()),0,packet.tokens.size_bytes(),p.stream.get()),"initialize_bounded_token_output");
+                gpu::DecodePacked(scores,steps,classes,part.layout,p.ids.reserve(packet.tokens.size()),p.scores.reserve(packet.tokens.size()),
+                    p.tokens.get(),p.counts.reserve(2*packet.counts.size()),p.stream.get(),mode.pack_labels,binding.compact_scores());
+                check(cudaGetLastError(),"recognizer_decode");
+                // Only the slot counts are used. Gap counts stay on the device.
+                check(cudaMemcpyAsync(packet.counts.data(),p.counts.get(),packet.counts.size_bytes(),cudaMemcpyDeviceToHost,p.stream.get()),"token_counts_metadata");
+                check(cudaMemcpyAsync(packet.tokens.data(),p.tokens.get(),packet.tokens.size_bytes(),cudaMemcpyDeviceToHost,p.stream.get()),"bounded_token_metadata");
+                check(cudaEventRecord(p.rows_ready[part.slot],p.stream.get()),"packed_rows_ready");
+            };
+            // The input buffer is reserved for the largest batch at load, so its
+            // address is the same for every batch size.
+            const auto submit_half=[&](const gpu::PackLayout& layout,size_t slot) {
+                auto* input=binding.input+(half?gpu::recognition_batch*row_elements:0);
+                gpu::RectifyPacked(image,p.crops.get(),layout,input,p.stream.get(),mode.pack_labels);
+                if(layout.rows<gpu::recognition_batch)
+                    check(cudaMemsetAsync(input+layout.rows*row_elements,0,(gpu::recognition_batch-layout.rows)*row_elements*sizeof(float),p.stream.get()),"recognizer_pad_rows");
+                check(cudaGetLastError(),"recognizer_preprocess");
+                if(!half) { half=Half{layout,slot};return packed_packet(layout,slot); }
+                launch_rows(2*gpu::recognition_batch,slot);
+                decode_half(0,*half);
+                decode_half(gpu::recognition_batch,{layout,slot});
+                half.reset();
+                return packed_packet(layout,slot);
+            };
+            const auto launch_single_half=[&] {
+                if(!half)return;
+                const int batch=unpaired_rows(selected_engine,half->layout.rows);
+                report_batch(selected_engine,half->layout.rows,batch);
+                if(batch>gpu::recognition_batch)
+                    check(cudaMemsetAsync(binding.input+gpu::recognition_batch*row_elements,0,(batch-gpu::recognition_batch)*row_elements*sizeof(float),p.stream.get()),"recognizer_pad_rows");
+                launch_rows(batch,half->slot);
+                decode_half(0,*half);
+                half.reset();
+            };
+            const auto measure_call=[&](size_t slot) {
+                if(std::exchange(measured[slot],false))
                     measure_inference(retry_pass?ctx.timing->medium_retry:small?ctx.timing->small_recognition:ctx.timing->medium_recognition,slot);
             };
-            const auto submit=[&](const gpu::PackLayout& layout,size_t slot=0,size_t count_offset=0){
+            const auto submit=[&](const gpu::PackLayout& layout,size_t slot=0){
+                if(paired)return submit_half(layout,slot);
                 if(reuse_rows || !recognizer_prepared)prepare_recognizer(layout);
                 const size_t physical_slots=call.packed?size_t(layout.rows)*steps:token_slots;
                 const size_t physical_counts=call.packed?2ULL*layout.slots:count_ints;
                 // Verified rows consume only the slot counts. Gap counts remain
                 // available in the serial diagnostic path.
-                constexpr size_t batch_tokens=gpu::recognition_batch*(gpu::pack_width/8);
-                static_assert(batch_tokens*verified::PackedRows::group_calls<=8*1024);
-                const size_t transfer_counts=reuse_rows?size_t(layout.slots):physical_counts;
-                const size_t token_offset=slot*batch_tokens;
-                if(reuse_rows && (slot>=verified::PackedRows::group_calls || physical_slots>batch_tokens ||
-                                  count_offset+transfer_counts>verified::PackedRows::count_capacity))
-                    throw std::logic_error("Packed recognition batch exceeds the reserved host buffers.");
-                const TokenPacket fresh{{p.host_counts.reserve(count_offset+transfer_counts)+count_offset,transfer_counts},
-                                        {p.host_tokens.reserve(token_offset+physical_slots)+token_offset,physical_slots}};
+                const TokenPacket fresh=reuse_rows?packed_packet(layout,slot):
+                    TokenPacket{{p.host_counts.reserve(physical_counts),physical_counts},{p.host_tokens.reserve(physical_slots),physical_slots}};
                 const auto replay_before=selected_engine.replay_stats();
                 const auto enqueue_begin=ctx.timing?std::chrono::steady_clock::now():ctx.started;
                 size_t upcoming=samples==gpu::recognition_batch?(input.size()-first-gpu::recognition_batch)/gpu::recognition_batch:0;
@@ -234,23 +310,28 @@ private:
                     upcoming=0;
                     for(size_t next=call_index+1;next<jobs.size() && upcoming<2 && (pad_batch || jobs[next].rows()==rows) && (retry_pass || !mode.routed || small_at(indices,jobs[next].first)==small);++next)++upcoming;
                 }
-                if(pad_batch)upcoming=2;
+                if(pad_batch) {
+                    upcoming=2;
+                    report_batch(selected_engine,call.packed?layout.rows:rows,static_cast<int>(binding.output_shape[0]));
+                }
                 if(diagnostic_trace)check(cudaEventRecord(ctx.gpu_timing.events[3],p.stream.get()),"profile_recognizer_begin");
                 enqueue_recognition(selected_engine,static_cast<unsigned>(std::min<size_t>(upcoming,2)),slot);
+                measured[slot]=ctx.timing!=nullptr;
                 if(diagnostic_trace)check(cudaEventRecord(ctx.gpu_timing.events[4],p.stream.get()),"profile_recognizer_inference");
                 if(ctx.timing)ctx.timing->recognizer_enqueue_ms+=elapsed_ms(enqueue_begin);
                 if(mode.buckets && ctx.opts.bucket_trace){const auto replay_after=selected_engine.replay_stats();std::printf("{\"event\":\"bucket_replay\",\"width\":%d,\"batch\":%d,\"hits\":%llu,\"captures\":%llu,\"memory_bytes\":%zu}\n",width,samples,static_cast<unsigned long long>(replay_after.replays-replay_before.replays),static_cast<unsigned long long>(replay_after.captures-replay_before.captures),selected_engine.memory_bytes());}
                 if(cache_tokens || reuse_rows || !ctx.opts.fast_detector_post)check(cudaMemsetAsync(p.tokens.reserve(physical_slots),0,physical_slots*sizeof(gpu::Token),p.stream.get()),"initialize_bounded_token_output");
                 else (void)p.tokens.reserve(physical_slots);
                 if(call.packed)gpu::DecodePacked(binding.output,steps,classes,layout,p.ids.reserve(physical_slots),p.scores.reserve(physical_slots),
-                    p.tokens.reserve(physical_slots),p.counts.reserve(physical_counts),p.stream.get(),mode.pack_labels);
+                    p.tokens.reserve(physical_slots),p.counts.reserve(physical_counts),p.stream.get(),mode.pack_labels,binding.compact_scores());
                 else gpu::DecodeBatch(binding.output,samples,steps,classes,p.crops.get(),static_cast<int>(first),width,p.ids.reserve(physical_slots),p.scores.reserve(physical_slots),
-                    p.tokens.reserve(physical_slots),p.counts.reserve(samples),p.stream.get(),mode.pack_labels);
+                    p.tokens.reserve(physical_slots),p.counts.reserve(samples),p.stream.get(),mode.pack_labels,binding.compact_scores());
                 check(cudaGetLastError(),"recognizer_decode");
                 if(diagnostic_trace){check(cudaEventRecord(ctx.gpu_timing.events[5],p.stream.get()),"profile_recognizer_decode");profiled_call=true;}
                 check(cudaMemcpyAsync(fresh.counts.data(),p.counts.get(),fresh.counts.size_bytes(),cudaMemcpyDeviceToHost,p.stream.get()),"token_counts_metadata");
                 check(cudaMemcpyAsync(fresh.tokens.data(),p.tokens.get(),fresh.tokens.size_bytes(),cudaMemcpyDeviceToHost,p.stream.get()),"bounded_token_metadata");
-                if(!reuse_rows)finish(1);
+                if(reuse_rows)check(cudaEventRecord(p.rows_ready[slot],p.stream.get()),"packed_rows_ready");
+                else { p.stream.wait();measure_call(slot); }
                 ++ctx.result.recognizer_calls;
                 if(!retry_pass)trace_routed_call(small,samples,width);
                 ++p.cache.rec_new;
@@ -258,13 +339,17 @@ private:
             };
             TokenPacket packet;
             if(reuse_rows){
+                // A neighbour can cost a long line a letter. Lines that keep a
+                // row each never take a reading from a shared row.
                 const auto model=verified::sha(identity.descriptor(p.cache.authority,
-                    retry_pass?"medium-packed-label":"small-packed-label",0));
+                    retry_pass?"medium-packed-label":call.alone?"small-single-label":"small-packed-label",0));
                 const auto prove=[&](const gpu::PackSlot& slot,verified::Digest& key) {
                     return verified::label_key(p.cache,image,input[size_t(slot.crop)],model,key);
                 };
+                const auto wait=[&](size_t slot) { p.stream.wait_for(p.rows_ready[slot]);measure_call(slot); };
                 const auto prior=packed_rows.hits;
-                if(!packed_rows.gather(p.cache.recognizer,jobs,call_index,steps,prove,submit,finish,[&]{return ctx.cancelled();}))return false;
+                if(!packed_rows.gather(p.cache.recognizer,jobs,call_index,steps,prove,
+                    verified::PackedModel{submit,launch_single_half,wait},[&]{return ctx.cancelled();}))return false;
                 verified::record_hits(p.cache,packed_rows.hits-prior);
                 packet=packed_rows.packet(call_index);
             }else if(recognizer_hit){
@@ -322,10 +407,10 @@ private:
                         const auto retry=p.recognizer.bind(serial.shape());
                         gpu::RectifyBatch(image,p.crops.get(),int(first+sample),1,retry.input,serial.input_width,p.stream.get(),mode.pack_labels);
                         enqueue_recognition(p.recognizer,2);++ctx.result.recognizer_calls;
-                        const int rs=int(retry.output_shape[1]),rc=int(retry.output_shape[2]);
+                        const int rs=int(retry.output_shape[1]),rc=retry.classes;
                         // Separate host packet: preserve the remaining Small samples and audit identity.
                         std::vector<gpu::Token> retry_tokens(rs);int retry_count{};
-                        gpu::DecodeBatch(retry.output,1,rs,rc,p.crops.get(),int(first+sample),serial.readout_width,p.ids.reserve(rs),p.scores.reserve(rs),p.tokens.reserve(rs),p.counts.reserve(1),p.stream.get(),mode.pack_labels);
+                        gpu::DecodeBatch(retry.output,1,rs,rc,p.crops.get(),int(first+sample),serial.readout_width,p.ids.reserve(rs),p.scores.reserve(rs),p.tokens.reserve(rs),p.counts.reserve(1),p.stream.get(),mode.pack_labels,retry.compact_scores());
                         check(cudaMemcpyAsync(&retry_count,p.counts.get(),sizeof(int),cudaMemcpyDeviceToHost,p.stream.get()),"doubt_count");
                         check(cudaMemcpyAsync(retry_tokens.data(),p.tokens.get(),rs*sizeof(gpu::Token),cudaMemcpyDeviceToHost,p.stream.get()),"doubt_tokens");p.stream.wait();
                         if(ctx.timing)measure_inference(ctx.timing->medium_retry);
@@ -377,17 +462,25 @@ private:
         gpu::RectifyBatch(image,diagnostic_quads.get(),0,batch,real_tensors.reserve(batch*sample_elements),reference.input_width,p.stream.get());
         // Preserve the exact original crop tensor; never read image tensors to CPU.
         check(cudaMemcpyAsync(real_tensors.get(),original,sample_elements*sizeof(float),cudaMemcpyDeviceToDevice,p.stream.get()),"diagnostic_identical_sample");
+        bool compact{};
         const auto infer=[&](int samples,bool duplicate){
-            const auto b=p.recognizer.bind(reference.shape(samples));
+            const auto b=p.recognizer.bind(reference.shape(samples));compact=b.compact_scores();
             for(int j=0;j<samples;++j)check(cudaMemcpyAsync(b.input+size_t(j)*sample_elements,real_tensors.get()+(duplicate?0:size_t(j)*sample_elements),sample_elements*sizeof(float),cudaMemcpyDeviceToDevice,p.stream.get()),"diagnostic_tensor_copy");
             p.recognizer.enqueue(p.stream.get());std::vector<float> probabilities(size_t(b.output_shape[1])*size_t(b.output_shape[2]));
             check(cudaMemcpyAsync(probabilities.data(),b.output,probabilities.size()*sizeof(float),cudaMemcpyDeviceToHost,p.stream.get()),"diagnostic_output_probabilities");p.stream.wait();return probabilities;
         };
         const auto alone=infer(1,false),copies=infer(batch,true),mixed=infer(batch,false);
         if(alone.size()!=copies.size() || alone.size()!=mixed.size())throw std::runtime_error("Diagnostic output shapes differ.");
-        double duplicate_delta{},mixed_delta{};
-        for(size_t j=0;j<alone.size();++j){if(!std::isfinite(alone[j]) || !std::isfinite(copies[j]) || !std::isfinite(mixed[j]))throw std::runtime_error("Nonfinite diagnostic output.");duplicate_delta=std::max(duplicate_delta,std::abs(double(alone[j])-copies[j]));mixed_delta=std::max(mixed_delta,std::abs(double(alone[j])-mixed[j]));}
-        std::fprintf(diagnostic_output(),"{\"event\":\"retry_tensor_diagnosis\",\"crop\":%zu,\"fallback\":%s,\"duplicate_max_abs\":%.9g,\"mixed_max_abs\":%.9g,\"identical_tensor\":true,\"other_real_crops\":%d,\"output_kind\":\"post_softmax_probability\"}\n",index,fallback?"true":"false",duplicate_delta,mixed_delta,batch-1);
+        double duplicate_delta{},mixed_delta{};int duplicate_classes{},mixed_classes{};
+        for(size_t j=0;j<alone.size();++j){
+            if(!std::isfinite(alone[j]) || !std::isfinite(copies[j]) || !std::isfinite(mixed[j]))throw std::runtime_error("Nonfinite diagnostic output.");
+            // The first compact score names a class. It is not a probability.
+            if(compact && j%gpu::class_scores==0){duplicate_classes+=alone[j]!=copies[j];mixed_classes+=alone[j]!=mixed[j];continue;}
+            duplicate_delta=std::max(duplicate_delta,std::abs(double(alone[j])-copies[j]));mixed_delta=std::max(mixed_delta,std::abs(double(alone[j])-mixed[j]));
+        }
+        std::fprintf(diagnostic_output(),"{\"event\":\"retry_tensor_diagnosis\",\"crop\":%zu,\"fallback\":%s,\"duplicate_max_abs\":%.9g,\"mixed_max_abs\":%.9g,\"identical_tensor\":true,\"other_real_crops\":%d,\"output_kind\":\"%s\"",index,fallback?"true":"false",duplicate_delta,mixed_delta,batch-1,compact?"best_class_and_space_probability":"post_softmax_probability");
+        if(compact)std::fprintf(diagnostic_output(),",\"duplicate_changed_classes\":%d,\"mixed_changed_classes\":%d",duplicate_classes,mixed_classes);
+        std::fprintf(diagnostic_output(),"}\n");
         if(ticket==0)std::fprintf(diagnostic_output(),"{\"event\":\"retry_engine_inspector\",\"medium_plan_sha256\":\"%s\",\"bf16_recipe\":%s,\"inspector\":%s}\n",p.recognizer.plan_digest().c_str(),p.recognizer.bf16()?"true":"false",p.recognizer.test_layer_information().c_str());
     }
 
@@ -420,8 +513,7 @@ private:
             retry_quads.reserve(plan.order.size());
             for(const auto i:plan.order)retry_quads.push_back(model_crops[i]);
             if(ctx.cancelled())return false;
-            check(cudaMemcpyAsync(p.crops.get(),retry_quads.data(),retry_quads.size()*sizeof(gpu::Quad),
-                cudaMemcpyHostToDevice,p.stream.get()),"retry_packed_geometry");
+            p.uploads.copy(p.crops.get(),retry_quads,p.stream,"retry_packed_geometry");
             if(!dispatch(plan.calls,plan.order,retry_quads,true))return false;
             retry_order.clear();
             direct_tail={};
@@ -467,7 +559,7 @@ private:
                 const auto binding=model.bind(shape);
                 const int steps=int(binding.output_shape[1]);
                 const verified::RecognitionIdentity retry_identity{model.plan_digest(),shape,steps,
-                    int(binding.output_shape[2]),readout,mode.pack_labels};
+                    binding.classes,readout,mode.pack_labels};
                 auto descriptor=retry_identity.descriptor(p.cache.authority,
                     std::string(spec.cache_tag),1);
                 if(!retry_rows.gather(p.cache,image,model_crops,pending,std::move(descriptor),
@@ -485,12 +577,12 @@ private:
                     return model.bind(spec.shape(!pad_retry?rows:full?batch_rows(model,rows):row_limit));
                 };
                 auto binding=bind(batch);
-                const int steps=int(binding.output_shape[1]),classes=int(binding.output_shape[2]);
+                const int steps=int(binding.output_shape[1]),classes=binding.classes;
 
                 // Queue up to four fixed calls on the same stream. Each
                 // decode owns a distinct slice of the existing token buffer. Only
                 // the metadata transfer and wait span multiple calls.
-                constexpr int max_group=verified::PackedRows::group_calls*gpu::recognition_batch;
+                constexpr int max_group=4*gpu::recognition_batch;
                 static_assert(max_group<=gpu::pack_capacity && max_group%compact_retries::batch==0);
                 const bool combine=pad_retry && !parity.enabled() && size_t(steps)*max_group<=gpu::recognition_batch*gpu::pack_width;
                 const int count=static_cast<int>(std::min<size_t>(combine?max_group:batch,pending.size()-first));
@@ -503,7 +595,7 @@ private:
                 auto* device_tokens=p.tokens.reserve(slots);
                 auto* device_counts=p.counts.reserve(count);
                 if(cache_retries)check(cudaMemsetAsync(device_tokens,0,retry_packet.tokens.size_bytes(),p.stream.get()),"retry_clear_tokens");
-                check(cudaMemcpyAsync(p.crops.get(),retry_quads.data(),count*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"retry_batch_geometry");
+                p.uploads.copy(p.crops.get(),std::span(retry_quads).first(count),p.stream,"retry_batch_geometry");
                 for(int offset=0;offset<count;offset+=row_limit) {
                     if(offset && ctx.cancelled()){p.stream.wait();return false;}
                     const int rows=std::min(row_limit,count-offset);
@@ -513,11 +605,12 @@ private:
                     if(bind_rows>rows)check(cudaMemsetAsync(binding.input+rows*sample_elements,0,(bind_rows-rows)*sample_elements*sizeof(float),p.stream.get()),"retry_pad_rows");
                     check(cudaGetLastError(),"retry_batch_rectify");
                     if(retry_diagnose)check(cudaMemcpyAsync(diagnostic_inputs.reserve(rows*sample_elements),binding.input,rows*sample_elements*sizeof(float),cudaMemcpyDeviceToDevice,p.stream.get()),"diagnostic_save_crop_tensors");
+                    if(!compact)report_batch(model,rows,bind_rows);
                     enqueue_recognition(model,(pad_retry || first+row_limit<pending.size())?2:0,
                           static_cast<size_t>(offset/row_limit));
                     ++ctx.result.recognizer_calls;
                     if(diagnostic_trace)std::fprintf(diagnostic_output(),"{\"event\":\"retry_batch_call\",\"samples\":%d,\"width\":%d}\n",rows,columns);
-                    gpu::DecodeBatch(binding.output,rows,steps,classes,p.crops.get(),offset,readout,p.ids.reserve(slots),p.scores.reserve(slots),device_tokens+size_t(offset)*steps,device_counts+offset,p.stream.get(),mode.pack_labels);
+                    gpu::DecodeBatch(binding.output,rows,steps,classes,p.crops.get(),offset,readout,p.ids.reserve(slots),p.scores.reserve(slots),device_tokens+size_t(offset)*steps,device_counts+offset,p.stream.get(),mode.pack_labels,binding.compact_scores());
                     check(cudaGetLastError(),"retry_batch_decode");
                 }
                 check(cudaMemcpyAsync(retry_packet.counts.data(),device_counts,retry_packet.counts.size_bytes(),cudaMemcpyDeviceToHost,p.stream.get()),"retry_batch_counts");
@@ -598,8 +691,7 @@ public:
         }
         const auto& geometry=sorted.empty()?model_crops:sorted;
         // Call indices are absolute. A fallback needs only its own appended tail.
-        if(geometry.size()>begin)check(cudaMemcpyAsync(p.crops.reserve(geometry.size())+begin,geometry.data()+begin,
-            (geometry.size()-begin)*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"upload_recognition_geometry");
+        p.uploads.copy(p.crops.reserve(geometry.size())+begin,std::span(geometry).subspan(begin),p.stream,"upload_recognition_geometry");
         if(!dispatch(calls,order,geometry,false))return;
         const auto original_retries=retry_order.size();
         if(original_retries && !retry())return;

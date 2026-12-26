@@ -7,6 +7,7 @@ to mitigate concurrent GPU usage, reporting relative paired speedups and spread.
 import argparse
 from collections import Counter
 import hashlib
+import itertools
 import json
 from pathlib import Path
 import random
@@ -60,6 +61,21 @@ def quantile(values, q):
     return s[lo] * (1.0 - frac) + s[hi] * frac
 
 
+# gpu::class_scores: an FP16 recognizer plan returns the best class, its probability and the
+# probability of a space for each timestep, instead of one probability per class.
+CLASS_SCORES = 3
+
+
+def class_scores(raw):
+    """Reduce a full recognizer output the way the plan's class head does. The last class is the space."""
+    return np.stack([raw.argmax(axis=-1), raw.max(axis=-1), raw[..., -1]], axis=-1).astype(np.float32)
+
+
+def class_decisions(scores):
+    """compare_gpu.decisions for outputs that are already reduced to class scores."""
+    return [[k for k, _ in itertools.groupby(row.astype(int).tolist()) if k] for row in scores[..., 0]]
+
+
 def compare_outputs(task, trt_raw, dml_raw, prefix_steps=None):
     """Compare raw outputs and compare_gpu.decisions between TRT and DML."""
     if not np.isfinite(trt_raw).all():
@@ -72,15 +88,22 @@ def compare_outputs(task, trt_raw, dml_raw, prefix_steps=None):
     else:
         trt_cmp = trt_raw
         dml_cmp = dml_raw
+    compact = task == "rec" and trt_cmp.shape[-1] == CLASS_SCORES
+    if compact:
+        dml_cmp = class_scores(dml_cmp)
     if trt_cmp.shape != dml_cmp.shape:
         raise ValueError(f"Output shape mismatch: TRT {trt_cmp.shape} vs DML {dml_cmp.shape}")
-    dec_trt = compare_gpu.decisions(task, trt_cmp)
-    dec_dml = compare_gpu.decisions(task, dml_cmp)
+    if compact:
+        dec_trt, dec_dml = class_decisions(trt_cmp), class_decisions(dml_cmp)
+    else:
+        dec_trt = compare_gpu.decisions(task, trt_cmp)
+        dec_dml = compare_gpu.decisions(task, dml_cmp)
     if task == "det":
         agreement = float(np.count_nonzero(dec_trt & dec_dml) / max(1, np.count_nonzero(dec_trt | dec_dml)))
     else:
         agreement = float(sum(a == b for a, b in zip(dec_trt, dec_dml)) / len(dec_trt))
-    diff = np.abs(trt_cmp - dml_cmp)
+    # A class number is a decision, not a quantity: only the probabilities have a distance.
+    diff = np.abs(trt_cmp - dml_cmp)[..., 1 if compact else 0:]
     return {
         "decision_agreement": agreement,
         "max_abs_diff": float(diff.max()),
@@ -166,7 +189,7 @@ class PersistentDml:
 class PersistentTrt:
     """Persistent TensorRT child process using oku_read_tensorrt_inference --burst."""
 
-    def __init__(self, exe, data_root, task, x, work_dir):
+    def __init__(self, exe, data_root, task, x, work_dir, *, env=None):
         n, c, h, w = x.shape
         if c != 3:
             raise ValueError(f"Expected 3 channels, got {c}")
@@ -189,6 +212,7 @@ class PersistentTrt:
         ]
         self.proc = subprocess.Popen(
             cmd,
+            env=env,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -109,14 +109,37 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
             const bool collect=measure_type && level==0 && !serial;
             bool integral=true;
             check(cudaMemsetAsync(count,0,2*sizeof(int),p.stream.get()),"proposal_level_reset");
+            // The tiles of a level have one size and never depend on each other.
+            std::vector<const Tile*> missing;missing.reserve(level_tiles.size());
             for(const auto& tile:level_tiles){
                 if(cancelled())return;
-                if(proposals.reuse(p.cache,image,tile,divisor,threshold,collect))continue;
-                const std::array<std::int64_t,4> shape{1,3,tile.scaled.height,tile.scaled.width};const auto binding=p.proposal->bind(shape);
-                gpu::DetectorRegion region{{tile.valid.x,tile.valid.y,tile.valid.width,tile.valid.height},1};
-                gpu::Normalize(image,region,binding.input,tile.scaled.width,tile.scaled.height,p.stream.get(),divisor);
+                if(!proposals.reuse(p.cache,image,tile,divisor,threshold,collect))missing.push_back(&tile);
+            }
+            const auto extent=level_tiles.front().scaled;
+            const size_t image_elements=size_t(3)*extent.height*extent.width;
+            // Equal shares of the whole level, so that one captured graph serves
+            // them. A single tile runs alone if the proposer can keep graphs for
+            // both levels, whole and single.
+            constexpr unsigned level_shapes=4;
+            const size_t most=size_t(p.proposal->tiles_per_call(extent.height,extent.width));
+            const size_t shares=(level_tiles.size()+most-1)/most,share=(level_tiles.size()+shares-1)/shares;
+            for(size_t first=0;first<missing.size() && !cascade_fallback;){
+                if(cancelled())return;
+                const size_t used=std::min(share,missing.size()-first);
+                const bool single=used==1 && share>1,alone=single && p.proposal->keeps_shapes(level_shapes);
+                if(single && !alone)p.proposal->want_shapes(level_shapes);
+                const size_t batch=alone?1:share;
+                const std::array<std::int64_t,4> shape{std::int64_t(batch),3,extent.height,extent.width};const auto binding=p.proposal->bind(shape);
+                const auto region_of=[](const Tile& tile){return gpu::DetectorRegion{{tile.valid.x,tile.valid.y,tile.valid.width,tile.valid.height},1};};
+                for(size_t k=0;k<used;++k)
+                    gpu::Normalize(image,region_of(*missing[first+k]),binding.input+k*image_elements,extent.width,extent.height,p.stream.get(),divisor);
+                if(batch>used)check(cudaMemsetAsync(binding.input+used*image_elements,0,(batch-used)*image_elements*sizeof(float),p.stream.get()),"proposal_pad_tiles");
+                check(cudaGetLastError(),"proposal_preprocess");
                 p.proposal->enqueue(p.stream.get(),2);++tiny_calls;++calls;
-                gpu::ProbabilityGate(binding.output,int(binding.output_shape[3]),int(binding.output_shape[2]),tile.scaled.width,tile.scaled.height,region,threshold,count,regions,capacity,p.stream.get());
+                const size_t map_elements=size_t(binding.output_shape[2])*size_t(binding.output_shape[3]);
+                for(size_t k=0;k<used;++k){
+                const auto& tile=*missing[first+k];const auto region=region_of(tile);const auto* map=binding.output+k*map_elements;
+                gpu::ProbabilityGate(map,int(binding.output_shape[3]),int(binding.output_shape[2]),tile.scaled.width,tile.scaled.height,region,threshold,count,regions,capacity,p.stream.get());
                 check(cudaGetLastError(),"proposal_cells");
                 if(region_guard && level==0){
                     const int mw=int(binding.output_shape[3]),mh=int(binding.output_shape[2]);
@@ -125,14 +148,14 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                     // kernel's unrounded guard height. On a different model
                     // shape replay the original, guard-only collector.
                     if(collect && (mw<=0 || mh<=0 || tile.scaled.width%mw || tile.scaled.height%mh))integral=false;
-                    gpu::TallComponents(binding.output,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,collect?0:halo,p.labels.reserve(mw*mh),reinterpret_cast<gpu::Region*>(p.components()),tall_count,p.probability_regions[1].reserve(capacity),serial?capacity:tall_capacity,p.stream.get());
+                    gpu::TallComponents(map,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,collect?0:halo,p.labels.reserve(mw*mh),reinterpret_cast<gpu::Region*>(p.components()),tall_count,p.probability_regions[1].reserve(capacity),serial?capacity:tall_capacity,p.stream.get());
                     // Same stream and scratch: the heights read this tile's labels before the next tile reuses them.
                     if(route.enabled)gpu::ProposalHeights(p.labels.get(),reinterpret_cast<const gpu::Region*>(p.components()),mw,mh,tile.scaled.width,tile.scaled.height,region,image.height,route_columns,route_rows,route.rule.floor,route_heights,p.stream.get());
                     // Private calibration rows: every level-0 component's source box (numeric only; extra waits).
                     if(route_components && !serial){
                         auto* diagnostic_count=p.route_diagnostic_count.reserve(1);auto* boxes=p.probability_regions[2].reserve(capacity);
                         check(cudaMemsetAsync(diagnostic_count,0,sizeof(int),p.stream.get()),"route_component_reset");
-                        gpu::TallComponents(binding.output,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,0,p.labels.get(),reinterpret_cast<gpu::Region*>(p.components()),diagnostic_count,boxes,capacity,p.stream.get());
+                        gpu::TallComponents(map,mw,mh,tile.scaled.width,tile.scaled.height,region,threshold,0,p.labels.get(),reinterpret_cast<gpu::Region*>(p.components()),diagnostic_count,boxes,capacity,p.stream.get());
                         int cn{};check(cudaMemcpyAsync(&cn,diagnostic_count,sizeof(int),cudaMemcpyDeviceToHost,p.stream.get()),"route_component_count");p.stream.wait();
                         std::vector<gpu::Region> cs(size_t(std::clamp(cn,0,capacity)));
                         if(!cs.empty()){check(cudaMemcpyAsync(cs.data(),boxes,cs.size()*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"route_component_boxes");p.stream.wait();}
@@ -142,7 +165,9 @@ void Pipeline::Impl::run_detection_stage(AnalyzeContext& ctx, bool regional_reus
                     if(tn<0 || tn>capacity){cascade_fallback=true;break;}
                     else if(tn){std::vector<gpu::Region> ts(tn);check(cudaMemcpyAsync(ts.data(),p.probability_regions[1].get(),tn*sizeof(gpu::Region),cudaMemcpyDeviceToHost,p.stream.get()),"tall_metadata");p.stream.wait();guarded_components.insert(guarded_components.end(),ts.begin(),ts.end());}}
                 }
-                proposals.mark(count,p.stream.get());
+                proposals.mark(first+k,count,p.stream.get());
+                }
+                first+=used;
             }
             if(cascade_fallback)break;
             if(fast_detector_post && region_guard && level==0 && !serial){

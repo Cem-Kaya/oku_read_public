@@ -294,7 +294,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     for name in ("build", "sdk", "cuda", "crt", "dictionary", "trt_license", "crt_license", "model_license", "wix", "ui_extension", "output"):
         p.add_argument("--" + name.replace("_", "-"), type=Path, required=True)
-    p.add_argument("--version", default="0.2.38")
+    p.add_argument("--version", default="0.2.39")
     p.add_argument("--arch", choices=("x64","arm64"), default="x64")
     p.add_argument("--cuda-only", action="store_true", help="Explicitly package a CUDA-only build")
     p.add_argument("--openmp", type=Path, help="x64 OpenMP redist directory alongside the CRT")

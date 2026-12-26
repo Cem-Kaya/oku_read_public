@@ -10,7 +10,12 @@
 namespace okuread::prototype::gpu {
 inline constexpr int detection_capacity=128, recognition_batch=8;
 // A batch of one or two rows takes about a third of a full one's time.
-inline constexpr int short_batch=2;
+inline constexpr int short_batch=2,half_batch=4;
+// Small reads sixteen rows in about half again the time of eight.
+inline constexpr int small_batch=16;
+// Tiles of one proposer call: at most this many, and at most as many pixels as
+// proposal_tiles full tiles. More no longer fit the GPU's cache and run slower.
+inline constexpr int proposal_batch=8,proposal_tiles=4;
 inline constexpr int strict_foreground_fit=8; // InkFits search metadata only; ABI unchanged.
 inline constexpr int foreground_band_fit=16; // Explicit retry of complete UnanchoredInk fits only.
 inline constexpr int peripheral_scene_fit=32; // Final bounded retry; requires both flags above.
@@ -149,6 +154,8 @@ static_assert(sizeof(WindowSlot)==28 && sizeof(WindowSheet)==228);
 // by row, then offset; rowFirst[r]..rowFirst[r+1] indexes row r's slots.
 struct PackSlot { int crop{},row{},offset{},width{}; };
 inline constexpr int pack_capacity=128,pack_width=1024;
+// Packed batches that can be on their way at once. Each has its own host buffers.
+inline constexpr int queued_batches=8;
 struct PackLayout { int rows{},slots{};int rowFirst[recognition_batch+1]{};PackSlot slot[pack_capacity]{}; };
 static_assert(sizeof(PackSlot)==16 && sizeof(PackLayout)<=4096,"Packed layouts travel as kernel parameters.");
 // Round 8, decision 0026 amended: the seeded ink mask of one word (x, y, width,

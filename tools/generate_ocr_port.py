@@ -321,54 +321,84 @@ __global__ void rectifyPacked(Image image,const Quad* quads,PackLayout layout,fl
     const float channel[3]{p.x,p.y,p.z};
     for(int c=0;c<3;++c)out[c*ow*48+i]=(channel[c]/255-.5f)*2;
 }
+// The timesteps of one row. The scan over them runs in sequence, and each read
+// from GPU memory would hold it up. The whole block fetches them first.
+constexpr int fetch_lanes=128,most_steps=1024;
+static_assert(fetch_lanes>=pack_capacity); // One lane per slot of a row.
+struct Timesteps { int id[most_steps];float score[most_steps],space[most_steps]; };
+// False if any score is not finite. That invalidates the entire row.
+__device__ bool fetchSteps(const float* p,int classes,bool compact,const int* ids,const float* scores,
+                           std::size_t first,int steps,Timesteps& row) {
+    bool finite=true;
+    for(int t=threadIdx.x;t<steps;t+=fetch_lanes) {
+        const auto at=first+t;
+        float score;
+        if(compact) {
+            // The class head of a native FP16 plan already chose the best class.
+            // As in argmaxBatch, a value above 1.0001f marks the row as invalid.
+            const auto* value=p+at*class_scores;
+            row.id[t]=static_cast<int>(value[0]);
+            score=value[1]>=0.f && value[1]<=1.0001f?value[1]:NAN;
+            row.space[t]=value[2];
+        } else {
+            row.id[t]=ids[at];
+            score=scores[at];
+            row.space[t]=p[at*classes+classes-1];
+        }
+        row.score[t]=score;
+        finite=finite && isfinite(score);
+    }
+    return __syncthreads_and(finite)!=0;
+}
 // An internal CTC blank can hide a space. Retain only the strongest
 // space posterior between glyphs. It takes a real blank timestep, cannot
 // displace an emitted glyph, and never crosses a packed slot boundary.
 // The caller opts in only for the pinned dictionary whose final ID is space.
-__device__ int compactTokens(const float* p,int classes,bool recover_spaces,
-                             const int* ids,const float* scores,int limit,Token* tokens) {
-    int n=0,previous=0,split=-1;
+__device__ int compactTokens(const Timesteps& row,int start,int limit,int classes,bool recover_spaces,Token* tokens) {
+    int n=0,previous=0,newest=0,split=-1;
     float best=0.f;
     const int space=classes-1;
     for(int t=0;t<limit;++t) {
-        const int id=ids[t];
+        const int id=row.id[start+t];
         if(!id) {
-            if(recover_spaces && n && tokens[n-1].id!=space) {
-                const float confidence=p[static_cast<std::size_t>(t)*classes+space];
+            if(recover_spaces && n && newest!=space) {
+                const float confidence=row.space[start+t];
                 if(confidence>best) {best=confidence;split=t;}
             }
         } else if(id==previous) {
             tokens[n-1].last=t;
         } else {
             if(id!=space && best>=.01f)tokens[n++]={space,split,split,best};
-            tokens[n++]={id,t,t,scores[t]};
+            tokens[n++]={id,t,t,row.score[start+t]};
+            newest=id;
             best=0.f;
         }
         previous=id;
     }
     if(!n && limit>0) {
         // Preserve the weakest blank for the host's empty-crop retry rule.
-        float weakest=scores[0];
-        for(int t=1;t<limit;++t)weakest=fminf(weakest,scores[t]);
+        float weakest=row.score[start];
+        for(int t=1;t<limit;++t)weakest=fminf(weakest,row.score[start+t]);
         tokens[0].confidence=weakest;
     }
     return n;
 }
 
-// One lane per slot. Any non-finite score invalidates its entire row.
-__global__ void compactPacked(const float* p,int classes,bool recover_spaces,
+// One block per row and one lane per slot.
+__global__ void compactPacked(const float* p,int classes,bool compact,bool recover_spaces,
                               const int* ids,const float* scores,int steps,PackLayout layout,Token* tokens,int* counts) {
-    const int k=blockIdx.x*blockDim.x+threadIdx.x;if(k>=layout.slots)return;
+    __shared__ Timesteps row;
+    const int r=blockIdx.x;const auto offset=static_cast<std::size_t>(r)*steps;
+    const bool finite=fetchSteps(p,classes,compact,ids,scores,offset,steps,row);
+    const int k=layout.rowFirst[r]+threadIdx.x;if(k>=layout.rowFirst[r+1])return;
     const auto s=layout.slot[k];
-    ids+=static_cast<std::size_t>(s.row)*steps;scores+=static_cast<std::size_t>(s.row)*steps;tokens+=static_cast<std::size_t>(s.row)*steps;
     int* count=counts+k;int* gap=counts+layout.slots+k;*gap=0;
-    for(int t=0;t<steps;++t)if(!isfinite(scores[t])) { *count=-1;return; }
+    if(!finite) { *count=-1;return; }
     const int start=s.offset*steps/pack_width;
     const int limit=min(steps-start,static_cast<int>(ceilf(steps*min(pack_width,s.width)/static_cast<float>(pack_width))));
-    const auto offset=static_cast<std::size_t>(s.row)*steps+start;
-    *count=compactTokens(p+offset*classes,classes,recover_spaces,ids+start,scores+start,limit,tokens+start);
-    const int next=k+1<layout.rowFirst[s.row+1]?layout.slot[k+1].offset*steps/pack_width:start+limit;
-    int g=0;for(int t=start+limit;t<next;++t)g+=ids[t]!=0;*gap=g;
+    *count=compactTokens(row,start,limit,classes,recover_spaces,tokens+offset+start);
+    const int next=k+1<layout.rowFirst[r+1]?layout.slot[k+1].offset*steps/pack_width:start+limit;
+    int g=0;for(int t=start+limit;t<next;++t)g+=row.id[t]!=0;*gap=g;
 }
 
 '''
@@ -716,12 +746,12 @@ void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* out
     rectifyBatch<<<dim3((ow*48+255)/256,samples),256,0,s>>>(image,quads,first,out,ow,normalize_labels);
 }
 void DecodeBatch(const float* p,int samples,int steps,int classes,const Quad* quads,int first,int width,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces) {
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces,bool compact) {
     if(!p || !quads || !ids || !scores || !tokens || !counts || samples<1 || samples>32 || steps<1 || steps>1024 ||
         classes<1 || classes>32768 || first<0 || (width!=256 && width!=512 && width!=1024 && width!=compact_retries::readout_width))
         throw std::invalid_argument("Unsupported CTC tensor/shape.");
-    argmaxBatch<<<dim3(steps,samples),256,0,s>>>(p,steps,classes,ids,scores);
-    compactBatch<<<1,samples,0,s>>>(p,classes,recover_spaces,ids,scores,steps,quads,first,width,tokens,counts);
+    if(!compact)argmaxBatch<<<dim3(steps,samples),256,0,s>>>(p,steps,classes,ids,scores);
+    compactBatch<<<samples,fetch_lanes,0,s>>>(p,classes,compact,recover_spaces,ids,scores,steps,quads,first,width,tokens,counts);
 }
 void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* out,cudaStream_t s,bool normalize_labels) {
     if(!image.surface || !quads || !out || layout.rows<1 || layout.rows>recognition_batch || layout.slots<1 || layout.slots>pack_capacity ||
@@ -740,12 +770,12 @@ void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float*
     rectifyPacked<<<dim3((pack_width*48+255)/256,layout.rows),256,0,s>>>(image,quads,layout,out,normalize_labels);
 }
 void DecodePacked(const float* p,int steps,int classes,const PackLayout& layout,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces) {
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t s,bool recover_spaces,bool compact) {
     if(!p || !ids || !scores || !tokens || !counts || layout.rows<1 || layout.rows>recognition_batch || layout.slots<1 ||
        layout.slots>pack_capacity || steps<1 || steps>1024 || pack_width%steps || classes<1 || classes>32768)
         throw std::invalid_argument("Unsupported packed CTC tensor/shape.");
-    argmaxBatch<<<dim3(steps,layout.rows),256,0,s>>>(p,steps,classes,ids,scores);
-    compactPacked<<<1,pack_capacity,0,s>>>(p,classes,recover_spaces,ids,scores,steps,layout,tokens,counts);
+    if(!compact)argmaxBatch<<<dim3(steps,layout.rows),256,0,s>>>(p,steps,classes,ids,scores);
+    compactPacked<<<layout.rows,fetch_lanes,0,s>>>(p,classes,compact,recover_spaces,ids,scores,steps,layout,tokens,counts);
 }
 void LineColors(Image image,const Quad* words,int count,Colors* out,cudaStream_t stream) {
     if(count<0 || count>32768 || !image.surface || !words || !out)throw std::invalid_argument("Unsupported color metadata request.");
@@ -3840,15 +3870,17 @@ __global__ void argmaxBatch(const float *probabilities, int steps, int classes, 
         if function=="compactBatch":
             # The two paths share a CTC implementation and validate the entire
             # input, including unused suffixes, before publishing any tokens.
-            piece=r"""__global__ void compactBatch(const float* p,int classes,bool recover_spaces,
+            piece=r"""__global__ void compactBatch(const float* p,int classes,bool compact,bool recover_spaces,
                              const int* ids,const float* scores,int steps,const Quad* quads,int first,
                              int cropWidth,Token* tokens,int* counts) {
-    const int row=threadIdx.x;
-    const auto offset=static_cast<std::size_t>(row)*steps;
-    for(int t=0;t<steps;++t)if(!isfinite(scores[offset+t])) { counts[row]=-1;return; }
-    const int width=min(cropWidth,quads[first+row].validWidth);
+    __shared__ Timesteps row;
+    const int r=blockIdx.x;const auto offset=static_cast<std::size_t>(r)*steps;
+    const bool finite=fetchSteps(p,classes,compact,ids,scores,offset,steps,row);
+    if(threadIdx.x)return;
+    if(!finite) { counts[r]=-1;return; }
+    const int width=min(cropWidth,quads[first+r].validWidth);
     const int limit=min(steps,static_cast<int>(ceilf(steps*width/static_cast<float>(cropWidth))));
-    counts[row]=compactTokens(p+offset*classes,classes,recover_spaces,ids+offset,scores+offset,limit,tokens+offset);
+    counts[r]=compactTokens(row,0,limit,classes,recover_spaces,tokens+offset);
 }"""
         if function in ("argmaxBatch","compactBatch"):
             recognize_pieces.append(piece)
@@ -3947,6 +3979,7 @@ __global__ void argmaxBatch(const float *probabilities, int steps, int classes, 
             "#include <okuread/prototype/gpu.hpp>\n"
             '#include "ocr_sampling.cuh"\n'
             '#include "compact_retries.hpp"\n'
+            '#include <okuread/prototype/model_ops.hpp>\n'
             "#include <cmath>\n"
             "#include <stdexcept>\n",
             [preprocess_recognize, *recognize_pieces],

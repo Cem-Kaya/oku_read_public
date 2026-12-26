@@ -4,7 +4,7 @@ find_path(OKUREAD_TRT_HEADERS NvInfer.h HINTS ENV TENSORRT_ROOT PATH_SUFFIXES in
 find_library(OKUREAD_TRT_RUNTIME nvinfer HINTS ENV TENSORRT_ROOT PATH_SUFFIXES lib lib64 REQUIRED)
 find_library(OKUREAD_TRT_PARSER nvonnxparser HINTS ENV TENSORRT_ROOT PATH_SUFFIXES lib lib64 REQUIRED)
 add_executable(oku_read_linux_cuda_worker tools/linux/worker_main.cpp
-  src/prototype/engine.cpp src/prototype/pipeline.cpp src/prototype/pipeline_detect.cpp
+  src/prototype/engine.cpp src/prototype/model_plugins.cpp src/prototype/pipeline.cpp src/prototype/pipeline_detect.cpp
   src/prototype/pipeline_recognize.cpp src/prototype/pipeline_appearance.cpp
   src/prototype/clock_request_linux.cpp)
 target_compile_definitions(oku_read_linux_cuda_worker PRIVATE OKUREAD_USE_TENSORRT=1)

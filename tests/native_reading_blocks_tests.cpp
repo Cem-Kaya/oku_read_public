@@ -527,6 +527,16 @@ int main()
             const auto grouped=reading_blocks(board);
             check(grouped.size()==36);
             for(unsigned i=0;i<36;++i)check(grouped[i].lines.front()==(i/12)*2+((i%12)/2)*6+i%2);
+            // Badges of varying sizes share row centres across paper changes.
+            auto badges=board;
+            for(unsigned i=0;i<36;++i) {
+                auto& box=badges.lines[i].words.front().box;
+                box.height=(i/6+i%6)%2?12:26;
+                box.y+=10-box.height/2;
+            }
+            const auto grid=reading_blocks(badges);
+            check(grid.size()==36);
+            for(unsigned i=0;i<36;++i)check(grid[i].lines.front()==i);
             // A striped table and plain paper still read row by row.
             for(bool striped:{true,false}) {
                 for(unsigned i=0;i<36;++i) {

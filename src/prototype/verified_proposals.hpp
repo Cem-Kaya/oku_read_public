@@ -75,10 +75,11 @@ public:
         return false;
     }
 
-    void mark(const int* device_counts,cudaStream_t stream) const {
+    // index counts the tiles without a saved proposal, in their given order.
+    void mark(size_t index,const int* device_counts,cudaStream_t stream) const {
         if(boundaries_.empty())return;
-        if(misses_.empty())throw std::logic_error("Missing Tiny tile.");
-        check(cudaMemcpyAsync(boundaries_.data()+2*(misses_.size()-1),device_counts,2*sizeof(int),
+        if(index>=misses_.size())throw std::logic_error("Missing Tiny tile.");
+        check(cudaMemcpyAsync(boundaries_.data()+2*index,device_counts,2*sizeof(int),
             cudaMemcpyDeviceToHost,stream),"tiny_proposal_boundaries");
     }
 

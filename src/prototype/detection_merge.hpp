@@ -166,6 +166,14 @@ inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu
                                         bool cross_tile_continuation=true,bool opposite_vertical_cuts=false) noexcept {
     if(a.ribbon.valid || b.ribbon.valid || a.ribbon.unsupported || b.ribbon.unsupported)return false;
     for(unsigned k=0;k<8;++k)if(!std::isfinite(a.xy[k]) || !std::isfinite(b.xy[k]))return false;
+    const auto bounds=[](const gpu::Quad& q){
+        std::array<float,4> r{q.xy[0],q.xy[1],q.xy[0],q.xy[1]};
+        for(unsigned k=1;k<4;++k){r[0]=std::min(r[0],q.xy[2*k]);r[1]=std::min(r[1],q.xy[2*k+1]);r[2]=std::max(r[2],q.xy[2*k]);r[3]=std::max(r[3],q.xy[2*k+1]);}return r;
+    };
+    const auto aa=bounds(a),bb=bounds(b);
+    const auto overlap=std::max(0.F,std::min(aa[2],bb[2])-std::max(aa[0],bb[0]))*std::max(0.F,std::min(aa[3],bb[3])-std::max(aa[1],bb[1]));
+    // Most neighbours are whole lines that do not touch. Only a cut line continues beyond its box.
+    if(!(overlap>0) && !a_edge && !b_edge)return false;
     const auto aw=std::hypot(a.xy[2]-a.xy[0],a.xy[3]-a.xy[1]),bw=std::hypot(b.xy[2]-b.xy[0],b.xy[3]-b.xy[1]);
     const auto ah=std::hypot(a.xy[6]-a.xy[0],a.xy[7]-a.xy[1]),bh=std::hypot(b.xy[6]-b.xy[0],b.xy[7]-b.xy[1]);
     if(aw<2 || bw<2 || ah<2 || bh<2 || ah>bh*2 || bh>ah*2)return false;
@@ -177,14 +185,8 @@ inline bool compatible_detection_frames(const gpu::Quad& a,bool a_edge,const gpu
     const bool reversed=cosine<=-.985F && opposite_vertical_cuts && cross_tile_continuation && a_edge && b_edge &&
         orientation::near_vertical(ax,ay) && orientation::near_vertical(bx,by);
     if(cosine<.985F && !reversed)return false;
-    const auto bounds=[](const gpu::Quad& q){
-        std::array<float,4> r{q.xy[0],q.xy[1],q.xy[0],q.xy[1]};
-        for(unsigned k=1;k<4;++k){r[0]=std::min(r[0],q.xy[2*k]);r[1]=std::min(r[1],q.xy[2*k+1]);r[2]=std::max(r[2],q.xy[2*k]);r[3]=std::max(r[3],q.xy[2*k+1]);}return r;
-    };
-    const auto aa=bounds(a),bb=bounds(b);
     if(reversed && (std::min(aa[3],bb[3])-std::max(aa[1],bb[1])<.5F*std::min(ah,bh) ||
                     std::max(aa[3],bb[3])-std::min(aa[1],bb[1])>19*std::min(ah,bh)))return false;
-    const auto overlap=std::max(0.F,std::min(aa[2],bb[2])-std::max(aa[0],bb[0]))*std::max(0.F,std::min(aa[3],bb[3])-std::max(aa[1],bb[1]));
     if(overlap>.55F*std::min((aa[2]-aa[0])*(aa[3]-aa[1]),(bb[2]-bb[0])*(bb[3]-bb[1])) && share_text_band(a,b)) {
         // Two pieces of one steep line can share a band without touching.
         const auto smaller=std::min(quad_area(a.xy),quad_area(b.xy));

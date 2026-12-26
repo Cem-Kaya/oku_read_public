@@ -32,7 +32,7 @@ class PageOrder {
         std::int64_t top{},bottom{};
         int height{};
         std::uint32_t paper{ReadingRow::unknown};
-        bool prose{};
+        bool prose{},mixed_sizes{};
     };
     Column column(Indices ids) const {
         Column c{ids,rows[ids.front()].box.y,rows[ids.front()].box.bottom()};
@@ -56,6 +56,7 @@ class PageOrder {
         c.prose=phrases*2>=ids.size();
         std::sort(heights.begin(),heights.end());
         c.height=heights[heights.size()/2];
+        c.mixed_sizes=2LL*heights[heights.size()*3/4]>=3LL*heights[heights.size()/4];
         std::sort(ids.begin(),ids.end(),[&](auto a,auto b){return rows[a].centre()<rows[b].centre();});
         return c;
     }
@@ -122,7 +123,7 @@ class PageOrder {
         // Alternating colours on individual table columns are insufficient.
         std::vector<std::int64_t> list_cuts;
         std::uint32_t paper=ReadingRow::unknown;
-        unsigned columns{};
+        unsigned columns{},mixed_columns{},total_columns{};
         bool lists=true;
         Column prior{};
         std::int64_t widest{},cut{},right{};
@@ -155,6 +156,8 @@ class PageOrder {
                 // Three isolated marks cannot establish a column edge.
                 // They still consume space in the gap between larger panes.
                 if(current.prose || current.ids.size()>=4) {
+                    ++total_columns;
+                    mixed_columns+=current.mixed_sizes;
                     if(!prior.ids.empty() && separate(prior,current,widest))cuts.push_back(cut);
                     if(current.paper==ReadingRow::unknown || current.ids.size()<6)lists=false;
                     if(lists && columns && distinct_paper(paper,current.paper)){
@@ -169,7 +172,10 @@ class PageOrder {
             }
             start=end;
         }
-        if(lists && columns>=2 && list_cuts.size()>=2)return list_cuts;
+        // A grid of badges can use a different background for each
+        // group of columns. When most columns mix text sizes, rely on
+        // the baseline evidence above instead of colour grouping alone.
+        if(lists && columns>=2 && list_cuts.size()>=2 && mixed_columns*2<=total_columns)return list_cuts;
         return cuts;
     }
 

@@ -45,7 +45,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 q.componentRoot=static_cast<int>(mask_cursor);q.validWidth=static_cast<int>(words);
                 mask_cursor+=words; // header and both bit planes are eight-byte aligned.
             }
-            check(cudaMemcpyAsync(p.searches.get(),searches.data(),searches.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),operation);
+            p.uploads.copy(p.searches.get(),searches,p.stream,operation);
         };
         const auto fit_ink=[&](InkPass pass,int count,const char* launch_check) {
             if(profile_oriented_ink) {
@@ -94,7 +94,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             search.push_back(search[i]);gpu::AddSearchFlags(search.back(),gpu::strict_foreground_fit|gpu::foreground_band_fit|gpu::peripheral_scene_fit);original.push_back(original[i]);
         }
         const auto total=static_cast<int>(search.size()),band_base=n,peripheral_base=n+static_cast<int>(speculative.size());
-        check(cudaMemcpyAsync(p.crops.get(),original.data(),original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"upload_word_geometry");
+        p.uploads.copy(p.crops.get(),original,p.stream,"upload_word_geometry");
         upload_searches(search,"upload_source_search_geometry");
         if(diagnostic_trace)check(cudaEventRecord(gpu_timing.events[0],p.stream.get()),"profile_colors_begin");
         // Speculative entries measure their own (identical) quads: the colour
@@ -142,8 +142,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             } else {
             const auto m=static_cast<int>(retry_indices.size());
             upload_searches(retry_search,"retry_search_metadata");
-            check(cudaMemcpyAsync(p.crops.get(),retry_original.data(),retry_original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"retry_original_metadata");
-            check(cudaMemcpyAsync(p.colors.get(),retry_colors.data(),retry_colors.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"retry_color_metadata");
+            p.uploads.copy(p.crops.get(),retry_original,p.stream,"retry_original_metadata");
+            p.uploads.copy(p.colors.get(),retry_colors,p.stream,"retry_color_metadata");
             fit_ink(foreground_retry,m,"retry_source_ink_kernel");
             check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),retry_indices.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"retry_fit_metadata");p.stream.wait();
             if(cancelled())return;
@@ -169,8 +169,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             }
             const auto m=static_cast<int>(peripheral_indices.size());
             upload_searches(retry_search,"peripheral_search_metadata");
-            check(cudaMemcpyAsync(p.crops.get(),retry_original.data(),retry_original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"peripheral_original_metadata");
-            check(cudaMemcpyAsync(p.colors.get(),retry_colors.data(),retry_colors.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"peripheral_color_metadata");
+            p.uploads.copy(p.crops.get(),retry_original,p.stream,"peripheral_original_metadata");
+            p.uploads.copy(p.colors.get(),retry_colors,p.stream,"peripheral_color_metadata");
             fit_ink(peripheral_retry,m,"peripheral_ink_kernel");
             check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),peripheral_indices.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"peripheral_fit_metadata");p.stream.wait();
             if(cancelled())return;
@@ -192,7 +192,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
         if(!palette_windows.empty()) {
             std::vector<gpu::Quad> windows;for(const auto& item:palette_windows)windows.push_back(item.quad);
             std::vector<gpu::Colors> measured(palette_windows.size());
-            check(cudaMemcpyAsync(p.searches.get(),windows.data(),windows.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"line_palette_window_metadata");
+            p.uploads.copy(p.searches.get(),windows,p.stream,"line_palette_window_metadata");
             gpu::LineColors(image,p.searches.get(),static_cast<int>(windows.size()),p.colors.get(),p.stream.get());
             check(cudaMemcpyAsync(measured.data(),p.colors.get(),measured.size()*sizeof(gpu::Colors),cudaMemcpyDeviceToHost,p.stream.get()),"line_palette_color_metadata");p.stream.wait();
             if(cancelled())return;
@@ -208,8 +208,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             if(!retry_indices.empty()) {
                 const auto m=static_cast<int>(retry_indices.size());
                 upload_searches(retry_search,"line_palette_search_metadata");
-                check(cudaMemcpyAsync(p.crops.get(),retry_original.data(),retry_original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"line_palette_original_metadata");
-                check(cudaMemcpyAsync(p.colors.get(),retry_colors.data(),retry_colors.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"line_palette_measured_metadata");
+                p.uploads.copy(p.crops.get(),retry_original,p.stream,"line_palette_original_metadata");
+                p.uploads.copy(p.colors.get(),retry_colors,p.stream,"line_palette_measured_metadata");
                 fit_ink(palette_retry,m,"line_palette_ink_kernel");
                 check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),retry_indices.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"line_palette_fit_metadata");p.stream.wait();
                 if(cancelled())return;
@@ -275,9 +275,9 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             if(!retry_indices.empty()) {
                 const auto m=static_cast<int>(retry_indices.size());polarity_tried=static_cast<unsigned>(m);
                 upload_searches(retry_search,"polarity_search_metadata");
-                check(cudaMemcpyAsync(p.crops.get(),retry_original.data(),retry_original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"polarity_original_metadata");
-                check(cudaMemcpyAsync(p.colors.get(),retry_colors.data(),retry_colors.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"polarity_color_metadata");
-                check(cudaMemcpyAsync(p.ink_fill_offsets.get(),retry_tall.data(),retry_tall.size()*sizeof(int),cudaMemcpyHostToDevice,p.stream.get()),"polarity_fill_heights");
+                p.uploads.copy(p.crops.get(),retry_original,p.stream,"polarity_original_metadata");
+                p.uploads.copy(p.colors.get(),retry_colors,p.stream,"polarity_color_metadata");
+                p.uploads.copy(p.ink_fill_offsets.get(),retry_tall,p.stream,"polarity_fill_heights");
                 fit_ink(polarity_retry,m,"polarity_ink_kernel");
                 gpu::OutlineFills(image,p.searches.get(),p.colors.get(),m,p.ink_fill_offsets.get(),p.stream.get());
                 check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),retry_indices.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"polarity_fit_metadata");
@@ -346,8 +346,8 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             if(final_fits.empty())final_fits.assign(p.host_fits.get(),p.host_fits.get()+result.words.size());
             const auto m=static_cast<int>(upright_indices.size());
             upload_searches(upright_search,"upright_search_metadata");
-            check(cudaMemcpyAsync(p.crops.get(),upright_original.data(),upright_original.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"upright_original_metadata");
-            check(cudaMemcpyAsync(p.colors.get(),upright_colors.data(),upright_colors.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"upright_color_metadata");
+            p.uploads.copy(p.crops.get(),upright_original,p.stream,"upright_original_metadata");
+            p.uploads.copy(p.colors.get(),upright_colors,p.stream,"upright_color_metadata");
             fit_ink(upright_refit,m,"upright_ink_kernel");
             check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),upright_indices.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"upright_fit_metadata");p.stream.wait();
             if(cancelled())return;
@@ -372,9 +372,9 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
             }
             if(!selected.empty()){
                 const auto count=selected.size();
-                check(cudaMemcpyAsync(p.searches.get(),retry_search.data(),count*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"overflow_selected_searches");
-                check(cudaMemcpyAsync(p.crops.get(),retry_original.data(),count*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"overflow_selected_geometry");
-                check(cudaMemcpyAsync(p.colors.get(),retry_colors.data(),count*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"overflow_selected_colors");
+                p.uploads.copy(p.searches.get(),retry_search,p.stream,"overflow_selected_searches");
+                p.uploads.copy(p.crops.get(),retry_original,p.stream,"overflow_selected_geometry");
+                p.uploads.copy(p.colors.get(),retry_colors,p.stream,"overflow_selected_colors");
                 gpu::InkFits(image,p.searches.get(),p.crops.get(),static_cast<int>(count),p.colors.get(),p.fits.get(),p.stream.get());
                 check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),count*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"overflow_selected_measurements");
                 p.stream.wait();if(cancelled())return;
@@ -484,16 +484,16 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                                          bx-rx,by-ry,bw,bh,static_cast<int>(flat_paper_limit)});
                 mask_state+=area;mask_output+=(record+3)&~std::size_t{3};
             }
-            check(cudaMemcpyAsync(p.searches.get(),boxes.data(),boxes.size()*sizeof(gpu::Quad),cudaMemcpyHostToDevice,p.stream.get()),"paper_ring_boxes");
-            check(cudaMemcpyAsync(p.colors.get(),papers.data(),papers.size()*sizeof(gpu::Colors),cudaMemcpyHostToDevice,p.stream.get()),"paper_ring_colors");
-            check(cudaMemcpyAsync(p.fits.get(),final_fits.data(),final_fits.size()*sizeof(gpu::OrientedFit),cudaMemcpyHostToDevice,p.stream.get()),"selected_fit_geometry");
+            p.uploads.copy(p.searches.get(),boxes,p.stream,"paper_ring_boxes");
+            p.uploads.copy(p.colors.get(),papers,p.stream,"paper_ring_colors");
+            p.uploads.copy(p.fits.get(),final_fits,p.stream,"selected_fit_geometry");
             gpu::FinishInkFits(image,p.searches.get(),static_cast<int>(final_fits.size()),p.colors.get(),p.fits.get(),p.fit_mask_pool.get(),p.stream.get());
             check(cudaMemcpyAsync(p.host_fits.get(),p.fits.get(),final_fits.size()*sizeof(gpu::OrientedFit),cudaMemcpyDeviceToHost,p.stream.get()),"selected_fit_measurements");
             // The ring writes `valid` (the paper spread); round 9: it runs first, so
             // the ink mask, which reads the palette and outline, also reads the spread.
             gpu::PaperRings(image,p.searches.get(),static_cast<int>(boxes.size()),p.colors.get(),p.stream.get());
             if(!mask_requests.empty()) {
-                check(cudaMemcpyAsync(p.ink_mask_requests.get(),mask_requests.data(),mask_requests.size()*sizeof(gpu::InkMaskRequest),cudaMemcpyHostToDevice,p.stream.get()),"ink_mask_requests");
+                p.uploads.copy(p.ink_mask_requests.get(),mask_requests,p.stream,"ink_mask_requests");
                 gpu::InkMasks(image,p.ink_mask_requests.get(),static_cast<int>(mask_requests.size()),p.colors.get(),p.ink_mask_state.get(),p.ink_mask_output.get(),p.stream.get(),p.fit_mask_pool.get());
                 check(cudaMemcpyAsync(p.host_ink_mask_output.get(),p.ink_mask_output.get(),mask_output,cudaMemcpyDeviceToHost,p.stream.get()),"ink_mask_records");
                 if(!cover_fill_off) {
@@ -507,7 +507,7 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                     check(cudaMemcpyAsync(p.host_ink_fill_packed.get(),p.ink_fill_packed.get(),fill_copy,cudaMemcpyDeviceToHost,p.stream.get()),"ink_fill_records");
                 }
             }
-            check(cudaMemcpyAsync(papers.data(),p.colors.get(),papers.size()*sizeof(gpu::Colors),cudaMemcpyDeviceToHost,p.stream.get()),"paper_ring_metadata");
+            check(cudaMemcpyAsync(p.host_colors.get(),p.colors.get(),papers.size()*sizeof(gpu::Colors),cudaMemcpyDeviceToHost,p.stream.get()),"paper_ring_metadata");
             p.stream.wait();
             const double masks_ms=elapsed_ms(ring_started);
             if(cancelled())return;
@@ -527,8 +527,9 @@ void Pipeline::Impl::run_appearance_stage(AnalyzeContext& ctx) {
                 if(ink_observe)ink_observe(word,fit);
             }
             for(size_t i=0;i<result.words.size();++i) {
-                if(papers[i].valid<0 || papers[i].valid>255)throw std::runtime_error("Paper metadata is outside its range.");
-                result.words[i].paper_spread=static_cast<std::uint8_t>(papers[i].valid);
+                const int spread=p.host_colors.get()[i].valid;
+                if(spread<0 || spread>255)throw std::runtime_error("Paper metadata is outside its range.");
+                result.words[i].paper_spread=static_cast<std::uint8_t>(spread);
             }
             unsigned masked_words{},filled_words{};std::size_t mask_bytes{},fill_bytes{};
             for(std::size_t r=0;r<mask_requests.size();++r) {

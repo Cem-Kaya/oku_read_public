@@ -14,8 +14,12 @@
 #include "isolated_desktop.hpp"
 #include "native_precision.hpp"
 #include "compact_medium.hpp"
+#ifndef OKUREAD_TENSORRT_RTX
+#include "model_plugins.hpp"
+#endif
 #include "plan_bytes.hpp"
 #include "read_failure.hpp"
+#include <okuread/prototype/ocr_types.hpp>
 #include <okuread/ocr/artifacts.hpp>
 #include <okuread/ocr/verified_file.hpp>
 #include <okuread/ocr/resident_assets.hpp>
@@ -59,6 +63,21 @@ struct ModelSpec {
     bool is_detection() const noexcept { return kind==ModelKind::detector; }
     bool is_medium() const noexcept { return std::string_view(tier)=="medium"; }
     bool is_tiny() const noexcept { return std::string_view(tier)=="tiny"; }
+    // The proposer reads several tiles in one call. Its kernels are short, so
+    // a single tile leaves most of the GPU idle. Medium already fills it.
+#ifdef OKUREAD_TENSORRT_RTX
+    bool batches_tiles() const noexcept { return false; }
+    int rows(bool) const noexcept { return gpu::recognition_batch; }
+#else
+    bool batches_tiles() const noexcept { return is_detection() && is_tiny(); }
+    // Without the compact scores of an FP16 plan, sixteen rows return 153 MB.
+    int rows(bool fp16) const noexcept { return fp16 && std::string_view(tier)=="small"?gpu::small_batch:gpu::recognition_batch; }
+#endif
+    // Known for the four models that every page uses.
+    int backbone_units() const noexcept {
+        if(compact || (std::string_view(tier)=="small" && is_detection()) || (is_tiny() && !is_detection()))return 0;
+        return is_medium() && !is_detection()?14:13;
+    }
     const PlanBuild& plan() const noexcept { return is_detection()?detector_plan:recognizer_plan; }
 };
 constexpr ModelSpec kDetMedium{ModelKind::detector,"medium","eb13b44b25bb36f89528b68720af8a61d9cf381176107f465db1757b65d086e1","7298d5ead546584af2504d03355f881ac7a7bc0eb1e282d3e159277c1d0af871",dictionary_hash,0};
@@ -110,18 +129,20 @@ const ModelSpec& resolve_model_spec(bool detection,bool proposal_tiny,bool recog
     return recognizer_small?kRecSmall:default_recognizer_spec();
 }
 // The builder and the cached-plan validator use the same shape contract.
-nvinfer1::Dims4 input_profile(const ModelSpec& spec,nvinfer1::OptProfileSelector selector) {
+nvinfer1::Dims4 input_profile(const ModelSpec& spec,nvinfer1::OptProfileSelector selector,bool fp16) {
     using nvinfer1::OptProfileSelector;
     const bool minimum=selector==OptProfileSelector::kMIN;
     const bool optimum=selector==OptProfileSelector::kOPT;
+    if(spec.batches_tiles())return {minimum?1:gpu::proposal_batch,3,minimum?32:optimum?576:960,minimum?32:optimum?672:960};
     if(spec.is_detection())return {1,3,minimum?32:optimum?544:960,minimum?32:960};
     if(spec.compact)return {compact_retries::batch,3,48,compact_retries::input_width};
     if(bucket_experiment())return {minimum?1:32,3,48,minimum?256:optimum?512:1024};
 #ifdef OKUREAD_TENSORRT_RTX
     // Dynamic N=1..8 can build but fail during RTX context creation.
+    (void)fp16;
     return {8,3,48,1024};
 #else
-    return {minimum?1:8,3,48,1024};
+    return {minimum?1:spec.rows(fp16),3,48,1024};
 #endif
 }
 
@@ -313,9 +334,15 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     const bool detection=spec.is_detection();
     lib.prepare_builder(device);logger.clear();
     ProgressMonitor progress(stop);native_precision::Weights weights;
+#ifndef OKUREAD_TENSORRT_RTX
+    model_plugins::Storage operations;
+#endif
     compact_retries::PaddingWeights padding;
     std::unique_ptr<IBuilder> builder(static_cast<IBuilder*>(lib.builder(&logger,NV_TENSORRT_VERSION)));
     if(!builder)throw std::runtime_error("TensorRT builder could not start.");
+#ifndef OKUREAD_TENSORRT_RTX
+    if(bf16)model_plugins::register_creators(builder->getPluginRegistry());
+#endif
     // CPU-side graph analysis and kernel compilation only; GPU timing is unchanged.
     (void)builder->setMaxThreads(build_tuning.builder_threads>0?build_tuning.builder_threads:
         static_cast<int32_t>(std::clamp(std::thread::hardware_concurrency(),1U,default_builder_threads)));
@@ -325,7 +352,16 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!parser || !parser->parse(model.data(),model.size()))throw std::runtime_error("The pinned OCR graph could not be parsed.");
     if(spec.compact)padding.apply(*network);
     if(bf16) {
-        try { (void)native_precision::Apply(*network,weights,stop); }
+        try {
+            (void)native_precision::Apply(*network,weights,stop);
+#ifndef OKUREAD_TENSORRT_RTX
+            // The same weights and arithmetic in operations that suit the GPU.
+            const auto done=model_plugins::apply(*network,operations);const int units=spec.backbone_units();
+            if(done.class_heads!=(detection?0:1) || done.detector_heads!=(detection && units?1:0) ||
+               (units && (done.stems!=1 || done.units!=units || done.mixed!=units || done.encoders!=(detection?0:1))))
+                throw std::runtime_error("Pinned OCR graph changed.");
+#endif
+        }
         catch(const std::runtime_error& error) {
             const std::string_view what(error.what());
             if(what.starts_with("Unsupported native FP16") || what.starts_with("No eligible native FP16") ||
@@ -350,16 +386,16 @@ std::vector<std::byte> build(Libraries& lib,Logger& logger,std::span<const std::
     if(!config->setNbComputeCapabilities(1) || !config->setComputeCapability(ComputeCapability::kCURRENT,0))
         throw std::runtime_error("The RTX runtime cannot target this GPU.");
     if(!detection && !spec.compact && !bucket_experiment())
-        network->getInput(0)->setDimensions(input_profile(spec,OptProfileSelector::kOPT));
+        network->getInput(0)->setDimensions(input_profile(spec,OptProfileSelector::kOPT,bf16));
 #else
     // Strict device verification. A refused cache only loses the reuse.
     if(build_tuning.timing_cache)if(auto* cache=timing_cache(lib,device))(void)config->setTimingCache(*cache,false);
 #endif
     auto* profile=builder->createOptimizationProfile();if(!profile)throw std::runtime_error("TensorRT profile allocation failed.");
     const auto* name=network->getInput(0)->getName();
-    const auto minimum=input_profile(spec,OptProfileSelector::kMIN);
-    const auto optimum=input_profile(spec,OptProfileSelector::kOPT);
-    const auto maximum=input_profile(spec,OptProfileSelector::kMAX);
+    const auto minimum=input_profile(spec,OptProfileSelector::kMIN,bf16);
+    const auto optimum=input_profile(spec,OptProfileSelector::kOPT,bf16);
+    const auto maximum=input_profile(spec,OptProfileSelector::kMAX,bf16);
     if(!profile->setDimensions(name,OptProfileSelector::kMIN,minimum) || !profile->setDimensions(name,OptProfileSelector::kOPT,optimum) ||
         !profile->setDimensions(name,OptProfileSelector::kMAX,maximum) || config->addOptimizationProfile(profile)<0)
         throw std::runtime_error("Pinned OCR input profile is unsupported.");
@@ -392,11 +428,12 @@ Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelS
                      compact_retries::valid_limit,compact_retries::readout_width,
                      hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::ChannelGate::indices()}))),
                      hex_digest(sha256(std::as_bytes(std::span<const std::int32_t>{compact_retries::Attention::indices()}))))
+        :spec.batches_tiles()?std::format("N1..{}-C3-HW32..960-opt576x672",gpu::proposal_batch)
         :detection?"N1-C3-HW32..960-opt544x960"
 #ifdef OKUREAD_TENSORRT_RTX
         :!bucket_experiment()?"RTX-N8-C3-H48-W1024"
 #else
-        :!bucket_experiment()?"N1..8-C3-H48-W1024"
+        :!bucket_experiment()?std::format("N1..{}-C3-H48-W1024",spec.rows(bf16))
 #endif
         :spec.is_medium()?"R5B-N1..32-C3-H48-W256..1024-opt512-workspace1GiB":"R5B-N1..32-C3-H48-W256..1024-opt512";
     // Every change to this text makes each user prepare the model again. An
@@ -405,7 +442,11 @@ Digest recipe(const Libraries& lib,const cudaDeviceProp& properties,const ModelS
         spec.plan().version,spec.model_hash,spec.config_hash,spec.dict_hash,
         lib.version,lib.inference_digest,identity,runtime,properties.major,properties.minor,bf16?"FP16":"FP32",refusal,
         profile,spec.plan().optimization_level,
+#ifdef OKUREAD_TENSORRT_RTX
         bf16?"native-fp16-graph-v1":
+#else
+        bf16?"native-fp16-graph-v3-stem-units-detector-heads-text-encoder-gelu-class-scores":
+#endif
         refusal==strict_fp32_receipt?"diagnostic-fp32-no-tf32-v1":
         refusal==tf32_receipt?"diagnostic-fp32-allow-tf32-v1":
         "native-bf16-conv-matmul-v1"));
@@ -533,8 +574,11 @@ bool replay_test(const wchar_t* name) {
 // desktops may set OKUREAD_TEST_SHAPE_CONTEXTS=0..7 for same-binary ablation,
 // and OKUREAD_TEST_SHAPE_CONTEXT_ENGINES=d (Medium detector only) or p (Tiny
 // proposer only) to measure each engine's share.
-// A recognizer uses one for its short batch, if the caller asks for it.
-unsigned spare_shape_contexts(bool detection,bool proposal) {
+// Two more serve smaller batches, if the caller asks for them: eight and two
+// rows of a recognizer besides its full batch (Medium: four and two), or a
+// single tile of both shapes of the proposer after a small change on screen.
+struct SpareContexts { unsigned shapes{},batches{}; };
+SpareContexts spare_contexts(bool detection,bool proposal) {
     static const unsigned value=[] {
         wchar_t text[4]{};
         if(on_isolated_test_desktop() && experiment_value(L"OKUREAD_TEST_SHAPE_CONTEXTS",text,4)==1 && text[0]>=L'0' && text[0]<=L'7')
@@ -546,9 +590,9 @@ unsigned spare_shape_contexts(bool detection,bool proposal) {
         if(on_isolated_test_desktop() && experiment_value(L"OKUREAD_TEST_SHAPE_CONTEXT_ENGINES",text,4)==1 && (text[0]==L'd' || text[0]==L'p'))return text[0];
         return L'b';
     }();
-    if(!detection)return engines==L'b'?std::min(value,1U):0;
-    if((engines==L'd' && proposal) || (engines==L'p' && !proposal))return 0;
-    return value;
+    const bool chosen=engines==L'b' || (detection && proposal==(engines==L'p'));
+    if(!value || !chosen)return {};
+    return {detection?value:0U,!detection || proposal?2U:0U};
 }
 // R4 asked for a spare on any shape change, including the first change away
 // from the preload/wake scratch shape, so pages with one tile shape paid the
@@ -612,8 +656,11 @@ void* EngineWorkspace::attach(cudaStream_t stream,std::int64_t required,size_t a
 void EngineWorkspace::begin_inference(const void* context) {
     if(last_context_==context)return;
     // TensorRT owns these bytes from enqueue until completion, including
-    // graph replay. Drain only when a different context takes ownership.
-    if(last_context_)check(cudaStreamSynchronize(stream_),"handoff_engine_workspace");
+    // graph replay. Every context here runs on this one stream, so the next
+    // one starts after the last has finished. attach() refuses other streams.
+    // A private test desktop can restore the former wait of the host.
+    static const bool drain=replay_test(L"OKUREAD_TEST_WORKSPACE_DRAIN");
+    if(drain && last_context_)check(cudaStreamSynchronize(stream_),"handoff_engine_workspace");
     last_context_=context;
 }
 
@@ -635,13 +682,24 @@ struct Engine::Impl {
     std::unique_ptr<nvinfer1::IExecutionContext> context;
     DeviceBuffer<float> input,output;
     EngineWorkspace* workspace{};void* activation{};std::int64_t activation_bytes{};
+    // A batch of small tiles needs far less memory than the plan's largest
+    // batch of the largest tiles. Such an engine asks for each shape's own size.
+    bool sized{};DeviceBuffer<std::byte> own_activation;int tile_limit{1};
+    std::int64_t memory_for(std::span<const std::int64_t> shape) {
+        nvinfer1::Dims dimensions{};dimensions.nbDims=4;std::copy(shape.begin(),shape.end(),dimensions.d);
+        if(!context->setInputShape(input_name.c_str(),dimensions))throw std::runtime_error("OCR input shape was refused.");
+        const auto bytes=context->updateDeviceMemorySizeForShapes();
+        if(!bytes)throw std::runtime_error("OCR shape memory could not be established.");
+        return static_cast<std::int64_t>(bytes);
+    }
     EngineOutputScratch* shared_output{};
     size_t activation_charge{},output_charge{};
     std::string input_name,output_name,plan_sha;
     const ModelSpec* spec{};
     bool detection{},bf16{};
     PlanPrecision plan_precision{PlanPrecision::absent};
-    static constexpr size_t replay_charge=64ULL*1024*1024;
+    // Room for a graph and two spare contexts. The proposer, with three, gets more.
+    size_t replay_charge{64ULL*1024*1024};
     bool replay{},blocked{},warmed{},bound{},fail_bind{};
     cudaStream_t stream{};cudaGraph_t graph{};cudaGraphExec_t executable{};size_t graph_bytes{};
     std::array<std::int64_t,4> bound_shape{};TensorBinding bound_tensors;
@@ -652,7 +710,11 @@ struct Engine::Impl {
         std::unique_ptr<nvinfer1::IExecutionContext> context;cudaGraph_t graph{};cudaGraphExec_t executable{};size_t graph_bytes{};
         std::array<std::int64_t,4> shape{};TensorBinding tensors;bool bound{},warmed{};std::uint64_t used{};
     };
-    std::vector<Parked> parked;std::uint64_t uses{};unsigned spare_limit{},spares_wanted{};int device{};
+    // Page tile shapes may ask for shape_spares contexts, batch sizes for all of spare_limit.
+    std::vector<Parked> parked;std::uint64_t uses{};unsigned spare_limit{},shape_spares{};int device{};
+    // How many spares to keep. batches_missed counts the calls that had to use a
+    // larger batch because fewer than batches_wanted existed.
+    unsigned spares_wanted{},batches_missed{},batches_wanted{};
     // Recent page tile shapes analysed (scratch binds excluded).
     std::array<std::array<std::int64_t,4>,8> analysed{};unsigned analysed_count{},analysed_next{};
     std::array<std::int64_t,4> last_analysed{};
@@ -681,12 +743,13 @@ struct Engine::Impl {
     // Loading never waits for them; overlapping creation slowed both in measurement.
     struct Created {std::vector<std::unique_ptr<nvinfer1::IExecutionContext>> contexts;size_t bytes{};double ms{};};
     std::future<Created> pending_contexts;
-    void create_wanted() noexcept {
-        const auto count=std::min<unsigned>(spares_wanted,spare_limit-std::min<unsigned>(spare_limit,static_cast<unsigned>(parked.size())));
-        spares_wanted=0;
-        if(!count || pending_contexts.valid())return;
+    bool create_wanted(bool all) noexcept {
+        if(batches_missed>=(all?1U:patience)){spares_wanted=std::max(spares_wanted,batches_wanted);batches_missed=0;}
+        const auto wanted=std::min(spares_wanted,spare_limit),kept=static_cast<unsigned>(parked.size());
+        if(wanted<=kept || pending_contexts.valid())return false;
+        const auto count=all?wanted-kept:1U;
         try {
-            pending_contexts=std::async(std::launch::async,[engine=engine.get(),memory=activation,bytes=activation_bytes,device=device,count] {
+            pending_contexts=std::async(std::launch::async,[engine=engine.get(),memory=activation,bytes=activation_bytes,sized=sized,device=device,count,replay_charge=replay_charge] {
                 Created result;const auto began=std::chrono::steady_clock::now();
                 if(cudaSetDevice(device)!=cudaSuccess)return result;
                 // Optional: never created where a graph capture would be refused for headroom.
@@ -695,13 +758,15 @@ struct Engine::Impl {
                 for(unsigned i=0;i<count;++i) {
                     std::unique_ptr<nvinfer1::IExecutionContext> extra(engine->createExecutionContext(nvinfer1::ExecutionContextAllocationStrategy::kUSER_MANAGED));
                     if(!extra)break;
-                    extra->setDeviceMemoryV2(memory,bytes);result.contexts.push_back(std::move(extra));
+                    if(!sized)extra->setDeviceMemoryV2(memory,bytes); // Otherwise bind() does, for its shape.
+                    result.contexts.push_back(std::move(extra));
                 }
                 if(cudaMemGetInfo(&after,&total)==cudaSuccess && before>after)result.bytes=before-after;
                 result.ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
                 return result;
             });
-        } catch(...) { spare_limit=0; }
+            return true;
+        } catch(...) { spare_limit=kept;return false; }
     }
     size_t held_graph_bytes() const noexcept {
         size_t total=graph_bytes;for(const auto& slot:parked)total+=slot.graph_bytes;return total;
@@ -811,9 +876,25 @@ struct Engine::Impl {
         if(input_name.empty() || output_name.empty())throw std::runtime_error("OCR engine directions are invalid.");
         for(const auto selector:{OptProfileSelector::kMIN,OptProfileSelector::kOPT,OptProfileSelector::kMAX}) {
             const auto shape=engine->getProfileShape(input_name.c_str(),0,selector);
-            const auto expected=input_profile(*spec,selector);
+            const auto expected=input_profile(*spec,selector,bf16);
             if(shape.nbDims!=4 || !std::equal(expected.d,expected.d+4,shape.d))
                 throw std::runtime_error("Prepared OCR engine profile mismatch.");
+        }
+        if(sized) {
+            // Start from the batch that suits the GPU's cache and lower it
+            // until it fits what the Medium detector already reserved.
+            context.reset(engine->createExecutionContext(ExecutionContextAllocationStrategy::kUSER_MANAGED));
+            if(!context)throw std::runtime_error("OCR execution context could not be created.");
+            for(tile_limit=gpu::proposal_tiles;tile_limit>=1;--tile_limit) {
+                const auto required=memory_for(std::array<std::int64_t,4>{tile_limit,3,960,960});
+                activation_charge=static_cast<size_t>(required);
+                auto* memory=shared?shared->attach(stream,required,alignment,activation_charge):nullptr;
+                if(!memory && tile_limit>1)continue;
+                if(memory) { workspace=shared;activation=memory;activation_bytes=required; }
+                else { activation=own_activation.reserve(static_cast<size_t>(required));activation_bytes=required;activation_charge=own_activation.bytes(); }
+                break;
+            }
+            return;
         }
         const auto required=engine->getDeviceMemorySizeV2();
         activation_charge=static_cast<size_t>(std::max<std::int64_t>(0,required));
@@ -879,6 +960,7 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     auto assets=files?std::move(files->state_->assets):start_model_verification(modelRoot,cancel);
     impl_=std::make_unique<Impl>(data);
     auto& p=*impl_;p.spec=&spec;p.detection=spec.is_detection();p.stream=stream;p.shared_output=shared_output;
+    p.sized=spec.batches_tiles();if(p.sized)p.replay_charge=96ULL*1024*1024;
     if(timing){timing->runtime_verification_ms=p.lib.verification_ms;timing->runtime_loading_ms=p.lib.loading_ms;}
     auto phase=std::chrono::steady_clock::now();
     const auto sourceHash=parse_digest(std::string(spec.model_hash));
@@ -893,6 +975,9 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
     cudaDeviceProp properties{};check(cudaGetDeviceProperties(&properties,device),"engine_device_properties");
     p.runtime.reset(static_cast<nvinfer1::IRuntime*>(p.lib.runtime(&p.logger,NV_TENSORRT_VERSION)));
     if(!p.runtime)throw std::runtime_error("TensorRT runtime creation failed.");
+#ifndef OKUREAD_TENSORRT_RTX
+    model_plugins::register_creators(p.runtime->getPluginRegistry());
+#endif
     const bool diagnostic=precision!=EnginePrecision::preferred;
     if(precision==EnginePrecision::diagnostic_tf32 && properties.major<8)
         throw std::runtime_error("TF32 diagnostics require a TF32-capable GPU.");
@@ -932,7 +1017,8 @@ Engine::Engine(const std::filesystem::path& data,bool detection,int device,cudaS
         refusal==tf32_receipt?PlanPrecision::tf32_allowed:PlanPrecision::fallback_float;
     p.replay=!allowPreparation && !diagnostic && p.bf16 && !replay_test(L"OKUREAD_TEST_GRAPH_DISABLED");
     // Spare contexts only share the user-managed workspace; they add no activation memory.
-    p.device=device;p.spare_limit=p.replay && p.activation?spec.compact?0U:spare_shape_contexts(spec.is_detection(),proposal_tiny):0U;
+    const auto spares=p.replay && p.activation && !spec.compact?spare_contexts(spec.is_detection(),proposal_tiny):SpareContexts{};
+    p.device=device;p.shape_spares=spares.shapes;p.spare_limit=spares.shapes+spares.batches;
     if(timing)timing->context_ms=elapsed_ms(phase);
     phase=std::chrono::steady_clock::now();std::optional<Digest> payload;
     if(p.plan_sha.empty()){payload=sha256(plan.view());p.plan_sha=hex_digest(*payload);}
@@ -982,7 +1068,8 @@ TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
             p.release(victim->graph,victim->executable,victim->graph_bytes);victim->bound=false;victim->warmed=false;
             p.park(*victim);
         }
-        if((page_switch || spare_rule()==L's') && std::all_of(p.parked.begin(),p.parked.end(),[](const Impl::Parked& slot){return slot.bound;}))++p.spares_wanted;
+        if((page_switch || spare_rule()==L's') && std::all_of(p.parked.begin(),p.parked.end(),[](const Impl::Parked& slot){return slot.bound;}))
+            p.spares_wanted=std::max(p.spares_wanted,std::min(p.shape_spares,static_cast<unsigned>(p.parked.size())+1));
     }
     // Invalidate authority BEFORE any context mutation, including a mutation
     // that later fails. A subsequent old-shape retry must rebind the context.
@@ -990,11 +1077,25 @@ TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
     if(!p.context->setInputShape(p.input_name.c_str(),dimensions))throw std::runtime_error("OCR input shape was refused.");
     ++p.stats.binds;
     if(p.fail_bind){p.fail_bind=false;throw std::runtime_error("Generated bind failure.");}
+    if(p.sized) {
+        const auto needed=static_cast<std::int64_t>(p.context->updateDeviceMemorySizeForShapes());
+        if(needed<1)throw std::runtime_error("OCR shape memory could not be established.");
+        // Reading never fails for lack of a few bytes here. The buffer moves only
+        // after the stream has drained, and every graph holds its old address.
+        if(needed>p.activation_bytes) {
+            check(cudaStreamSynchronize(p.stream),"grow_shape_memory");
+            for(auto& slot:p.parked){p.release(slot.graph,slot.executable,slot.graph_bytes);slot.bound=false;}
+            p.activation=p.own_activation.reserve(static_cast<size_t>(needed));p.activation_bytes=needed;p.workspace=nullptr;
+            p.activation_charge=p.own_activation.bytes();
+        }
+        p.context->setDeviceMemoryV2(p.activation,p.activation_bytes);
+    }
     const auto result=p.context->getTensorShape(p.output_name.c_str());
     if(p.detection) {
-        if(result.nbDims!=4 || result.d[0]!=1 || result.d[1]!=1 || result.d[2]>960 || result.d[3]>960)
+        if(result.nbDims!=4 || result.d[0]!=shape[0] || result.d[1]!=1 || result.d[2]>960 || result.d[3]>960)
             throw std::runtime_error("Unexpected detector output shape.");
-    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 || result.d[2]!=p.spec->classes ||
+    } else if(result.nbDims!=3 || result.d[0]!=shape[0] || result.d[1]>1024 ||
+              (result.d[2]!=p.spec->classes && !(p.bf16 && result.d[2]==gpu::class_scores)) ||
               (p.spec->compact && result.d[1]!=compact_retries::readout_width/8))
         throw std::runtime_error("Recognizer dictionary or output shape mismatch.");
     auto* input=p.input.reserve(volume(dimensions));
@@ -1003,7 +1104,7 @@ TensorBinding Engine::bind(std::span<const std::int64_t> shape,bool scratch) {
     if(!output)output=p.output.reserve(output_elements);
     if(!p.context->setTensorAddress(p.input_name.c_str(),input) || !p.context->setTensorAddress(p.output_name.c_str(),output))
         throw std::runtime_error("OCR device tensor binding failed.");
-    TensorBinding tensors{input,output,{result.d,result.d+result.nbDims}};
+    TensorBinding tensors{input,output,{result.d,result.d+result.nbDims},static_cast<int>(p.spec->classes)};
     p.bound_shape=requested;p.bound_tensors=tensors;p.bound=true;return tensors;
 }
 void Engine::enqueue(cudaStream_t stream,unsigned upcoming) {
@@ -1045,11 +1146,25 @@ ModelPlan Engine::model_plan() const {
 size_t Engine::memory_bytes() const noexcept {
     return impl_->activation_charge+impl_->input.bytes()+impl_->output.bytes()+impl_->output_charge;
 }
-size_t Engine::replay_reservation_bytes() const noexcept {return impl_->replay?Impl::replay_charge:0;}
+size_t Engine::replay_reservation_bytes() const noexcept {return impl_->replay?impl_->replay_charge:0;}
 ReplayStats Engine::replay_stats() const noexcept {return impl_->stats;}
-void Engine::want_second_shape() noexcept {if(impl_->parked.empty())impl_->spares_wanted=1;}
-bool Engine::keeps_two_shapes() const noexcept {return !impl_->parked.empty();}
-void Engine::create_requested_contexts() noexcept {impl_->create_wanted();}
+void Engine::want_shapes(unsigned count) noexcept {
+    auto& p=*impl_;
+    if(count>1U+p.parked.size()){p.batches_wanted=count-1;++p.batches_missed;}
+}
+bool Engine::keeps_shapes(unsigned count) const noexcept {
+    // Without captured graphs a change of shape costs nothing extra.
+    return !impl_->replay || count<=1U+impl_->parked.size();
+}
+int Engine::rows_per_call() const noexcept {
+    if(impl_->spec->is_detection())return 1;
+    return impl_->spec->compact?compact_retries::batch:impl_->spec->rows(impl_->bf16);
+}
+int Engine::tiles_per_call(int height,int width) const noexcept {
+    if(!impl_->sized || height<1 || width<1)return 1;
+    return static_cast<int>(std::clamp<std::int64_t>(static_cast<std::int64_t>(impl_->tile_limit)*960*960/(static_cast<std::int64_t>(height)*width),1,gpu::proposal_batch));
+}
+bool Engine::create_requested_contexts(bool all) noexcept {return impl_->create_wanted(all);}
 void Engine::adopt_requested_contexts() noexcept {impl_->adopt_spares();}
 void Engine::test_fail_next_bind(){if(!on_isolated_test_desktop())throw std::logic_error("Binding fault requires a private test desktop.");impl_->fail_bind=true;}
 void Engine::disable_replay_before_inference(){

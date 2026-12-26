@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <deque>
 #include <vector>
 #include <limits>
 
@@ -715,33 +716,39 @@ void packed_row_cache_contract() {
     check(calls.size()==2 && calls[1].rows()==8,"two packed Small calls");
     Cache cache(64,1024*1024,true);
     constexpr size_t batch_size=gpu::recognition_batch*steps;
-    std::array<int,PackedRows::count_capacity> counts{};
-    std::array<gpu::Token,PackedRows::group_calls*batch_size> tokens{};
-    unsigned submitted{};
+    std::vector<int> counts(gpu::queued_batches*gpu::pack_capacity);
+    std::vector<gpu::Token> tokens(gpu::queued_batches*batch_size);
+    struct Sent { gpu::PackLayout plan;TokenPacket packet;size_t slot; };
+    unsigned submitted{},closed{};
+    size_t most{}; // Batches on their way at the same time.
     std::vector<int> processed;
-    std::vector<std::pair<gpu::PackLayout,TokenPacket>> pending;
-    std::vector<size_t> waits;
-    const auto submit=[&](const gpu::PackLayout& plan,size_t slot,size_t offset) {
-        ++submitted;
-        check(slot==pending.size() && slot<PackedRows::group_calls && offset+plan.slots<=counts.size(),
-              "batched downloads stay in their reserved host spans");
-        TokenPacket packet{std::span(counts).subspan(offset,plan.slots),
-                           std::span(tokens).subspan(slot*batch_size,plan.rows*steps)};
-        pending.emplace_back(plan,packet);
+    std::deque<Sent> pending;
+    gpu::PackLayout last;
+    const auto submit=[&](const gpu::PackLayout& plan,size_t slot) {
+        ++submitted;last=plan;
+        check(slot<gpu::queued_batches && std::ranges::none_of(pending,[&](const Sent& sent) {return sent.slot==slot;}),
+              "every batch on its way has its own host buffers");
+        const TokenPacket packet{std::span(counts).subspan(slot*gpu::pack_capacity,plan.slots),
+                                 std::span(tokens).subspan(slot*batch_size,plan.rows*steps)};
+        // Simulate an asynchronous copy. Reading a packet before its wait
+        // would expose these values.
+        std::ranges::fill(packet.counts,-1);
+        pending.push_back({plan,packet,slot});
+        most=std::max(most,pending.size());
         return packet;
     };
-    const auto finish=[&](size_t queued) {
-        // Simulate an asynchronous copy. Reading a packet before the wait
-        // would expose data from a previous group or a zero-filled packet.
-        check(queued==pending.size() && queued,"every scheduled download has a matching wait");
-        waits.push_back(queued);
-        for(const auto& [plan,packet]:pending)for(int k=0;k<plan.slots;++k) {
-            const auto& slot=plan.slot[k];processed.push_back(slot.crop);
-            packet.counts[k]=slot.crop%2;
-            packet.tokens[slot.row*steps+slot.offset/8]={slot.crop+1,0,0,.25F+slot.crop/128.F};
+    const auto close=[&] { ++closed; };
+    const auto wait=[&](size_t slot) {
+        check(!pending.empty() && pending.front().slot==slot,"results are taken in the order in which they were queued");
+        const auto [plan,packet,used]=pending.front();
+        for(int k=0;k<plan.slots;++k) {
+            const auto& label=plan.slot[k];processed.push_back(label.crop);
+            packet.counts[k]=label.crop%2;
+            packet.tokens[label.row*steps+label.offset/8]={label.crop+1,0,0,.25F+label.crop/128.F};
         }
-        pending.clear();
+        pending.pop_front();
     };
+    const PackedModel model{submit,close,wait};
     bool changed=false;
     const auto prove=[&](const gpu::PackSlot& slot,Digest& key) {
         key.back()=static_cast<unsigned char>(slot.crop);
@@ -751,7 +758,7 @@ void packed_row_cache_contract() {
     const auto verify=[&](PackedRows& rows,std::span<const RecognizerCall> plan) {
         for(size_t i=0;i<plan.size();++i) {
             const auto& call=plan[i];
-            check(rows.gather(cache,plan,i,steps,prove,submit,finish,[]{return false;}),"packed cache schedule");
+            check(rows.gather(cache,plan,i,steps,prove,model,[]{return false;}),"packed cache schedule");
             const auto packet=rows.packet(i);
             for(int j=0;j<int(call.count);++j) {
                 const auto* item=call_tokens(call,j,packet.tokens.data(),steps);
@@ -762,8 +769,8 @@ void packed_row_cache_contract() {
         }
     };
     PackedRows fresh;verify(fresh,calls);
-    check(submitted==2 && !fresh.hits && cache.size()==32 && waits==std::vector<size_t>{2},
-          "a page read for the first time runs its planned rows with one wait");
+    check(submitted==2 && most==2 && closed==1 && !fresh.hits && cache.size()==32,
+          "a page read for the first time queues all its planned rows before the first wait");
     submitted=0;processed.clear();changed=true;
     PackedRows partial;verify(partial,calls);
     check(submitted==1 && partial.hits==30 && processed==std::vector<int>{4,28},
@@ -782,35 +789,62 @@ void packed_row_cache_contract() {
     check(!submitted && elsewhere.hits==32,"a known reading fits any place in a row");
     cache.clear();
     PackedRows cancelled;
-    check(!cancelled.gather(cache,calls,0,steps,prove,submit,finish,[]{return true;}) && !submitted && !cache.size(),
-          "cancel before row planning leaves no partial hits");
+    check(!cancelled.gather(cache,calls,0,steps,prove,model,[]{return true;}) && !submitted && !cache.size() &&
+          !cancelled.outstanding(),"cancel before row planning leaves no partial hits");
     PackedRows interrupted;
-    waits.clear();
-    check(!interrupted.gather(cache,calls,0,steps,prove,submit,finish,[&]{return submitted!=0;}) &&
-          submitted==1 && !cache.size() && pending.empty() && waits==std::vector<size_t>{1},
-          "cancel after enqueue drains the outstanding download without caching it");
+    check(!interrupted.gather(cache,calls,0,steps,prove,model,[&]{return submitted!=0;}) &&
+          submitted==1 && !cache.size() && interrupted.outstanding()==1,
+          "cancel after enqueue reports the outstanding download and caches nothing");
+    pending.clear();submitted=0;
+    {
+        PackedRows rows;
+        check(rows.gather(cache,calls,0,steps,prove,model,[]{return false;}) && rows.outstanding()==1 && pending.size()==1,
+              "the first call is complete while the GPU reads the second one");
+        const auto first=rows.packet(0);
+        const std::vector<int> early(first.counts.begin(),first.counts.end());
+        check(rows.gather(cache,calls,1,steps,prove,model,[]{return false;}) && !rows.outstanding() &&
+              std::ranges::equal(rows.packet(0).counts,early),"a later batch leaves the earlier result alone");
+        cache.clear();submitted=0;
+    }
     const auto unkeyed=[](auto,auto&){return false;};
     for(const auto width:{1,480,1024}){
         const std::vector<int> many(641,width);
         const auto plan=plan_recognizer_calls(many,0,many.size(),true,32);
         PackedRows burst;
-        waits.clear();
+        most=0;
         for(size_t i=0;i<plan.size();++i){
-            check(burst.gather(cache,plan,i,steps,unkeyed,submit,finish,[]{return false;}),"bounded grouped calls");
+            check(burst.gather(cache,plan,i,steps,unkeyed,model,[]{return false;}),"bounded grouped calls");
             auto result=burst.packet(i);
             for(size_t n=0;n<plan[i].count;++n)
                 check(call_tokens(plan[i],int(n),result.tokens.data(),steps)->id==int(plan[i].first+n+1),
                       "token scatter survives count, call and scheduling boundaries");
         }
-        check(!waits.empty() && waits.front()==(width==1?2U:4U) && pending.empty(),
-              "wait group respects both the host count capacity and the maximum call count");
+        check(most==std::min<size_t>(plan.size(),gpu::queued_batches) && pending.empty(),
+              "the queue is full while enough batches follow, and empty at the end");
+    }
+    {
+        // Crops that must not share a row keep one each, also when a refresh
+        // reads only some of them again.
+        const std::vector<int> labels(32,100);
+        const auto apart=plan_recognizer_calls(labels,0,labels.size(),true,0,gpu::recognition_batch,gpu::pack_width,0,gpu::pack_width,0);
+        check(apart.size()==4 && std::ranges::all_of(apart,[](const RecognizerCall& call) {
+            return call.alone && call.packed && call.rows()==call.layout.slots && call.count==size_t(call.rows());}),"one crop per row in the packed form");
+        cache.clear();submitted=0;
+        PackedRows first;verify(first,apart);
+        check(submitted==4 && !first.hits && last.rows==8 && last.slots==8,"a first read keeps the planned rows");
+        submitted=0;processed.clear();changed=true;
+        PackedRows again;verify(again,apart);
+        check(submitted==1 && again.hits==30 && processed==std::vector<int>{4,28} && last.rows==2 && last.slots==2,
+              "a refresh reads the changed crops again, each in its own row");
+        changed=false;cache.clear();
+        check(!calls[0].alone,"shared rows are not marked as separate");
     }
     Digest key{};
     cache.put(key,Bytes{0});
     bool rejected=false;
     try {
         PackedRows truncated;
-        (void)truncated.gather(cache,calls,0,steps,prove,submit,finish,[]{return false;});
+        (void)truncated.gather(cache,calls,0,steps,prove,model,[]{return false;});
     } catch(const std::runtime_error&){rejected=true;}
     check(rejected,"truncated packed token packet rejected");
 
@@ -1626,6 +1660,16 @@ void recognition_schedule_contract() {
     opts.buckets=false;
     auto direct=plan_recognition(crops,crops,0,recognition_modes(opts,{}),opts.pack);
     check(direct.order.empty() && !direct.append_speculative(5,40),"unrouted calls use source order directly");
+    // A Small run that must not share rows uses the packed form with a row per
+    // crop, so that a refresh can keep single readings.
+    opts.pack.small_runs=false;
+    auto apart=plan_recognition(crops,sampled,1,recognition_modes(opts,{.routed=true,.regional_reuse=true}),opts.pack);
+    check(apart.order==std::vector<size_t>{0,2,3,4,1} && apart.calls.size()==2 && apart.calls[0].alone &&
+          apart.calls[0].packed && apart.calls[0].count==3 && apart.calls[0].rows()==3 &&
+          !apart.calls[1].packed && !apart.append_speculative(5,65),"one row per Small crop, ordinary Medium calls");
+    const auto whole=plan_recognition(crops,sampled,1,recognition_modes(opts,{.routed=true}),opts.pack);
+    check(whole.order==apart.order && whole.calls.size()==2 && !whole.calls[0].packed && !whole.calls[0].alone &&
+          whole.calls[0].count==3,"without saved readings the run keeps its ordinary calls");
 }
 
 void packing_plan_contract() {

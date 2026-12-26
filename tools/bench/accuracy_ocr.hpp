@@ -111,7 +111,7 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
         {
             const auto prior = pipeline.analyze(seed->view(), {}, 2, [] { return false; }, [](const std::string &) {});
             pipeline.wait();
-            pipeline.create_spare_contexts();
+            pipeline.create_spare_contexts(repeats != 0);
             if (!prior.complete || prior.cancelled) throw std::runtime_error("Incomplete refresh seed");
         }
         PipelineTiming timing{};
@@ -122,9 +122,10 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
                                               true, {}, {}, profiles ? &timing : nullptr);
         pipeline.wait();
         sample[0] = elapsed_ns(start);
-        // The worker does this after every request. Without it, a page whose
-        // tiles have two shapes captures its detector graphs again each time.
-        pipeline.create_spare_contexts();
+        // The worker does this after every request, one context at a time. Timed
+        // repetitions must match each other exactly and stand for a long
+        // session, so they get every context as soon as a read could use it.
+        pipeline.create_spare_contexts(repeats != 0);
         if (!result.complete || result.cancelled || result.words.size() > 32768)
             throw std::runtime_error("Incomplete analysis");
 
@@ -190,8 +191,8 @@ inline Snapshot recognize(Pipeline &pipeline, Size index, const Image &input, Si
     };
     Latency warmup{};
     auto first = read(warmup, false, false);
-    // Its short batches ran at full size: a recognizer keeps a second batch
-    // size only once a read has asked for it. Later reads can round
+    // Its short batches ran at full size: a recognizer keeps further batch
+    // sizes only once a read has asked for them. Later reads can round
     // differently, so they must match each other exactly, and this one by text
     // and place.
     const auto cold = reference;

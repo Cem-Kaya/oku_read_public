@@ -181,7 +181,7 @@ OcrResult Pipeline::analyze(gpu::Image image,std::span<const gpu::Region> masks,
     image.privacy_count=static_cast<int>(masks.size());image.privacy=nullptr;
     if(!masks.empty()) {
         image.privacy=p.privacy.reserve(masks.size());
-        check(cudaMemcpyAsync(p.privacy.get(),masks.data(),masks.size_bytes(),cudaMemcpyHostToDevice,p.stream.get()),"upload_privacy_metadata");
+        p.uploads.copy(p.privacy.get(),masks,p.stream,"upload_privacy_metadata");
     }
     Impl::AnalyzeContext ctx{
         p, image, masks, scale, curved, cancel, progress, observe, detect, ink_observe, timing,
@@ -367,9 +367,11 @@ double okuread::prototype::Pipeline::test_request_warmup_ms() const {
     float ms{};check(cudaEventElapsedTime(&ms,impl_->warmup_begin,impl_->warmup_end),"warmup_elapsed_after_completion");return ms;
 }
 
-void okuread::prototype::Pipeline::create_spare_contexts() noexcept {
+void okuread::prototype::Pipeline::create_spare_contexts(bool all) noexcept {
     auto& p=*impl_;
-    for(auto* model:{&p.detector,p.proposal.get(),&p.recognizer,p.small_recognizer.get()})if(model)model->create_requested_contexts();
+    // Almost every page has two tile shapes for the proposer, few have two for the detector.
+    for(auto* model:{p.proposal.get(),&p.detector,&p.recognizer,p.small_recognizer.get()})
+        if(model && model->create_requested_contexts(all) && !all)return;
 }
 
 void okuread::prototype::Pipeline::request_wake(const Cancel& stop){

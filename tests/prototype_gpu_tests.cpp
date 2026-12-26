@@ -4,6 +4,9 @@
 #include "detection_merge.hpp"
 #include "isolated_desktop.hpp"
 #include <okuread/prototype/gpu.hpp>
+#include <okuread/prototype/model_ops.hpp>
+#include <cuda_fp16.h>
+#include <random>
 #include <okuread/prototype/color_policy.hpp>
 #include <okuread/analysis/color.hpp>
 #include <algorithm>
@@ -15,9 +18,13 @@
 #include <cstring>
 #include <iostream>
 #include <limits>
+#include <numeric>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
+
+void model_operations(okuread::prototype::Stream& stream);
 
 namespace {
 using namespace okuread::prototype;
@@ -565,17 +572,29 @@ void ctc_spaces(Stream& stream) {
     DeviceBuffer<float> values,scores;DeviceBuffer<int> ids,counts;DeviceBuffer<gpu::Token> tokens;
     HostBuffer<int> observed;HostBuffer<gpu::Token> emitted;
     check(cudaMemcpyAsync(quads.reserve(1),&region,sizeof(region),cudaMemcpyHostToDevice,stream.get()),"space_region");
+    // A native FP16 plan hands over three scores per step instead of all classes.
+    bool compact=false;
     const auto decode=[&](bool packed,bool recover) {
         check(cudaMemcpyAsync(values.reserve(input.size()),input.data(),sizeof(input),cudaMemcpyHostToDevice,stream.get()),"space_input");
+        std::array<float,steps*gpu::class_scores> chosen{};
+        for(int t=0;t<steps;++t) {
+            const auto* row=input.data()+t*classes;const auto* best=std::max_element(row,row+classes);
+            const bool valid=std::all_of(row,row+classes,[](float v){return std::isfinite(v);});
+            chosen[t*gpu::class_scores]=float(best-row);
+            chosen[t*gpu::class_scores+1]=valid?*best:std::numeric_limits<float>::quiet_NaN();
+            chosen[t*gpu::class_scores+2]=row[classes-1];
+        }
+        if(compact)check(cudaMemcpyAsync(values.get(),chosen.data(),sizeof(chosen),cudaMemcpyHostToDevice,stream.get()),"space_scores");
         if(packed)gpu::DecodePacked(values.get(),steps,classes,layout,ids.reserve(steps),scores.reserve(steps),
-                                     tokens.reserve(steps),counts.reserve(4),stream.get(),recover);
+                                     tokens.reserve(steps),counts.reserve(4),stream.get(),recover,compact);
         else gpu::DecodeBatch(values.get(),1,steps,classes,quads.get(),0,1024,ids.reserve(steps),scores.reserve(steps),
-                             tokens.reserve(steps),counts.reserve(1),stream.get(),recover);
+                             tokens.reserve(steps),counts.reserve(1),stream.get(),recover,compact);
         check(cudaMemcpyAsync(observed.reserve(4),counts.get(),(packed?4:1)*sizeof(int),cudaMemcpyDeviceToHost,stream.get()),"space_counts");
         check(cudaMemcpyAsync(emitted.reserve(steps),tokens.get(),steps*sizeof(gpu::Token),cudaMemcpyDeviceToHost,stream.get()),"space_tokens");
         stream.wait();
     };
-    for(const bool packed:{false,true}) {
+    for(const int form:{0,1,2,3}) {
+        const bool packed=form&1;compact=form&2;
         decode(packed,false);
         require(observed.get()[0]==5,"Ordinary CTC synthesized a space.");
         decode(packed,true);
@@ -588,10 +607,70 @@ void ctc_spaces(Stream& stream) {
                           "Recovered a space across a slot boundary.");
     }
     input.back()=std::numeric_limits<float>::quiet_NaN();
-    decode(true,true);
-    require(observed.get()[0]==-1 && observed.get()[1]==-1,"Invalid suffix survived packed space recovery.");
-    decode(false,true);
-    require(observed.get()[0]==-1,"Invalid suffix survived space recovery.");
+    for(const bool form:{false,true}) {
+        compact=form;
+        decode(true,true);
+        require(observed.get()[0]==-1 && observed.get()[1]==-1,"Invalid suffix survived packed space recovery.");
+        decode(false,true);
+        require(observed.get()[0]==-1,"Invalid suffix survived space recovery.");
+    }
+}
+// OkuRead's own class scores against plain reference arithmetic.
+void class_scores(Stream& stream) {
+    cudaDeviceProp device{};int id{};check(cudaGetDevice(&id),"class_device");check(cudaGetDeviceProperties(&device,id),"class_device_properties");
+    if(device.major<8)return; // Such GPUs keep the FP32 plan with its full output.
+    std::mt19937 random(12);std::normal_distribution<float> normal(0,1);constexpr int classes=18710;
+    // Many different winners and a space class that matters, then equal winners.
+    std::set<std::ptrdiff_t> winners;int compared=0,spaces=0;
+    for(const auto& [channels,steps,tied]:{std::tuple{120,300,false},std::tuple{192,129,false},std::tuple{120,8,false},std::tuple{120,40,true},std::tuple{120,1,false},std::tuple{192,2,false},std::tuple{120,3,false}}) {
+        const int columns=gpu::class_columns(channels),rows=gpu::class_rows(classes);
+        std::vector<__half> features(size_t(steps)*channels),weights(size_t(rows)*columns,__float2half(0));std::vector<float> bias(classes);
+        for(auto& v:features)v=__float2half(normal(random)*1.5F);
+        for(int k=0;k<classes;++k) { bias[k]=normal(random);for(int c=0;c<channels;++c)weights[size_t(k)*columns+c]=__float2half(normal(random)*.4F); }
+        if(tied) {
+            // Equal classes in different ranges, lanes and warps: the first wins.
+            const auto twin=[&](int from,int to) { bias[to]=bias[from];std::copy_n(weights.begin()+size_t(from)*columns,columns,weights.begin()+size_t(to)*columns); };
+            bias[700]=60;twin(700,701);twin(700,703);twin(700,9001);
+            // Range 32 maps to lane zero, before class 700 in lane one.
+            twin(700,16384);
+        }else bias[classes-1]+=25;
+        if(steps<=3) {
+            std::fill(features.begin(),features.end(),__float2half(0));
+            std::fill(bias.begin(),bias.end(),-100.F);
+            if(steps==1)bias.back()=125.F;
+            if(steps==3)bias[17]=-std::numeric_limits<float>::infinity();
+        }
+        const bool broken=steps>200;
+        if(broken) {
+            features[size_t(150)*channels+3]=__float2half(std::numeric_limits<float>::infinity());
+            features[size_t(151)*channels+5]=__float2half(std::numeric_limits<float>::quiet_NaN());
+        }
+        DeviceBuffer<__half> f,w;DeviceBuffer<float> b,out;DeviceBuffer<std::byte> parts;HostBuffer<float> result;const size_t count=size_t(steps)*gpu::class_scores;
+        check(cudaMemcpyAsync(f.reserve(features.size()),features.data(),features.size()*2,cudaMemcpyHostToDevice,stream.get()),"class_features");
+        check(cudaMemcpyAsync(w.reserve(weights.size()),weights.data(),weights.size()*2,cudaMemcpyHostToDevice,stream.get()),"class_weights");
+        check(cudaMemcpyAsync(b.reserve(bias.size()),bias.data(),bias.size()*4,cudaMemcpyHostToDevice,stream.get()),"class_bias");
+        const float guard=-7;check(cudaMemcpyAsync(out.reserve(count+1)+count,&guard,4,cudaMemcpyHostToDevice,stream.get()),"class_guard");
+        check(static_cast<cudaError_t>(gpu::ScoreClasses(f.get(),w.get(),b.get(),parts.reserve(gpu::class_workspace(steps,classes)),out.get(),steps,channels,classes,stream.get())),"class_launch");
+        check(cudaMemcpyAsync(result.reserve(count+1),out.get(),(count+1)*4,cudaMemcpyDeviceToHost,stream.get()),"class_output");stream.wait();
+        require(result.get()[count]==guard,"Class scores exceeded their tensor.");
+        std::vector<float> wide(weights.size());std::transform(weights.begin(),weights.end(),wide.begin(),__half2float);
+        for(int t=0;t<steps;++t) {
+            const auto* got=result.get()+size_t(t)*gpu::class_scores;
+            if(steps==3 || (broken && (t==150 || t==151))) { require(!std::isfinite(got[1]),"A non-finite class score was accepted.");continue; }
+            std::vector<double> logits(bias.begin(),bias.end()),row(channels);
+            std::transform(features.begin()+size_t(t)*channels,features.begin()+size_t(t+1)*channels,row.begin(),__half2float);
+            for(int k=0;k<classes;++k)logits[k]=std::inner_product(row.begin(),row.end(),wide.begin()+size_t(k)*columns,logits[k]);
+            const auto best=std::max_element(logits.begin(),logits.end())-logits.begin();double sum=0;
+            for(const auto v:logits)sum+=std::exp(v-logits[best]);
+            const double space=std::exp(logits[classes-1]-logits[best])/sum;
+            if(tied)require(best==700,"The lowest of equal classes must win.");
+            else if(steps>3) { winners.insert(best);++compared;spaces+=space>.01; }
+            require(int(got[0])==best && std::abs(got[1]-1/sum)<1e-4,"A class score differs from its reference.");
+            require(std::abs(got[2]-space)<1e-4,"The space score differs from its reference.");
+        }
+    }
+    // With one winner or no space, most faults of the kernel would go unnoticed.
+    require(int(winners.size())*3>compared && spaces*3>compared,"The class scores test lost its variety.");
 }
 
 void ctc(Stream& stream) {
@@ -1612,6 +1691,6 @@ void outlined_palette_passes(Stream& stream) {
     std::cout << "{\"event\":\"prototype_outlined_palette\",\"passed\":true,\"cleartype_words\":2,\"captions\":2,\"windows_created\":false,\"capture_used\":false}\n";
 }
 int main() {
-    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);ink_cover_flat_vote(stream);ink_cover_fringe_and_core(stream);outlined_palette_passes(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
+    try { flat_fallback_drawing_guards();detection_seam_guards();worker_metrics_contract();select_device(0);Stream stream;preprocessing(stream,false);preprocessing(stream,true);detector(stream);class_scores(stream);model_operations(stream);detector_root_emission(stream);detector_connectivity(stream);detector_background_reuse(stream);ctc(stream);rectangle_fallback_eligibility(stream);large_source_word(stream);long_ink_propagation(stream);ink_mask_kernel(stream);ink_cover_completion_kernel(stream);ink_cover_picture_edge_kernel(stream);ink_cover_flat_vote(stream);ink_cover_fringe_and_core(stream);outlined_palette_passes(stream);ink_union_find_adversarial_and_oracle(stream);ribbon_fast_and_fused_status_oracle(stream);detector_fused_random_parity(stream);return 0; }
     catch(const std::exception& error) { std::cerr << error.what() << '\n';return 1; }
 }

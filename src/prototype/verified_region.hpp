@@ -84,13 +84,23 @@ inline bool leaves(int width,int height,int bpp,std::span<const gpu::Region> rec
     rectangles.empty() || rectangles.size()>gpu::pack_capacity || uint64_t(width)*height*bpp>64ULL*1024*1024)return false;
  const size_t columns=(width+31)/32,rows=(height+31)/32;
  if(columns*rows>32768)return false;
+ const auto inside=[&](const gpu::Region& r){
+  return r.x>=0 && r.y>=0 && r.width>=1 && r.height>=1 && r.width<=width && r.height<=height &&
+         r.x<=width-r.width && r.y<=height-r.height;
+ };
+ if(rectangles.size()==1){ // Almost every label is alone and needs no bitmap.
+  const auto& r=rectangles.front();
+  if(!inside(r))return false;
+  for(int y=r.y/32;y<=(r.y+r.height-1)/32;++y)
+   for(int x=r.x/32;x<=(r.x+r.width-1)/32;++x)out.push_back(size_t(y)*columns+x);
+  return true;
+ }
  // Compact 32x32 source tiles avoid invalidating an unrelated word far along
  // the same scanline. Edge padding is canonical zero and bound to dimensions.
  // A fixed 4-KiB bitmap deduplicates tiles across the ordered sampling regions.
  std::array<uint64_t,512> bits{};
  for(const auto& r:rectangles){
-  if(r.x<0 || r.y<0 || r.width<1 || r.height<1 || r.width>width || r.height>height ||
-     r.x>width-r.width || r.y>height-r.height)return false;
+  if(!inside(r))return false;
   for(int y=r.y/32;y<=(r.y+r.height-1)/32;++y){
    const auto first=size_t(y)*columns+r.x/32;
    const auto last=size_t(y)*columns+(r.x+r.width-1)/32;

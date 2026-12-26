@@ -20,18 +20,10 @@
 namespace okuread::prototype::verified {
 using Digest=std::array<unsigned char,32>;
 using Bytes=std::vector<unsigned char>;
-inline void u64(Bytes& b,std::uint64_t v){for(int i=0;i<8;i++)b.push_back(static_cast<unsigned char>(v>>(i*8)));}
-inline void append(Bytes& b,const void* p,size_t n){const auto* s=static_cast<const unsigned char*>(p);b.insert(b.end(),s,s+n);}
+using sourceproof::append;
+using sourceproof::sha;
+using sourceproof::u64;
 inline void string(Bytes& b,const std::string& s){u64(b,s.size());append(b,s.data(),s.size());}
-inline Digest sha(std::span<const unsigned char> bytes){
-#ifndef _WIN32
- return okuread::sha256(std::as_bytes(bytes));
-#else
- Digest result{};
- if(bytes.size()>ULONG_MAX || BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,const_cast<PUCHAR>(bytes.data()),static_cast<ULONG>(bytes.size()),result.data(),32)<0)throw std::runtime_error("Cache SHA256 failed.");
- return result;
-#endif
-}
 inline bool flag(const wchar_t* name){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return false;wchar_t v[8]{};return experiment_value(name,v,8)==1 && v[0]==L'1';}
 inline size_t limit(const wchar_t* name,size_t fallback){static const bool private_test=on_isolated_test_desktop();if(!private_test && !owner_latency_option(name))return fallback;wchar_t v[32]{};auto n=experiment_value(name,v,32);if(!n||n>=32)return fallback;wchar_t* end{};auto x=wcstoull(v,&end,10);return *end?fallback:std::min<size_t>(x,fallback);}
 void hash_leaves(const void*,size_t,unsigned char*,cudaStream_t);
@@ -104,21 +96,30 @@ public:
   else string(descriptor,"source-proof-v1:masked-raw-row-major-BGRA8-RGBA16-bits");
   Bytes root;append(root,"OKUROOT1",8);u64(root,descriptor.size());append(root,descriptor.data(),descriptor.size());u64(root,bytes);u64(root,count);append(root,host,count*32);return sha(root);
  }
- bool region(std::span<const gpu::Region> rectangles,const Bytes& descriptor,Digest& output,size_t& selected)const{
-  std::vector<size_t> leaves;
-  if(!regionalproof::leaves(width_,height_,bpp_,rectangles,leaves))return false;
+ bool region(std::span<const gpu::Region> rectangles,const Bytes& descriptor,Digest& output,size_t& selected){
+  if(!regionalproof::leaves(width_,height_,bpp_,rectangles,leaves_))return false;
   if(!spatial_ || !leaf_count_ || leaf_count_!=size_t((width_+31)/32)*((height_+31)/32))return false;
   // No raw pixels travel to the host. Bind dimensions, byte layout, selected
   // leaf indices and original geometry/authority; never bind the whole-image
   // root here, since unrelated changed leaves may safely keep this region.
-  Bytes root;root.reserve(58+32*rectangles.size()+40*leaves.size());
-  append(root,"OKUREGION1",10);u64(root,width_);u64(root,height_);u64(root,bpp_);
-  u64(root,size_t(width_)*height_*bpp_);u64(root,rectangles.size());
-  for(const auto& r:rectangles){u64(root,r.x);u64(root,r.y);u64(root,r.width);u64(root,r.height);}
-  u64(root,leaves.size());
-  for(auto leaf:leaves){if(leaf>=leaf_count_)return false;u64(root,leaf);append(root,host+leaf*32,32);}
-  output=sourceproof::key(sha(root),descriptor);selected+=leaves.size();return true;
+  region_.clear();
+  append(region_,"OKUREGION2",10);u64(region_,width_);u64(region_,height_);u64(region_,bpp_);
+  u64(region_,size_t(width_)*height_*bpp_);u64(region_,rectangles.size());
+  for(const auto& r:rectangles){u64(region_,r.x);u64(region_,r.y);u64(region_,r.width);u64(region_,r.height);}
+  u64(region_,leaves_.size());
+  const auto at=region_.size();
+  region_.resize(at+40*leaves_.size());
+  auto* out=region_.data()+at;
+  for(const std::uint64_t leaf:leaves_){
+   if(leaf>=leaf_count_)return false;
+   std::memcpy(out,&leaf,8);std::memcpy(out+8,host+leaf*32,32);out+=40;
+  }
+  output=sourceproof::key(region_,descriptor);selected+=leaves_.size();return true;
  }
+private:
+ // Kept between labels only for their memory.
+ std::vector<size_t> leaves_;
+ Bytes region_;
 };
 
 class Cache {

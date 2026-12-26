@@ -4,87 +4,112 @@
 #include <cstdint>
 #include <okuread/prototype/gpu.hpp>
 namespace okuread::prototype::verified::spatial {
+namespace {
 #include "verified_hash_constants.cuh"
 
 // Canonical layout: row-major 32x32 tiles of little-endian raw BGRA8/RGBA16.
 // Each tile is row-major internally; source-edge padding is canonical zero.
 // Masked pixels become zero before hashing; their private source bits do not
 // contribute to a digest. Authority separately binds the complete mask list.
-struct ImageSource {
- gpu::Image image;
- __device__ __forceinline__ unsigned word(size_t offset) const {
-  const size_t pixel_bytes=image.fp16?8:4,leaf_bytes=1024*pixel_bytes,leaf=offset/leaf_bytes,pixel=(offset%leaf_bytes)/pixel_bytes;
-  const int columns=(image.width+31)/32,x=int(leaf%columns)*32+int(pixel%32),y=int(leaf/columns)*32+int(pixel/32);
-  if(x>=image.width || y>=image.height)return 0;
-  for(int i=0;i<image.privacy_count;++i){const auto m=image.privacy[i];
-   if(x>=m.x && y>=m.y && x-m.x<m.width && y-m.y<m.height)return 0;
+// Leaf: SHA256("OKULEAF2" || LE64(total bytes) || LE64(index) ||
+// LE64(leaf bytes) || leaf bytes).
+constexpr int side=32;
+
+class Tile {
+public:
+ __device__ __forceinline__ Tile(const gpu::Image& image,int index)
+  :image_(image),left_(index%((image.width+side-1)/side)*side),top_(index/((image.width+side-1)/side)*side) {
+  plain_=left_+side<=image.width && top_+side<=image.height;
+  for(int i=0;i<image.privacy_count && plain_;++i) {
+   const auto m=image.privacy[i];
+   plain_=left_+side<=m.x || top_+side<=m.y || left_-m.x>=m.width || top_-m.y>=m.height;
   }
-  if(image.fp16){const auto v=surf2Dread<ushort4>(image.surface,x*int(sizeof(ushort4)),y);
-   return offset%8<4?unsigned(v.x)|(unsigned(v.y)<<16):unsigned(v.z)|(unsigned(v.w)<<16);
-  }
-  const auto v=surf2Dread<uchar4>(image.surface,x*int(sizeof(uchar4)),y);
-  return unsigned(v.x)|(unsigned(v.y)<<8)|(unsigned(v.z)<<16)|(unsigned(v.w)<<24);
  }
- __device__ __forceinline__ unsigned char byte(size_t offset)const{return (word(offset&~size_t(3))>>(8*(offset&3)))&255;}
+ // Eight consecutive big-endian message words. `first` counts 32-bit words of
+ // the tile and is a multiple of eight.
+ __device__ __forceinline__ void read(int first,unsigned* words)const {
+  const int per_pixel=image_.fp16?2:1,row=side*per_pixel;
+  const int y=top_+first/row,x=left_*per_pixel+first%row;
+  if(plain_) {
+   #pragma unroll
+   for(int i=0;i<8;i+=4) {
+    const auto v=surf2Dread<uint4>(image_.surface,(x+i)*4,y);
+    words[i]=v.x;words[i+1]=v.y;words[i+2]=v.z;words[i+3]=v.w;
+   }
+  } else {
+   #pragma unroll
+   for(int i=0;i<8;++i)words[i]=visible((x+i)/per_pixel,y)?surf2Dread<unsigned>(image_.surface,(x+i)*4,y):0;
+  }
+  #pragma unroll
+  for(int i=0;i<8;++i)words[i]=__byte_perm(words[i],0,0x0123);
+ }
+private:
+ __device__ __forceinline__ bool visible(int x,int y)const {
+  if(x>=image_.width || y>=image_.height)return false;
+  for(int i=0;i<image_.privacy_count;++i) {
+   const auto m=image_.privacy[i];
+   if(x>=m.x && y>=m.y && x-m.x<m.width && y-m.y<m.height)return false;
+  }
+  return true;
+ }
+ const gpu::Image& image_;
+ int left_,top_;
+ bool plain_; // Inside the image and free of masks.
 };
 
-__device__ __forceinline__ unsigned rr(unsigned a,unsigned n){return (a>>n)|(a<<(32-n));}
-__device__ __forceinline__ unsigned swap(unsigned a){return __byte_perm(a,0,0x0123);}
-__device__ __forceinline__ unsigned char byte_at(ImageSource p,size_t total,size_t leaf,size_t n,size_t pos){
- const char domain[8]={'O','K','U','L','E','A','F','2'};
- const size_t message=32+n,padded=((message+9+63)/64)*64;
- if(pos<8)return domain[pos];
- if(pos<16)return (total>>(8*(pos-8)))&255;
- if(pos<24)return (leaf>>(8*(pos-16)))&255;
- if(pos<32)return (n>>(8*(pos-24)))&255;
- if(pos<message)return p.byte(leaf*size_t(p.image.fp16?8192:4096)+pos-32);
- if(pos==message)return 128;
- if(pos>=padded-8)return ((message*8)>>(8*(padded-1-pos)))&255;
- return 0;
+__device__ __forceinline__ unsigned turned(unsigned a,unsigned n){return __funnelshift_r(a,a,n);}
+__device__ __forceinline__ void compress(unsigned* h,unsigned* w) {
+ unsigned a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];
+ // Fixed indices after unrolling keep the 16-word recurrence in registers.
+ #pragma unroll
+ for(int i=0;i<64;++i) {
+  if(i>=16) {
+   const unsigned p15=w[(i-15)&15],p2=w[(i-2)&15];
+   w[i&15]+=(turned(p15,7)^turned(p15,18)^(p15>>3))+w[(i-7)&15]+(turned(p2,17)^turned(p2,19)^(p2>>10));
+  }
+  const unsigned t=z+(turned(e,6)^turned(e,11)^turned(e,25))+((e&f)^(~e&g))+K[i]+w[i&15];
+  const unsigned u=(turned(a,2)^turned(a,13)^turned(a,22))+((a&b)^(a&c)^(b&c));
+  z=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;
+ }
+ h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
 }
-__global__ void image_leaves(ImageSource p,size_t total,unsigned char* out){
- const size_t leaf=blockIdx.x*blockDim.x+threadIdx.x;
- const size_t leaf_bytes=p.image.fp16?8192:4096;
- if(leaf>=total/leaf_bytes)return;
- const size_t n=leaf_bytes;
+
+__global__ void image_leaves(gpu::Image image,int leaves,unsigned* out) {
+ const int leaf=blockIdx.x*blockDim.x+threadIdx.x;
+ if(leaf>=leaves)return;
+ const Tile tile(image,leaf);
+ const unsigned bytes=side*side*(image.fp16?8:4);
+ const auto total=static_cast<unsigned long long>(leaves)*bytes;
+ const auto word=[](unsigned value){return __byte_perm(value,0,0x0123);};
  unsigned h[8]={0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
- for(size_t off=0;off<((32+n+9+63)/64)*64;off+=64){
-  unsigned w[16];
-  if(off>=32 && off+64<=32+n){
-   const size_t base=leaf*leaf_bytes+off-32;
-   #pragma unroll
-   for(int i=0;i<16;i++)w[i]=swap(p.word(base+i*4));
-  }else{
-   #pragma unroll
-   for(int i=0;i<16;i++){
-    unsigned value=0;
+ // The header fills half a block, and so do the end mark and the length.
+ // Each block therefore spans two halves of eight words. The next one is
+ // requested before this one is hashed.
+ unsigned w[16]{0x4f4b554c,0x45414632,word(static_cast<unsigned>(total)),word(static_cast<unsigned>(total>>32)),word(leaf),0,word(bytes),0};
+ unsigned next[16];
+ const int words=static_cast<int>(bytes/4);
+ tile.read(0,w+8);
+ for(int first=8;;first+=16) {
+  const bool last=first>words;
+  if(!last) {
+   tile.read(first,next);
+   if(first+8<words)tile.read(first+8,next+8);
+   else {
     #pragma unroll
-    for(int j=0;j<4;j++)value=(value<<8)|byte_at(p,total,leaf,n,off+i*4+j);
-    w[i]=value;
+    for(int i=8;i<16;++i)next[i]=i==8?0x80000000U:i==15?(32+bytes)*8:0U;
    }
   }
-  unsigned a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];
-  // Fixed indices after unrolling keep the 16-word recurrence in registers.
-  // Every addition stays unsigned modulo 2^32, as in the 64-word control.
+  compress(h,w);
+  if(last)break;
   #pragma unroll
-  for(int i=0;i<64;i++){
-   if(i>=16){
-    const unsigned p15=w[(i-15)&15],p2=w[(i-2)&15];
-    w[i&15]=w[(i-16)&15]+(rr(p15,7)^rr(p15,18)^(p15>>3))+w[(i-7)&15]+(rr(p2,17)^rr(p2,19)^(p2>>10));
-   }
-   const unsigned t=z+(rr(e,6)^rr(e,11)^rr(e,25))+((e&f)^(~e&g))+K[i]+w[i&15];
-   const unsigned u=(rr(a,2)^rr(a,13)^rr(a,22))+((a&b)^(a&c)^(b&c));
-   z=g;g=f;f=e;e=d+t;d=c;c=b;b=a;a=t+u;
-  }
-  h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
+  for(int i=0;i<16;++i)w[i]=next[i];
  }
  #pragma unroll
- for(int i=0;i<8;i++){
-  #pragma unroll
-  for(int j=0;j<4;j++)out[leaf*32+i*4+j]=(h[i]>>(24-j*8))&255;
- }
+ for(int i=0;i<8;++i)out[leaf*8+i]=word(h[i]);
 }
-void hash_image(gpu::Image image,size_t bytes,unsigned char* out,cudaStream_t stream){
- image_leaves<<<static_cast<unsigned>((bytes/size_t(image.fp16?8192:4096)+31)/32),32,0,stream>>>({image},bytes,out);
+}
+void hash_image(gpu::Image image,size_t bytes,unsigned char* out,cudaStream_t stream) {
+ const int leaves=static_cast<int>(bytes/size_t(side*side*(image.fp16?8:4)));
+ image_leaves<<<(leaves+31)/32,32,0,stream>>>(image,leaves,reinterpret_cast<unsigned*>(out));
 }
 }

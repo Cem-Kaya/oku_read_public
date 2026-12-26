@@ -586,3 +586,43 @@ Choose a fresh seed for a new trial. Reuse a recorded seed to replay an order.
 Reject comparisons with different workloads or changed reading output.
 Keep inference speed separate from whole-page speed and report cold setup
 separately from repeated reads. No benchmark runs as part of a normal build.
+
+### Comparing TensorRT SDKs on Windows
+
+Use an x64 MSVC developer PowerShell with CUDA, the two SDK roots, the
+Medium models from local setup and the Python dependencies of
+`compare_trt.py`. Each build needs a fresh output folder. Only load plans
+you built locally from the pinned models. The builds below are isolated
+from OkuRead's engine cache and from each other.
+
+```powershell
+$work = ".work\trt-sdk"
+& tools/bench/build_trt_probe.ps1 -Sdk $env:TENSORRT_ROOT -Output "$work\standard"
+& tools/bench/build_trt_probe.ps1 -Sdk $env:TENSORRT_RTX_ROOT -Output "$work\rtx" -FixedRecognition
+python -B tools/bench/compare_trt_sdks.py `
+    --probe standard "$work\standard" $env:TENSORRT_ROOT `
+    --probe rtx "$work\rtx" $env:TENSORRT_RTX_ROOT `
+    --fixed rtx --out ".work\evidence\trt-sdk-$(New-Guid)" --seed (Get-Random) --repeats 18
+```
+
+The first probe is the reference. Add a third `--probe` to compare another
+SDK. Every repetition uses each permutation of the probes once in shuffled
+order. For three probes, six repetitions yield 36 blocks per case. Finish
+all plan builds before timing. Each process checks its DLL version, uses the
+same FP16 conversion and replays a CUDA graph with resident tensors. Timings
+cover the launch through stream synchronization. The separate `load_first_ms`
+measurement includes deserialization, context creation, input upload and
+first execution. It excludes file reads, plan construction and graph capture.
+TensorRT-RTX uses eager shape specialization without a saved runtime cache.
+Every probe gets the same graph. OkuRead's standard runtime also replaces some
+layers with its own CUDA operations (decision 0033). They are left out here, so
+its installed plans run faster than the `standard` probe.
+
+The normal recognizer accepts batches 1–8. On the tested RTX 4090, RTX SDK
+1.8.2.18 failed during cuDNN execution context creation with that profile.
+`-FixedRecognition` builds separate static plans for one and eight crops.
+Pass `--fixed LABEL` for each such probe. Repeat with both SDKs fixed to
+separate the effect of specialization. Use `--recognition-only` to omit
+detector cases. The benchmark checks nonempty, finite outputs, exact CTC token
+sequences and detector mask intersection over union of at least 0.99. It
+does not test full-page reading, capture, the overlay or other GPU models.

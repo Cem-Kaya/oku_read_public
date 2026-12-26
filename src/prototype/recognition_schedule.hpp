@@ -65,8 +65,12 @@ inline RecognitionSchedule plan_recognition(std::span<const gpu::Quad> crops,
         const bool pack_run=mode.packed && (pack_policy.medium || (small_run && (dense_run || labels.columns || pack_policy.small_runs)));
         const int row_columns=dense_run?gpu::pack_width:labels.columns?labels.columns:pack_policy.row_columns;
         const int gap=labels.columns?labels.gap:std::max(0,pack_policy.gap);
-        auto part=plan_recognizer_calls(valid_widths,run,end,pack_run,gap,mode.buckets?32:gpu::recognition_batch,
-            route.width,pack_policy.row_crops,row_columns);
+        // A run that must not share rows still uses the packed form with one
+        // crop per row. The pixels are the same, but its calls can be queued
+        // together and a refresh reuses single labels instead of whole calls.
+        const bool alone=!pack_run && small_run && mode.reuse_regions && mode.packed && route.width==gpu::pack_width;
+        auto part=plan_recognizer_calls(valid_widths,run,end,pack_run || alone,gap,mode.buckets?32:gpu::recognition_batch,
+            route.width,pack_policy.row_crops,row_columns,alone?run:std::dynamic_extent);
         plan.calls.insert(plan.calls.end(),part.begin(),part.end());
         // Only an unpacked Medium tail can move without rewriting slot.crop.
         if(small_run && pack_run && !pack_policy.medium && !mode.buckets)

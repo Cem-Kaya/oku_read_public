@@ -194,6 +194,9 @@ inline std::array<float,2> recognition_at(const gpu::Quad& q,double u,double v) 
 // layout). Packed calls place several crops side by side in W1024 rows.
 struct RecognizerCall {
     size_t first{},count{};int width{gpu::pack_width},gap{};bool packed{};
+    // A packed layout with one crop per row. Such readings are saved apart
+    // from those made in shared rows.
+    bool alone{};
     gpu::PackLayout layout{};std::array<int,gpu::pack_capacity> slot_of{};
     [[nodiscard]] int rows() const noexcept { return packed?layout.rows:static_cast<int>(count); }
 };
@@ -665,6 +668,7 @@ inline std::vector<RecognizerCall> plan_recognizer_calls(std::span<const int> va
     std::vector<RecognizerCall> calls;
     for(size_t next=first;next<last;) {
         RecognizerCall call;call.first=next;call.width=width;call.packed=packed;call.gap=packed?gap:0;
+        call.alone=packed && single_start<=first;
         if(!packed) {
             call.count=std::min<size_t>(static_cast<size_t>(max_rows),last-next);next+=call.count;
             for(size_t i=0;i<call.count;++i)call.slot_of[i%gpu::pack_capacity]=static_cast<int>(i);

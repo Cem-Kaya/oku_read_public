@@ -58,7 +58,7 @@ struct DeviceClocks {
 DeviceClocks& device_clocks();
 
 struct GpuTiming {
-    std::array<cudaEvent_t, 12> events{};
+    std::array<cudaEvent_t, 2*gpu::queued_batches> events{};
     explicit GpuTiming(bool enabled) {
         if(enabled)for(auto& event : events)check(cudaEventCreate(&event), "create_profile_event");
     }
@@ -139,9 +139,11 @@ struct Pipeline::Impl {
     std::array<HostBuffer<DetectorPacket>,2> host_detector_packet;std::array<HostBuffer<int>,2> host_slot_touched;
     std::array<HostBuffer<gpu::SlotBorderRequest>,2> host_slot_requests;std::array<HostBuffer<gpu::AtlasSlotRequest>,2> host_atlas_requests;
     std::array<cudaEvent_t,2> packet_ready{};
+    std::array<cudaEvent_t,gpu::queued_batches> rows_ready{};
     HostBuffer<gpu::Region> host_proposal_regions,host_tall_regions;
     HostBuffer<gpu::Token> host_tokens;
     HostBuffer<gpu::Colors> host_colors;
+    Uploads uploads;
     HostBuffer<gpu::OrientedFit> host_fits;
     DeviceBuffer<unsigned> fit_mask_pool;
     DeviceBuffer<gpu::InkMaskRequest> ink_mask_requests;
@@ -172,14 +174,14 @@ struct Pipeline::Impl {
         for(auto& packet:host_detector_packet)(void)packet.reserve(1);
         (void)crops.reserve(maximum_words);(void)privacy.reserve(128);
         (void)searches.reserve(maximum_words);(void)colors.reserve(maximum_words);(void)fits.reserve(maximum_words);
-        (void)host_colors.reserve(maximum_words);(void)host_fits.reserve(maximum_words);
+        uploads.reserve();(void)host_colors.reserve(maximum_words);(void)host_fits.reserve(maximum_words);
         (void)fit_mask_pool.reserve(gpu::fit_mask_pool_bytes/sizeof(unsigned));
         (void)ink_mask_requests.reserve(maximum_ink_masks);(void)ink_mask_state.reserve(ink_mask_state_bytes);
         (void)ink_mask_output.reserve(ink_mask_output_bytes);(void)host_ink_mask_output.reserve(ink_mask_output_bytes);
         (void)ink_fill_packed.reserve(ink_fill_packed_bytes);
         (void)ink_fill_offsets.reserve(maximum_ink_masks);(void)host_ink_fill_offsets.reserve(maximum_ink_masks);(void)host_ink_fill_packed.reserve(ink_fill_packed_bytes);
         (void)ids.reserve(8*1024);(void)scores.reserve(8*1024);(void)tokens.reserve(8*1024);(void)counts.reserve(2*gpu::pack_capacity);
-        (void)host_tokens.reserve(8*1024);(void)host_counts.reserve(2*gpu::pack_capacity); // Packed calls need two counts per slot; no growth inside a warm read.
+        (void)host_tokens.reserve(8*1024);(void)host_counts.reserve(gpu::queued_batches*gpu::pack_capacity); // No growth inside a warm read.
         if(verified::flag(L"OKUREAD_TEST_ENQUEUE_AHEAD")) {
             ahead_detection.reserve(4);ahead_recognition.reserve(4);
             check(cudaMemsetAsync(ahead_detection.get(),0,ahead_detection.bytes(),stream.get()),"ahead_initialize_detection");
@@ -206,7 +208,9 @@ struct Pipeline::Impl {
             try {
                 OptionalAllocation allocation_scope;
                 auto engine=std::make_unique<Engine>(data,tiny,device,stream.get(),false,cancel,Progress{[](const std::string&){}},precision,nullptr,prepare_missing,[&](bool d,PreparationPhase phase){if(preparation && phase!=PreparationPhase::ready)preparation(d,phase);},tiny,!tiny,&workspace,tiny?nullptr:&stage_scratch,prefetched[tiny?2:3]);
-                if(tiny)(void)engine->bind(det_shape,true);else (void)engine->bind(rec_shape);
+                // Bind each model's largest batch first. Its buffers never move afterwards.
+                if(tiny)(void)engine->bind(std::array<std::int64_t,4>{engine->tiles_per_call(960,960),3,960,960},true);
+                else (void)engine->bind(std::array<std::int64_t,4>{engine->rows_per_call(),3,48,1024});
                 size_t free{},total{};check(cudaMemGetInfo(&free,&total),"optional_budget_after");
                 const auto charge=(optional_before>free?optional_before-free:0)+engine->replay_reservation_bytes();
                 if(admitted+charge<=residency_budget && free>=640ULL*1024*1024){admitted+=charge;optional_before=free;target=std::move(engine);}
@@ -221,6 +225,7 @@ struct Pipeline::Impl {
         (void)host_proposal_counts.reserve(2+2*verified::ProposalLevel::max_tiles);
         for(int b=0;b<2;++b){(void)host_slot_touched[b].reserve(gpu::slot_border_capacity);(void)host_slot_requests[b].reserve(gpu::slot_border_capacity);
             (void)host_atlas_requests[b].reserve(gpu::slot_border_capacity);check(cudaEventCreateWithFlags(&packet_ready[b],cudaEventDisableTiming|cudaEventBlockingSync),"create_packet_event");}
+        for(auto& event:rows_ready)check(cudaEventCreateWithFlags(&event,cudaEventDisableTiming|cudaEventBlockingSync),"create_rows_event");
         (void)host_proposal_regions.reserve(8192);(void)host_tall_regions.reserve(8192);
         (void)host_route_heights.reserve(32768+1); // Shared by route heights and the bounded edge-cell list.
         verified::Bytes dict;for(const auto& value:dictionary)verified::string(dict,value);cache.dictionary=verified::sha(dict);
@@ -299,7 +304,7 @@ struct Pipeline::Impl {
     }
         return map;
     }
-    ~Impl() { stream.wait();for(const auto event:packet_ready)if(event)check(cudaEventDestroy(event),"destroy_packet_event");if(warmup_begin)check(cudaEventDestroy(warmup_begin),"warmup_release_begin");if(warmup_end)check(cudaEventDestroy(warmup_end),"warmup_release_end"); }
+    ~Impl() { stream.wait();for(const auto event:packet_ready)if(event)check(cudaEventDestroy(event),"destroy_packet_event");for(const auto event:rows_ready)if(event)check(cudaEventDestroy(event),"destroy_rows_event");if(warmup_begin)check(cudaEventDestroy(warmup_begin),"warmup_release_begin");if(warmup_end)check(cudaEventDestroy(warmup_end),"warmup_release_end"); }
 
     struct AnalyzeContext {
         Pipeline::Impl& p;

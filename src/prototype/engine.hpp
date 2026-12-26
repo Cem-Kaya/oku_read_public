@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_runtime.hpp"
 #include "preparation_progress.hpp"
+#include <okuread/prototype/model_ops.hpp>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -12,7 +13,13 @@
 namespace okuread::prototype {
 using Progress=std::function<void(const std::string&)>;
 using Cancel=std::function<bool()>;
-struct TensorBinding { float* input{};float* output{};std::vector<std::int64_t> output_shape; };
+struct TensorBinding {
+    float* input{};float* output{};std::vector<std::int64_t> output_shape;
+    // Recognizers: the size of the dictionary. A native FP16 plan returns
+    // gpu::class_scores values per timestep instead of one per class.
+    int classes{};
+    [[nodiscard]] bool compact_scores() const noexcept { return classes && output_shape.back()==gpu::class_scores; }
+};
 struct ReplayStats {
     std::uint64_t captures{},replays{},plain{},releases{},refused{},peak_observed_bytes{},nodes{},binds{},shortcuts{};
     std::array<std::uint64_t,6> reasons{};
@@ -121,13 +128,23 @@ public:
     // contexts. A spare is asked for only when analysis switches between two
     // page tile shapes; a page with one shape costs no memory (scratch binds
     // never count). After a read, create_requested_contexts starts creating,
-    // off this thread, the spares that read asked for. Before the
-    // next read's first inference, adopt_requested_contexts waits for them.
-    // A recognizer keeps two batch sizes the same way, but only on request:
-    // until keeps_two_shapes, a second one would cost it its captured graph.
-    void want_second_shape() noexcept;
-    [[nodiscard]] bool keeps_two_shapes() const noexcept;
-    void create_requested_contexts() noexcept;
+    // off this thread, one spare that a read asked for. Before the next read's
+    // first inference, adopt_requested_contexts waits for it.
+    // Recognizers and the proposer can keep smaller batches the same way. Each
+    // saves a call about 1 ms, but its context takes 50 to 150 ms, and a read
+    // that follows at once waits for that. So callers report every call that
+    // had to use a larger batch, and `patience` of them ask for the contexts.
+    static constexpr unsigned patience=32;
+    void want_shapes(unsigned count) noexcept;
+    // True if the caller can alternate `count` shapes without losing a graph.
+    [[nodiscard]] bool keeps_shapes(unsigned count) const noexcept;
+    // The most rows of a recognizer call.
+    [[nodiscard]] int rows_per_call() const noexcept;
+    // Tiles of this size that one call should read together.
+    [[nodiscard]] int tiles_per_call(int height,int width) const noexcept;
+    // all: every spare that a read asked for or missed even once, for
+    // measurements that repeat a read. Returns whether any is being created.
+    bool create_requested_contexts(bool all=false) noexcept;
     void adopt_requested_contexts() noexcept;
     void disable_replay_before_inference();
     void test_fail_next_bind();

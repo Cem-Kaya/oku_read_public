@@ -18,8 +18,16 @@ struct PlanBuild {
 // Level 4 recognizers read pages about 9% faster than level 2. Level 4
 // detectors gain about 1%, more on some small changes. Level 5 is no faster
 // and takes far longer to prepare.
+// Version 3 changes the model graphs (model_plugins.cpp) and runs more tiles
+// and rows in one call. TensorRT for RTX runs the models as exported, so its
+// version 2 plans are still current.
+#ifdef OKUREAD_TENSORRT_RTX
 inline constexpr PlanBuild detector_plan{2, 4};
 inline constexpr PlanBuild recognizer_plan{2, 4};
+#else
+inline constexpr PlanBuild detector_plan{3, 4};
+inline constexpr PlanBuild recognizer_plan{3, 4};
+#endif
 
 // The first eight bytes of a prepared plan file. The recipe hash follows, then
 // the SHA-256 of the model file.

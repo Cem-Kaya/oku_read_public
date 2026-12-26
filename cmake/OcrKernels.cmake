@@ -11,6 +11,12 @@ add_library(oku_read_ocr_kernels STATIC
   cuda/ocr_palette.cu
   cuda/ocr_ink_cover.cu
   cuda/ocr_ink_fit.cu
+  cuda/ocr_model_ops.cu
+  cuda/ocr_pyramid_head.cu
+  cuda/ocr_backbone_unit.cu
+  cuda/ocr_stem.cu
+  cuda/ocr_text_encoder.cu
+  cuda/ocr_tiny_head.cu
   cuda/verified_ocr_hash.cu
   cuda/verified_source_hash.cu
   cuda/verified_spatial_hash.cu)

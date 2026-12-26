@@ -36,16 +36,17 @@ void NormalizeWindows(Image image,const WindowSheet& sheet,float* output,int out
 void Detect(const float* map,int width,int height,int source_width,int source_height,int* labels,
     Component* components,Quad* quads,DetectionStatus* status,cudaStream_t stream,int* ribbon_offsets=nullptr,cudaEvent_t* checkpoints=nullptr);
 void RectifyBatch(Image image,const Quad* quads,int first,int samples,float* output,int width,cudaStream_t stream,bool normalize_labels=false);
-// Enable recover_spaces only when the last class is a literal space.
+// Enable recover_spaces only when the last class is a literal space. compact:
+// probabilities holds class_scores values per timestep (model_ops.hpp).
 void DecodeBatch(const float* probabilities,int samples,int steps,int classes,const Quad* quads,int first,
-    int crop_width,int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false);
+    int crop_width,int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false,bool compact=false);
 void RectifyPacked(Image image,const Quad* quads,const PackLayout& layout,float* output,cudaStream_t stream,bool normalize_labels=false);
 // Per-slot CTC over the slot's own timestep span; tokens of row r slot k are
 // written at tokens[r*steps+span start], positions relative to that start.
 // counts[k] is the slot's token count (-1 for a non-finite row) and
 // counts[slots+k] the non-blank timesteps between slot k and the next slot.
 void DecodePacked(const float* probabilities,int steps,int classes,const PackLayout& layout,
-    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false);
+    int* ids,float* scores,Token* tokens,int* counts,cudaStream_t stream,bool recover_spaces=false,bool compact=false);
 void LineColors(Image image,const Quad* words,int count,Colors* colors,cudaStream_t stream);
 void InkFits(Image image,const Quad* search,const Quad* detected,int count,const Colors* colors,OrientedFit* fits,cudaStream_t stream,unsigned* pool=nullptr);
 void FinishInkFits(Image image,const Quad* boxes,int count,Colors* colors,OrientedFit* fits,unsigned* pool,cudaStream_t stream);
