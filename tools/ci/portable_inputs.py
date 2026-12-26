@@ -104,10 +104,10 @@ def dictionary(config):
 def models(folder):
     pins = json.loads((ROOT / "third_party/okuflow/scripts/uct/pins.json").read_text(encoding="utf-8"))
     for task in GRAPHS:
-        pin, = (p for p in pins["models"] if p["directory"] == task)
+        pin, = (p for p in pins["models"] if f"{p['kind']}/{p['tier']}" == task)
         url = f"https://huggingface.co/{pin['repository']}/resolve/{pin['revision']}"
         for name in (["inference.onnx", "inference.yml"] if task == "rec/medium" else ["inference.onnx"]):
-            fetch(f"{url}/{name}", folder / pin["directory"] / name, pin["files"][name])
+            fetch(f"{url}/{name}", folder / task / name, pin["files"][name])
     rec = folder / "rec/medium"
     output = rec / "dictionary.bin"
     output.write_bytes(dictionary((rec / "inference.yml").read_text(encoding="utf-8")))

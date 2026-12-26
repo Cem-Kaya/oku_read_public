@@ -87,6 +87,9 @@ if(ncnn_FOUND)
     oku_read_vulkan_kernels
     oku_read_native_decoder
     ncnn)
+  if(NCNN_SHARED_LIB OR NOT NCNN_SIMPLEVK)
+    target_compile_definitions(oku_read_vulkan_ocr PRIVATE OKUREAD_NCNN_HIDES_VULKAN=1)
+  endif()
 
   add_executable(oku_read_vulkan_ocr_cli tools/linux/vulkan_ocr_cli.cpp)
   target_link_libraries(oku_read_vulkan_ocr_cli PRIVATE oku_read_vulkan_ocr)

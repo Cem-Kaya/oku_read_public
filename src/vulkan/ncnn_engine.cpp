@@ -22,7 +22,49 @@
 
 static_assert(sizeof(VkBuffer) == sizeof(std::uint64_t), "OkuRead's Vulkan backend is 64-bit only.");
 
+#ifdef OKUREAD_NCNN_HIDES_VULKAN
+// ncnn's own function pointers are not available, as in the shared library of
+// a Linux distribution. Call the same system loader directly.
+extern "C" {
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice, const VkFenceCreateInfo*, const VkAllocationCallbacks*, VkFence*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyFence(VkDevice, VkFence, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(VkDevice, std::uint32_t, const VkFence*);
+VKAPI_ATTR VkResult VKAPI_CALL vkWaitForFences(VkDevice, std::uint32_t, const VkFence*, VkBool32, std::uint64_t);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateCommandPool(VkDevice, const VkCommandPoolCreateInfo*,
+                                                   const VkAllocationCallbacks*, VkCommandPool*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyCommandPool(VkDevice, VkCommandPool, const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(VkDevice, VkCommandPool, VkCommandPoolResetFlags);
+VKAPI_ATTR VkResult VKAPI_CALL vkAllocateCommandBuffers(VkDevice, const VkCommandBufferAllocateInfo*, VkCommandBuffer*);
+VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer, const VkCommandBufferBeginInfo*);
+VKAPI_ATTR VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(VkCommandBuffer, VkBuffer, VkBuffer, std::uint32_t, const VkBufferCopy*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
+                                                VkDependencyFlags, std::uint32_t, const VkMemoryBarrier*, std::uint32_t,
+                                                const VkBufferMemoryBarrier*, std::uint32_t, const VkImageMemoryBarrier*);
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, std::uint32_t, const VkSubmitInfo*, VkFence);
+}
+#endif
+
 namespace okuread::vulkan {
+#ifdef OKUREAD_NCNN_HIDES_VULKAN
+namespace vk {
+using ::vkAllocateCommandBuffers;
+using ::vkBeginCommandBuffer;
+using ::vkCmdCopyBuffer;
+using ::vkCmdPipelineBarrier;
+using ::vkCreateCommandPool;
+using ::vkCreateFence;
+using ::vkDestroyCommandPool;
+using ::vkDestroyFence;
+using ::vkEndCommandBuffer;
+using ::vkQueueSubmit;
+using ::vkResetCommandPool;
+using ::vkResetFences;
+using ::vkWaitForFences;
+} // namespace vk
+#else
+namespace vk = ncnn;
+#endif
 namespace {
 
 constexpr std::uint64_t kMaxParamBytes = 16ULL * 1024 * 1024;
@@ -83,14 +125,17 @@ public:
     Recording(const Recording&) = delete;
     Recording& operator=(const Recording&) = delete;
 
-    // Null if ncnn split the graph into several submissions.
+    // Null if ncnn split the graph into several submissions, or if its
+    // function pointers cannot be replaced. The caller then records again.
     [[nodiscard]] VkCommandBuffer commands() const noexcept { return begun_ == 1 ? commands_ : nullptr; }
 
     // Call after ncnn has loaded its function pointers, before any recording.
     static void install() noexcept {
-        if (ncnn::vkBeginCommandBuffer == &begin) return;
-        original_ = ncnn::vkBeginCommandBuffer;
-        ncnn::vkBeginCommandBuffer = &begin;
+#ifndef OKUREAD_NCNN_HIDES_VULKAN
+        if (vk::vkBeginCommandBuffer == &begin) return;
+        original_ = vk::vkBeginCommandBuffer;
+        vk::vkBeginCommandBuffer = &begin;
+#endif
     }
 
 private:
@@ -114,7 +159,7 @@ public:
         memory.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
         memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
         memory.dstAccessMask = memory.srcAccessMask | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT;
-        ncnn::vkCmdPipelineBarrier(commands, stages, stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
+        vk::vkCmdPipelineBarrier(commands, stages, stages, 0, 1, &memory, 0, nullptr, 0, nullptr);
     }
 
 private:
@@ -283,16 +328,16 @@ public:
         pool.queueFamilyIndex = device->info.compute_queue_family_index();
         VkFenceCreateInfo fence{};
         fence.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
-        if (ncnn::vkCreateFence(device->vkdevice(), &fence, nullptr, &fence_) != VK_SUCCESS ||
-            ncnn::vkCreateCommandPool(device->vkdevice(), &pool, nullptr, &pool_) != VK_SUCCESS) {
-            if (fence_) ncnn::vkDestroyFence(device->vkdevice(), fence_, nullptr);
+        if (vk::vkCreateFence(device->vkdevice(), &fence, nullptr, &fence_) != VK_SUCCESS ||
+            vk::vkCreateCommandPool(device->vkdevice(), &pool, nullptr, &pool_) != VK_SUCCESS) {
+            if (fence_) vk::vkDestroyFence(device->vkdevice(), fence_, nullptr);
             throw std::runtime_error("Could not create the Vulkan inference command pool.");
         }
     }
     ~CopyCommands() {
         wait();
-        ncnn::vkDestroyFence(device_->vkdevice(), fence_, nullptr);
-        ncnn::vkDestroyCommandPool(device_->vkdevice(), pool_, nullptr);
+        vk::vkDestroyFence(device_->vkdevice(), fence_, nullptr);
+        vk::vkDestroyCommandPool(device_->vkdevice(), pool_, nullptr);
     }
     CopyCommands(const CopyCommands&) = delete;
     CopyCommands& operator=(const CopyCommands&) = delete;
@@ -309,21 +354,21 @@ public:
             info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
             info.commandBufferCount = 1;
             VkCommandBuffer added{};
-            check(ncnn::vkAllocateCommandBuffers(device_->vkdevice(), &info, &added));
+            check(vk::vkAllocateCommandBuffers(device_->vkdevice(), &info, &added));
             buffers_.push_back(added);
         }
         const VkCommandBuffer commands = buffers_[used_++];
         VkCommandBufferBeginInfo begin{};
         begin.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        check(ncnn::vkBeginCommandBuffer(commands, &begin));
+        check(vk::vkBeginCommandBuffer(commands, &begin));
         Recording::barrier(commands);
         for (const auto& c : copies) {
             const VkBufferCopy region{c.from.offset, c.to.offset, c.bytes};
-            ncnn::vkCmdCopyBuffer(commands, c.from.buffer, c.to.buffer, 1, &region);
+            vk::vkCmdCopyBuffer(commands, c.from.buffer, c.to.buffer, 1, &region);
         }
         Recording::barrier(commands);
-        check(ncnn::vkEndCommandBuffer(commands));
+        check(vk::vkEndCommandBuffer(commands));
         queued_.push_back(commands);
     }
     void add(VkCommandBuffer commands) { queued_.push_back(commands); }
@@ -337,7 +382,7 @@ public:
         info.pCommandBuffers = queued_.data();
         const std::uint32_t family = device_->info.compute_queue_family_index();
         const VkQueue queue = device_->acquire_queue(family);
-        const VkResult result = queue ? ncnn::vkQueueSubmit(queue, 1, &info, fence_) : VK_ERROR_DEVICE_LOST;
+        const VkResult result = queue ? vk::vkQueueSubmit(queue, 1, &info, fence_) : VK_ERROR_DEVICE_LOST;
         if (queue) device_->reclaim_queue(family, queue);
         queued_.clear();
         check(result);
@@ -347,10 +392,10 @@ public:
         queued_.clear();
         used_ = 0;
         if (!std::exchange(pending_, false))
-            return ncnn::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
-        return ncnn::vkWaitForFences(device_->vkdevice(), 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
-               ncnn::vkResetFences(device_->vkdevice(), 1, &fence_) == VK_SUCCESS &&
-               ncnn::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
+            return vk::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
+        return vk::vkWaitForFences(device_->vkdevice(), 1, &fence_, VK_TRUE, UINT64_MAX) == VK_SUCCESS &&
+               vk::vkResetFences(device_->vkdevice(), 1, &fence_) == VK_SUCCESS &&
+               vk::vkResetCommandPool(device_->vkdevice(), pool_, 0) == VK_SUCCESS;
     }
 
 private:
